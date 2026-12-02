@@ -17,11 +17,12 @@ function makeDeps() {
         addRepeat: vi.fn(async () => {}),
         insertHit: vi.fn(async (data: any) => {
             if (hits.some((h) => h.chatId === data.chatId && h.tgMessageId === data.tgMessageId)) return null;
-            const row = { ...data, repeatChatTitles: [] as string[], id: `h${hits.length + 1}`, createdAt: data.createdAt ?? NOW, chatTitle: "Львів чат", chatUsername: "lviv_chat", cityUk: "Львів" };
+            const row = { ...data, groupMessageId: null as number | null, repeatChatTitles: [] as string[], id: `h${hits.length + 1}`, createdAt: data.createdAt ?? NOW, chatTitle: "Львів чат", chatUsername: "lviv_chat", cityUk: "Львів" };
             hits.push(row);
             return row as SeekerHitView;
         }),
-        setGroupMessageId: vi.fn(async () => {}),
+        setGroupMessageId: vi.fn(async (id: string, mid: number) => { const row = hits.find((x) => x.id === id); if (row) row.groupMessageId = mid; }),
+        deleteHit: vi.fn(async (id: string) => { const i = hits.findIndex((x) => x.id === id); if (i >= 0) hits.splice(i, 1); }),
     };
     const deps = {
         repo,
@@ -157,10 +158,28 @@ describe("handleIncoming", () => {
         expect(h.repo.insertHit.mock.calls[0]![0]).toMatchObject({ authorStatus: "FORMER_STAFF", formerStaffNote: "Працювала у нас" });
     });
 
-    it("send failure keeps the hit without groupMessageId and propagates", async () => {
-        h.deps.notifier.send.mockRejectedValue(new Error("tg down"));
+    it("send failure deletes the hit and propagates, so a re-delivery sends again", async () => {
+        h.deps.notifier.send.mockRejectedValueOnce(new Error("tg down"));
         await expect(handleIncoming(msg(), h.deps)).rejects.toThrow("tg down");
-        expect(h.hits).toHaveLength(1);
+        expect(h.repo.deleteHit).toHaveBeenCalledWith("h1");
+        expect(h.hits).toHaveLength(0);
         expect(h.repo.setGroupMessageId).not.toHaveBeenCalled();
+        expect(await handleIncoming(msg(), h.deps)).toBe("notified");
+        expect(h.deps.notifier.send).toHaveBeenCalledTimes(2);
+    });
+
+    it("send failure: the author's next post is sent as new, not appended as repeat", async () => {
+        h.deps.notifier.send.mockRejectedValueOnce(new Error("tg down"));
+        await expect(handleIncoming(msg(), h.deps)).rejects.toThrow("tg down");
+        expect(await handleIncoming(msg({ messageId: 11, chatTitle: "Інший чат" }), h.deps)).toBe("notified");
+        expect(h.deps.notifier.appendRepeat).not.toHaveBeenCalled();
+    });
+
+    it("earlier hit without a group card counts as absent in the repeat check", async () => {
+        h.hits.push({ id: "stale", authorTgId: 42n, chatId: "ch1", tgMessageId: 5, groupMessageId: null, repeatChatTitles: [], chatTitle: "Львів чат", createdAt: new Date(NOW.getTime() - DAY) });
+        expect(await handleIncoming(msg({ messageId: 11, chatTitle: "Інший чат" }), h.deps)).toBe("notified");
+        expect(h.repo.addRepeat).not.toHaveBeenCalled();
+        expect(h.deps.notifier.appendRepeat).not.toHaveBeenCalled();
+        expect(h.deps.notifier.send).toHaveBeenCalledTimes(1);
     });
 });

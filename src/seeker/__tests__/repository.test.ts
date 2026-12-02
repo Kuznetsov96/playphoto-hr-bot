@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { updateMany } = vi.hoisted(() => ({ updateMany: vi.fn() }));
-vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany } } }));
+const { updateMany, deleteMany } = vi.hoisted(() => ({ updateMany: vi.fn(), deleteMany: vi.fn() }));
+vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany, deleteMany } } }));
 
 const { seekerRepository } = await import("../repository.js");
 
@@ -20,5 +20,11 @@ describe("seekerRepository", () => {
     it("addRepeat does not push a title already present", async () => {
         await seekerRepository.addRepeat("h1", "Чат");
         expect(updateMany.mock.calls[0]![0].where).toEqual({ id: "h1", NOT: { repeatChatTitles: { has: "Чат" } } });
+    });
+
+    it("deleteHit removes only a hit without a group card", async () => {
+        deleteMany.mockResolvedValue({ count: 1 });
+        await seekerRepository.deleteHit("h1");
+        expect(deleteMany).toHaveBeenCalledWith({ where: { id: "h1", groupMessageId: null } });
     });
 });

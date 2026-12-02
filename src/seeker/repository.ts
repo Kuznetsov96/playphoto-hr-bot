@@ -44,6 +44,7 @@ export interface SeekerRepository {
     recentHitByAuthor(tgId: bigint, since: Date): Promise<SeekerHitView | null>;
     addRepeat(hitId: string, chatTitle: string): Promise<void>;
     setGroupMessageId(hitId: string, messageId: number): Promise<void>;
+    deleteHit(hitId: string): Promise<void>;
     getHitView(hitId: string): Promise<SeekerHitView | null>;
     markHit(hitId: string, status: "CONTACTED" | "REJECTED", by: bigint, byName: string): Promise<boolean>;
     undoHit(hitId: string, by: bigint): Promise<boolean>;
@@ -107,6 +108,11 @@ export const seekerRepository: SeekerRepository = {
 
     async setGroupMessageId(hitId, messageId) {
         await prisma.seekerHit.update({ where: { id: hitId }, data: { groupMessageId: messageId } });
+    },
+
+    // Лише знахідку без картки: надіслану картку не прибираємо.
+    async deleteHit(hitId) {
+        await prisma.seekerHit.deleteMany({ where: { id: hitId, groupMessageId: null } });
     },
 
     async getHitView(hitId) {
