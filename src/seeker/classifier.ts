@@ -1,4 +1,4 @@
-import type { AnthropicBedrockMantle } from "@anthropic-ai/bedrock-sdk";
+import type { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import logger from "../core/logger.js";
@@ -15,7 +15,7 @@ export type Verdict =
   | { kind: "unchecked" };
 
 export interface ClassifierClient {
-  messages: { parse: AnthropicBedrockMantle["messages"]["parse"] };
+  messages: { parse: AnthropicBedrock["messages"]["parse"] };
 }
 
 const schema = z.object({
@@ -37,6 +37,11 @@ function buildSystem(cities: OurCity[]): string {
   ].join("\n");
 }
 
+/** Haiku 4.5 не приймає effort (400); моделі 5.x приймають. */
+function supportsEffort(model: string): boolean {
+  return !/claude-haiku-4-5/.test(model);
+}
+
 export function createClassifier(
   client: ClassifierClient,
   model: string,
@@ -48,7 +53,9 @@ export function createClassifier(
         max_tokens: 256,
         system: buildSystem(cities),
         messages: [{ role: "user", content: `<message>\n${text}\n</message>` }],
-        output_config: { effort: "low", format: zodOutputFormat(schema) },
+        output_config: supportsEffort(model)
+          ? { effort: "low", format: zodOutputFormat(schema) }
+          : { format: zodOutputFormat(schema) },
       });
       if (response.stop_reason === "refusal" || !response.parsed_output) {
         logger.warn({ event: "seeker.classifier.failed", reason: response.stop_reason === "refusal" ? "refusal" : "no_parsed_output" }, "seeker classifier unchecked");

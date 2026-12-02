@@ -174,7 +174,7 @@ describe('seeker (Talent Radar) flag', () => {
       SEEKER_CHAT_ID: '',
     });
     expect(config.SEEKER_CONFIG.tgSession).toBeUndefined();
-    expect(config.SEEKER_CONFIG.bedrockModel).toBe('anthropic.claude-haiku-5-5');
+    expect(config.SEEKER_CONFIG.bedrockModel).toBe('eu.anthropic.claude-haiku-4-5-20251001-v1:0');
     expect(config.SEEKER_CONFIG.bedrockRegion).toBe('eu-north-1');
   });
 

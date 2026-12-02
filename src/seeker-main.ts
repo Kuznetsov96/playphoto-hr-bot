@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { AnthropicBedrockMantle } from "@anthropic-ai/bedrock-sdk";
+import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Api, InlineKeyboard } from "grammy";
 import { BOT_TOKEN, SEEKER_CONFIG, SEEKER_ENABLED } from "./config.js";
@@ -88,7 +88,7 @@ async function main(): Promise<void> {
         });
     };
 
-    const classify = createClassifier(new AnthropicBedrockMantle({ awsRegion: SEEKER_CONFIG.bedrockRegion }), SEEKER_CONFIG.bedrockModel);
+    const classify = createClassifier(new AnthropicBedrock({ awsRegion: SEEKER_CONFIG.bedrockRegion }), SEEKER_CONFIG.bedrockModel);
     const deps: PipelineDeps = {
         repo: seekerRepository,
         classify,
