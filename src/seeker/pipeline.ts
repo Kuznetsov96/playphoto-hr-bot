@@ -1,0 +1,79 @@
+import { matchesSeekerKeywords } from "./keywords.js";
+import type { OurCity, Verdict } from "./classifier.js";
+import type { resolveAuthor } from "./author.js";
+import type { SeekerHitView, SeekerRepository } from "./repository.js";
+
+export interface IncomingChatMessage {
+    tgChatId: bigint;
+    messageId: number;
+    authorTgId: bigint | null;
+    authorIsBot: boolean;
+    authorName: string;
+    authorUsername: string | null;
+    text: string;
+    chatTitle: string;
+}
+
+export interface PipelineDeps {
+    repo: SeekerRepository;
+    classify: (text: string, cities: OurCity[]) => Promise<Verdict>;
+    resolveAuthor: typeof resolveAuthor;
+    ourCities: () => Promise<OurCity[]>;
+    notifier: { send(hit: SeekerHitView): Promise<number>; appendRepeat(hit: SeekerHitView): Promise<void> };
+    now: () => Date;
+}
+
+export type PipelineResult = "ignored" | "filtered" | "duplicate" | "repeat" | "notified";
+
+const REPEAT_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+type KnownChat = NonNullable<Awaited<ReturnType<SeekerRepository["chatByTgId"]>>>;
+
+/** Чат відомий, увімкнений, ми в ньому, і місто чату активне. */
+async function listening(chatTgId: bigint, repo: SeekerRepository): Promise<KnownChat | null> {
+    const chat = await repo.chatByTgId(chatTgId);
+    if (!chat || !chat.active || chat.state !== "JOINED") return null;
+    return (await repo.isCityActive(chat.city)) ? chat : null;
+}
+
+export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): Promise<PipelineResult> {
+    const chat = await listening(m.tgChatId, d.repo);
+    if (!chat) return "ignored";
+    if (m.authorTgId === null || m.authorIsBot) return "ignored";
+
+    const author = await d.resolveAuthor(m.authorTgId);
+    if (author.status === "skip") return "ignored";
+    if (!matchesSeekerKeywords(m.text)) return "filtered";
+
+    const verdict = await d.classify(m.text, await d.ourCities());
+    if (verdict.kind === "not_seeker" || verdict.kind === "other_city") return "filtered";
+
+    // Класифікація тривала — налаштування могли змінитися.
+    if (!(await listening(m.tgChatId, d.repo))) return "ignored";
+
+    const earlier = await d.repo.recentHitByAuthor(m.authorTgId, new Date(d.now().getTime() - REPEAT_WINDOW_MS));
+    if (earlier) {
+        await d.repo.addRepeat(earlier.id, m.chatTitle);
+        await d.notifier.appendRepeat({ ...earlier, repeatChatTitles: [...earlier.repeatChatTitles, m.chatTitle] });
+        return "repeat";
+    }
+
+    const hit = await d.repo.insertHit({
+        chatId: chat.id,
+        tgMessageId: m.messageId,
+        authorTgId: m.authorTgId,
+        authorName: m.authorName,
+        authorUsername: m.authorUsername,
+        text: m.text,
+        city: (verdict.kind === "seeker" ? verdict.cityKey : null) ?? chat.city,
+        verdict: verdict.kind === "seeker" ? "SEEKER" : "UNCHECKED",
+        authorStatus: author.status,
+        formerStaffNote: author.status === "FORMER_STAFF" ? author.note : null,
+    });
+    if (!hit) return "duplicate";
+
+    // Якщо send кине помилку, знахідка лишається в базі без groupMessageId; помилку логує викликач.
+    const groupMessageId = await d.notifier.send(hit);
+    await d.repo.setGroupMessageId(hit.id, groupMessageId);
+    return "notified";
+}
