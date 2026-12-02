@@ -72,19 +72,26 @@ wait_for_stable_container() {
 # `seeker` is defined only in the live compose file and reads Telegram with a shared user
 # session. Standby means live runs elsewhere, so a leftover seeker here would be a second
 # connection of the same session (AUTH_KEY_DUPLICATED). Uses the live file set because the
-# base set does not know the service. Returns non-zero if a seeker container remains.
+# base set does not know the service. Returns non-zero if a seeker container remains or
+# if compose cannot list containers (a failed listing must not read as "none left").
+# Called before the standby bot starts, so the session is never held by two processes.
 remove_seeker() {
+  local remaining
   "${live[@]}" stop seeker || true
   "${live[@]}" rm -f seeker || true
-  [[ -z "$("${live[@]}" ps -q seeker)" ]]
+  if ! remaining="$("${live[@]}" ps -q seeker)"; then
+    echo "Could not list seeker containers." >&2
+    return 1
+  fi
+  [[ -z "$remaining" ]]
 }
 
 if [[ "$MODE" == "standby" ]]; then
-  "${base[@]}" up -d --no-deps --force-recreate bot
   remove_seeker || {
     echo "Standby refused: a seeker container is still present and would duplicate the Telegram session." >&2
     exit 1
   }
+  "${base[@]}" up -d --no-deps --force-recreate bot
   wait_for_stable_container "start:standby" "standby" "${base[@]}"
   "${base[@]}" ps
   echo "AWS bot is healthy in standby; Telegram polling is disabled."
@@ -99,8 +106,8 @@ fi
 
 rollback() {
   echo "Live activation failed; returning AWS bot to standby." >&2
-  "${base[@]}" up -d --no-deps --force-recreate bot || true
   remove_seeker || echo "WARNING: seeker container still present after rollback to standby." >&2
+  "${base[@]}" up -d --no-deps --force-recreate bot || true
 }
 trap rollback ERR
 
