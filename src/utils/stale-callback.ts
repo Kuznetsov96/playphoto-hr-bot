@@ -5,6 +5,7 @@
  */
 export function isKnownCallback(data: string): boolean {
     return data.startsWith("sth:") ||
+        data.startsWith("sk:") ||
         data.startsWith("cb:") ||
         data.startsWith("staff_") || data.startsWith("staff-") || data.startsWith("admin_") || data.startsWith("admin-") ||
         data.startsWith("hr_") || data.startsWith("hr-") ||

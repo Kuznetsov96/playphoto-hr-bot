@@ -58,6 +58,8 @@ export interface SeekerRepository {
     setChatState(chatId: string, state: SeekerChatState, patch?: ChatStatePatch): Promise<void>;
     purgeOlderThan(date: Date): Promise<number>;
     chatStats(chatId: string, since: Date): Promise<ChatStats>;
+    getChat(chatId: string): Promise<SeekerChat | null>;
+    contactedCount(chatId: string, since: Date): Promise<number>;
 }
 
 async function toView(hit: SeekerHit): Promise<SeekerHitView> {
@@ -178,4 +180,8 @@ export const seekerRepository: SeekerRepository = {
         });
         return { hits: agg._count._all, lastHitAt: agg._max.createdAt };
     },
+
+    getChat: (chatId) => prisma.seekerChat.findUnique({ where: { id: chatId } }),
+
+    contactedCount: (chatId, since) => prisma.seekerHit.count({ where: { chatId, createdAt: { gte: since }, status: "CONTACTED" } }),
 };

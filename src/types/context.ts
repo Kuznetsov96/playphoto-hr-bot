@@ -42,6 +42,10 @@ export type TaskCompletionModeValue = 'QUICK' | 'PROOF_REQUIRED';
 
 export interface SessionData {
     step: string;
+    /** Talent Radar: чекаємо в особистому чаті посилання на чат; id повідомлення-запиту, що редагується на місці. */
+    seekerAwaitingLink?: boolean;
+    seekerPendingLink?: string;
+    seekerPromptMessageId?: number;
     navStack: StackEntry[]; // Smart navigation history with state preservation
     messagesToDelete: number[]; // Initialized as array via middleware/session default
 

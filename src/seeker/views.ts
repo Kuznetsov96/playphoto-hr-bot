@@ -183,6 +183,11 @@ export function renderChatScreen(chat: ChatRow, stats: { hits7d: number; contact
     return { text: lines.join("\n"), reply_markup: kb };
 }
 
+export function renderDeleteConfirm(chat: ChatRow): CardView {
+    const kb = new InlineKeyboard().text("Видалити", `sk:delok:${chat.id}`).row().text("← Назад", `sk:chat:${chat.id}`);
+    return { text: `Видалити чат <b>${esc(chatLabel(chat))}</b>? Читач вийде з нього.`, reply_markup: kb };
+}
+
 export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatId: string }): CardView {
     const kb = new InlineKeyboard();
     for (const c of cities) {

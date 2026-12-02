@@ -31,7 +31,7 @@ function setup(opts: { enabled?: boolean; stored?: any; markWins?: boolean; undo
         }),
     };
     const deps: SeekerHandlerDeps = {
-        repo, enabled: () => opts.enabled ?? true, chatId: () => GROUP,
+        repo: repo as any, cities: async () => [], sleep: async () => {}, enabled: () => opts.enabled ?? true, chatId: () => GROUP,
         isMember: vi.fn(async () => true), now: () => opts.now ?? T0 + 1000,
         later: (fn) => { later.push(fn); },
     };
