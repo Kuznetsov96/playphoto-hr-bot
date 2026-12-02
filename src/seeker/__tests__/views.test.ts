@@ -97,6 +97,23 @@ describe("renderHitCard", () => {
         expect(c.text).not.toMatch(/&(?!amp;)/);
     });
 
+    it("емодзі на межі обрізки не ламається", () => {
+        const base = renderHitCard(hit({ text: "" })).text.length;
+        for (let pad = 0; pad < 4; pad++) {
+            const text = "а".repeat(4096 - base - 3 - pad) + "😀".repeat(10);
+            const c = renderHitCard(hit({ text }));
+            expect(c.text.length).toBeLessThanOrEqual(4096);
+            expect(c.text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+        }
+    });
+
+    it("30 довгих повторів і довга назва не роздувають шапку", () => {
+        const titles = Array.from({ length: 30 }, (_, i) => `${i}`.padEnd(300, "ч"));
+        const c = renderHitCard(hit({ repeatChatTitles: titles, chatTitle: "Т".repeat(3000), authorName: "І".repeat(3000), text: "а".repeat(5000) }));
+        expect(c.text.length).toBeLessThanOrEqual(4096);
+        expect(c.text).toContain("та ще 27");
+    });
+
     it("повтори в інших чатах", () => {
         const c = renderHitCard(hit({ repeatChatTitles: ["Підробіток Хм"] }));
         expect(c.text).toContain("Підробіток Хм");

@@ -18,6 +18,10 @@ describe("parseChatLink", () => {
         expect(parseChatLink("t.me/some_bot")).toEqual({ kind: "invalid", reasonUk: "це бот, а не чат" });
     });
 
+    it("чат із «bot» у назві — не бот", () => {
+        expect(parseChatLink("t.me/kh_robot")).toEqual({ kind: "public", username: "kh_robot" });
+    });
+
     it("сміття — не схоже на посилання", () => {
         expect(parseChatLink("hello")).toEqual({ kind: "invalid", reasonUk: "не схоже на посилання на чат" });
         expect(parseChatLink("")).toMatchObject({ kind: "invalid" });

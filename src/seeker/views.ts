@@ -38,12 +38,20 @@ function esc(text: string): string {
     return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+const SHORT_MAX = 64;
+
+/** Обрізає довгий рядок за символами Unicode (без розрізання сурогатних пар). */
+function short(text: string, max = SHORT_MAX): string {
+    const chars = Array.from(text);
+    return chars.length <= max ? text : chars.slice(0, max - 1).join("").trimEnd() + ELLIPSIS;
+}
+
 function chatLabel(chat: { title: string | null; username: string | null }): string {
-    return chat.title ?? (chat.username ? `@${chat.username}` : "Чат без назви");
+    return short(chat.title ?? (chat.username ? `@${chat.username}` : "Чат без назви"));
 }
 
 function authorName(hit: SeekerHitView): string {
-    return hit.authorName?.trim() || "Без імені";
+    return short(hit.authorName?.trim() || "Без імені");
 }
 
 function kyivTime(date: Date | null): string {
@@ -57,28 +65,33 @@ function fitMessage(head: string, quoted: string | null): string {
     if (quoted === null) return build(null);
     let full = build(quoted);
     if (full.length <= TELEGRAM_MESSAGE_LIMIT) return full;
+    const chars = Array.from(quoted);
     let lo = 0;
-    let hi = quoted.length;
+    let hi = chars.length;
     while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2);
-        if (build(quoted.slice(0, mid).trimEnd() + ELLIPSIS, true).length <= TELEGRAM_MESSAGE_LIMIT) lo = mid;
+        if (build(chars.slice(0, mid).join("").trimEnd() + ELLIPSIS, true).length <= TELEGRAM_MESSAGE_LIMIT) lo = mid;
         else hi = mid - 1;
     }
-    return build(quoted.slice(0, lo).trimEnd() + ELLIPSIS, true);
+    return build(chars.slice(0, lo).join("").trimEnd() + ELLIPSIS, true);
 }
 
 export function renderHitCard(hit: SeekerHitView): CardView {
     const nick = hit.authorUsername;
-    const lines = [`🔎 ${esc(hit.cityUk)} · «${esc(chatLabel({ title: hit.chatTitle, username: hit.chatUsername }))}»`];
-    lines.push(nick ? `${esc(authorName(hit))} (@${esc(nick)})` : `${esc(authorName(hit))} · без ніка — написати можна через чат`);
+    const lines = [`🔎 ${esc(short(hit.cityUk))} · «${esc(chatLabel({ title: hit.chatTitle, username: hit.chatUsername }))}»`];
+    lines.push(nick ? `${esc(authorName(hit))} (@${esc(short(nick))})` : `${esc(authorName(hit))} · без ніка — написати можна через чат`);
 
     const marks: string[] = [];
     if (hit.verdict === "UNCHECKED") marks.push("не перевірено");
     if (hit.authorStatus === "CANDIDATE") marks.push("вже є в анкетах");
-    if (hit.authorStatus === "FORMER_STAFF" && hit.formerStaffNote) marks.push(esc(hit.formerStaffNote));
+    if (hit.authorStatus === "FORMER_STAFF" && hit.formerStaffNote) marks.push(esc(short(hit.formerStaffNote, 200)));
     if (marks.length) lines.push(marks.join(" · "));
 
-    if (hit.repeatChatTitles.length) lines.push(`Також писала в: ${hit.repeatChatTitles.map(esc).join(", ")}`);
+    if (hit.repeatChatTitles.length) {
+        const shown = hit.repeatChatTitles.slice(0, 3).map((t) => esc(short(t)));
+        const more = hit.repeatChatTitles.length - shown.length;
+        lines.push(`Також писала в: ${shown.join(", ")}${more > 0 ? ` та ще ${more}` : ""}`);
+    }
     const text = fitMessage(lines.join("\n"), hit.text);
 
     const kb = new InlineKeyboard();

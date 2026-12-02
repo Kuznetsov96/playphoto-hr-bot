@@ -31,7 +31,7 @@ export function parseChatLink(input: string): ParsedChatLink {
         return hash ? { kind: "invite", hash } : { kind: "invalid", reasonUk: NOT_A_LINK };
     }
     if (!USERNAME.test(first)) return { kind: "invalid", reasonUk: NOT_A_LINK };
-    if (first.toLowerCase().endsWith("bot")) return { kind: "invalid", reasonUk: "це бот, а не чат" };
+    if (/_bot$/i.test(first)) return { kind: "invalid", reasonUk: "це бот, а не чат" };
     return { kind: "public", username: first };
 }
 
