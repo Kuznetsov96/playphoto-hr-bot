@@ -56,6 +56,17 @@ const envSchema = z.object({
     // опроса не стартует вовсе, поведение байт-в-байт прежнее.
     AWS_RECRUITING_COMMANDS_ENABLED: z.enum(["true", "false"]).default("false"),
 
+    // Talent Radar (пошук людей у міських чатах). Флаг — з форми деплою; решта —
+    // секрети DOCKER_ENV. Відсутні секрети не валять завантаження config: бот не має
+    // падати через читача, перевірка — у seeker-main при читанні SEEKER_CONFIG.
+    AWS_SEEKER_ENABLED: z.preprocess(emptyToUndefined, z.enum(["true", "false"]).default("false")),
+    SEEKER_CHAT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+    SEEKER_TG_API_ID: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().optional()),
+    SEEKER_TG_API_HASH: z.preprocess(emptyToUndefined, z.string().optional()),
+    SEEKER_TG_SESSION: z.preprocess(emptyToUndefined, z.string().optional()),
+    SEEKER_BEDROCK_REGION: z.preprocess(emptyToUndefined, z.string().default("eu-north-1")),
+    SEEKER_BEDROCK_MODEL: z.preprocess(emptyToUndefined, z.string().default("anthropic.claude-haiku-5-5")),
+
     // Staff Ids (Comma-separated integers)
     ADMIN_IDS: z.string().default(""),
     CO_FOUNDER_IDS: z.string().default(""),
@@ -169,6 +180,15 @@ export const ANNOUNCEMENTS_SYNC_ENABLED = env.ANNOUNCEMENTS_SYNC_ENABLED === "tr
 export const ANNOUNCEMENTS_COMMANDS_ENABLED = env.ANNOUNCEMENTS_COMMANDS_ENABLED === "true";
 export const AWS_RECRUITING_SLOTS_ENABLED = env.AWS_RECRUITING_SLOTS_ENABLED === "true";
 export const AWS_RECRUITING_COMMANDS_ENABLED = env.AWS_RECRUITING_COMMANDS_ENABLED === "true";
+export const SEEKER_ENABLED = env.AWS_SEEKER_ENABLED === "true";
+export const SEEKER_CONFIG = {
+    chatId: env.SEEKER_CHAT_ID,
+    tgApiId: env.SEEKER_TG_API_ID,
+    tgApiHash: env.SEEKER_TG_API_HASH,
+    tgSession: env.SEEKER_TG_SESSION,
+    bedrockRegion: env.SEEKER_BEDROCK_REGION,
+    bedrockModel: env.SEEKER_BEDROCK_MODEL,
+};
 
 // Helper to parse number arrays
 const parseNumArray = (str: string) => str.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));

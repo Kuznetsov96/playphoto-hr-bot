@@ -1116,3 +1116,89 @@ model BlockedTelegramId {
   telegramId BigInt   @id
   syncedAt   DateTime @default(now())
 }
+
+/// Talent Radar: стан міського чату, який читає акаунт-читач.
+enum SeekerChatState {
+  PENDING_JOIN
+  JOINED
+  AWAITING_APPROVAL
+  FAILED
+  PENDING_LEAVE
+  LEFT
+}
+
+enum SeekerVerdict {
+  SEEKER
+  UNCHECKED
+}
+
+enum SeekerAuthorStatus {
+  NEW
+  CANDIDATE
+  FORMER_STAFF
+}
+
+enum SeekerHitStatus {
+  NEW
+  CONTACTED
+  REJECTED
+}
+
+/// Міста, у яких пошук людей увімкнено.
+model SeekerCity {
+  city      String   @id
+  active    Boolean  @default(true)
+  changedBy BigInt?
+  changedAt DateTime @default(now()) @updatedAt
+}
+
+/// Міський чат під читанням. Видалення з налаштувань = PENDING_LEAVE -> LEFT (рядок лишається заради лічильників).
+model SeekerChat {
+  id               String          @id @default(cuid())
+  tgChatId         BigInt?         @unique
+  username         String?
+  title            String?
+  inviteLink       String
+  city             String
+  active           Boolean         @default(true)
+  state            SeekerChatState @default(PENDING_JOIN)
+  /// Лише текст причини (FAILED / AWAITING_APPROVAL).
+  stateDetail      String?
+  /// Повідомлення «Вступаємо…» в особистому чаті, яке читач потім редагує.
+  requestChatId    BigInt?
+  requestMessageId Int?
+  addedBy          BigInt
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  hits             SeekerHit[]
+
+  @@index([state])
+}
+
+/// Знайдена публікація людини, що шукає роботу.
+model SeekerHit {
+  id               String             @id @default(cuid())
+  chatId           String
+  chat             SeekerChat         @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  tgMessageId      Int
+  authorTgId       BigInt?
+  authorName       String?
+  authorUsername   String?
+  text             String?
+  city             String
+  verdict          SeekerVerdict
+  authorStatus     SeekerAuthorStatus
+  formerStaffNote  String?
+  status           SeekerHitStatus    @default(NEW)
+  handledBy        BigInt?
+  handledByName    String?
+  handledAt        DateTime?
+  groupMessageId   Int?
+  repeatChatTitles String[]           @default([])
+  createdAt        DateTime           @default(now())
+  purgedAt         DateTime?
+
+  @@unique([chatId, tgMessageId])
+  @@index([authorTgId, createdAt])
+  @@index([createdAt])
+}
