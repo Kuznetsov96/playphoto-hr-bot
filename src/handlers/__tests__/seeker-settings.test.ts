@@ -118,7 +118,7 @@ describe("seeker settings", () => {
         expect(s.repo.addChat).not.toHaveBeenCalled();
     });
 
-    it("add chat creates PENDING_JOIN with picked city and reports the result", async () => {
+    it("add chat creates PENDING_JOIN with picked city and leaves the result to the reader", async () => {
         const s = setup();
         await s.press("sk:add");
         await s.send("https://t.me/rabota_khm");
@@ -129,8 +129,24 @@ describe("seeker settings", () => {
             city: "Sambir", username: "rabota_khm", addedBy: BigInt(10), requestChatId: BigInt(10), requestMessageId: 99,
         }));
         expect(s.api.editMessageText.mock.calls.at(-1)![2]).toBe("Вступаємо…");
+        const edits = s.api.editMessageText.mock.calls.length;
+        Object.assign(s.chats.find((c) => c.id === "new"), { state: "FAILED", stateDetail: "посилання застаріло" });
+        await vi.waitFor(() => expect(s.repo.getChat).toHaveBeenCalled());
+        await new Promise((r) => setTimeout(r, 20));
+        // Підсумок пише лише читач: обробник перестає опитувати і нічого не дописує.
+        expect(s.api.editMessageText.mock.calls.length).toBe(edits);
+        expect(vi.mocked(s.deps.sleep).mock.calls.length).toBeLessThan(20);
+    });
+
+    it("never writes a terminal text itself, even when the state flips during polling", async () => {
+        const s = setup();
+        await s.press("sk:add");
+        await s.send("https://t.me/rabota_khm");
+        await s.press("sk:addc:Sambir");
         s.chats.find((c) => c.id === "new").state = "JOINED";
-        await vi.waitFor(() => expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("читаємо з цієї хвилини"));
+        await new Promise((r) => setTimeout(r, 20));
+        const texts = s.api.editMessageText.mock.calls.map((c: unknown[]) => String(c[2]));
+        expect(texts.some((t: string) => /Вступили|Чат закритий|Не вдалося|Не вийшло/.test(t))).toBe(false);
     });
 
     it("gives up polling after a minute with a hint", async () => {

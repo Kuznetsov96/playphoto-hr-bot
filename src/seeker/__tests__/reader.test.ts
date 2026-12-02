@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-const { toIncoming, chatIdOfPeer, classifyTelegramError, guardInvoke, ALLOWED_REQUESTS, createGramJsReader, ReaderFatalError, ReaderFloodWait } =
-    await import("../reader.js");
+const {
+    toIncoming, chatIdOfPeer, classifyTelegramError, guardInvoke, ALLOWED_REQUESTS, createGramJsReader, ReaderFatalError, ReaderFloodWait,
+    connectionStateFatal, createHealthTracker,
+} = await import("../reader.js");
+const { UpdateConnectionState } = await import("telegram/network/index.js");
 
 /** Повідомлення так, як його бачить GramJS (лише поля, які читає toIncoming). */
 function event(over: Record<string, unknown> = {}, sender: Record<string, unknown> | null = {
@@ -150,5 +153,37 @@ describe("createGramJsReader", () => {
         expect(typeof reader.join).toBe("function");
         expect(typeof reader.leave).toBe("function");
         expect(typeof reader.stop).toBe("function");
+    });
+});
+
+describe("dead session detection", () => {
+    it("a broken connection state (server forgot the auth key) is fatal AUTH_KEY_BROKEN", () => {
+        const err = connectionStateFatal(new UpdateConnectionState(UpdateConnectionState.broken));
+        expect(err).toBeInstanceOf(ReaderFatalError);
+        expect(err?.code).toBe("AUTH_KEY_BROKEN");
+        expect(connectionStateFatal({ state: 0 })?.code).toBe("AUTH_KEY_BROKEN");
+    });
+
+    it("connected / disconnected states are not fatal", () => {
+        expect(connectionStateFatal(new UpdateConnectionState(UpdateConnectionState.disconnected))).toBeNull();
+        expect(connectionStateFatal(new UpdateConnectionState(UpdateConnectionState.connected))).toBeNull();
+        expect(connectionStateFatal({})).toBeNull();
+        expect(connectionStateFatal(null)).toBeNull();
+    });
+
+    it("three failed health checks in a row are fatal HEALTH_CHECK_FAILED; a success resets the count", () => {
+        const h = createHealthTracker();
+        const net = new Error("socket closed");
+        expect(h.fail(net)).toBeNull();
+        expect(h.fail(net)).toBeNull();
+        h.ok();
+        expect(h.fail(net)).toBeNull();
+        expect(h.fail(net)).toBeNull();
+        expect(h.fail(net)?.code).toBe("HEALTH_CHECK_FAILED");
+    });
+
+    it("a dead-session code in a health check is fatal at once with its own code", () => {
+        const h = createHealthTracker();
+        expect(h.fail({ errorMessage: "SESSION_REVOKED", code: 401 })?.code).toBe("SESSION_REVOKED");
     });
 });

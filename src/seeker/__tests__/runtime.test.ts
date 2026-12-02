@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ParsedChatLink } from "../links.js";
 import type { IncomingChatMessage } from "../pipeline.js";
-import type { JoinResult, ReaderPort } from "../reader.js";
+import type { ChatInfo, JoinResult, ReaderPort } from "../reader.js";
 
 vi.mock("../../db/core.js", () => ({ default: {} }));
 
@@ -36,13 +36,13 @@ class FakeRedis {
 
 type Row = {
     id: string; tgChatId: bigint | null; username: string | null; title: string | null; inviteLink: string; city: string;
-    active: boolean; state: string; stateDetail: string | null; createdAt: Date;
+    active: boolean; state: string; stateDetail: string | null; createdAt: Date; updatedAt: Date;
 };
 
 function chatRow(over: Partial<Row> & { id: string }): Row {
     return {
         tgChatId: null, username: null, title: null, inviteLink: `https://t.me/chat_${over.id}`, city: "Lviv",
-        active: true, state: "PENDING_JOIN", stateDetail: null, createdAt: new Date(T0), ...over,
+        active: true, state: "PENDING_JOIN", stateDetail: null, createdAt: new Date(T0), updatedAt: new Date(T0), ...over,
     };
 }
 
@@ -69,7 +69,7 @@ function makeReader(join: (link: ParsedChatLink, guard?: (id: bigint) => Promise
         stop: vi.fn(async () => {}),
         join: vi.fn(join),
         leave: vi.fn(async () => {}),
-        checkInvite: vi.fn(async () => null),
+        checkInvite: vi.fn(async (_hash: string): Promise<ChatInfo | null> => null),
     } satisfies ReaderPort;
 }
 
@@ -184,15 +184,34 @@ describe("processChatActions", () => {
         const before = calls();
 
         flood = false;
-        s.advance(299_000);
+        s.advance(301_999);
         await s.run();
         expect(calls()).toBe(before);
 
-        s.advance(1_000);
+        s.advance(1);
         await s.run();
         expect(s.reader.leave).toHaveBeenCalledTimes(2);
         expect(s.repo.rows[1]!.state).toBe("LEFT");
         expect(s.repo.rows[0]!.state).toBe("JOINED");
+    });
+
+    it("flood wait counts from when Telegram answered, not from the start of the pass", async () => {
+        let first = true;
+        const s = setup([chatRow({ id: "c1" })], async () => {
+            if (first) {
+                first = false;
+                s.advance(10_000); // запит ішов 10 с
+                throw new ReaderFloodWait(300);
+            }
+            return { state: "JOINED", tgChatId: -1001n, title: "Львів" };
+        });
+        await s.run();
+        s.setNow(T0 + 311_000);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(1);
+        s.setNow(T0 + 312_000);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(2);
     });
 
     it("leave request leaves and marks LEFT", async () => {
@@ -300,8 +319,10 @@ describe("createChatRouter", () => {
         const reader = makeReader(async () => ({ state: "FAILED", detail: "x" }));
         const edit = vi.fn(async () => {});
         let now = T0;
-        const router = createChatRouter(repo as never, reader, { now: () => new Date(now), edit });
-        return { repo, reader, edit, router, advance: (ms: number) => { now += ms; } };
+        const redis = new FakeRedis();
+        const pacing = createJoinPacing(redis);
+        const router = createChatRouter(repo as never, reader, { now: () => new Date(now), edit, pacing });
+        return { repo, reader, edit, router, redis, pacing, advance: (ms: number) => { now += ms; } };
     }
 
     it("passes only messages from active joined chats, with the stored title", async () => {
@@ -344,5 +365,52 @@ describe("createChatRouter", () => {
         expect(s.reader.checkInvite).toHaveBeenCalledWith("hash1");
         expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1005n, title: "Закритий" });
         expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+    });
+
+    it("a flood wait from the invite check is shared with joins and survives a restart", async () => {
+        const s = routerSetup([chatRow({ id: "c1", state: "AWAITING_APPROVAL", inviteLink: "https://t.me/+hash1" })]);
+        await s.router.refresh();
+        s.reader.checkInvite.mockRejectedValueOnce(new ReaderFloodWait(600));
+        await s.router.onChatSeen(-1005n, "update");
+        expect(await s.pacing.floodUntil()).toBe(T0 + 602_000);
+
+        // Новий роутер (перезапуск) теж не перевіряє до кінця очікування.
+        const again = createChatRouter(s.repo as never, s.reader, { now: () => new Date(T0 + 601_000), edit: s.edit, pacing: createJoinPacing(s.redis) });
+        await again.refresh();
+        await again.onChatSeen(-1006n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(1);
+    });
+
+    it("checks at most one invite per minute across all rows", async () => {
+        const rows = [1, 2, 3].map((i) => chatRow({ id: `c${i}`, state: "AWAITING_APPROVAL", inviteLink: `https://t.me/+hash${i}`, updatedAt: new Date(T0) }));
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1005n, "update");
+        await s.router.onChatSeen(-1006n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(1);
+        s.advance(59_000);
+        await s.router.onChatSeen(-1007n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(1);
+        s.advance(1_000);
+        await s.router.onChatSeen(-1008n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(2);
+        expect(s.reader.checkInvite.mock.calls.map((c) => c[0])).toEqual(["hash1", "hash2"]);
+    });
+
+    it("a request not approved in 14 days is FAILED and no longer checked", async () => {
+        const rows = [
+            chatRow({ id: "old", state: "AWAITING_APPROVAL", inviteLink: "https://t.me/+hashOld", updatedAt: new Date(T0 - 15 * DAY) }),
+            chatRow({ id: "pub", state: "AWAITING_APPROVAL", tgChatId: -1009n, updatedAt: new Date(T0 - 15 * DAY) }),
+            chatRow({ id: "fresh", state: "AWAITING_APPROVAL", inviteLink: "https://t.me/+hashNew", updatedAt: new Date(T0 - 13 * DAY) }),
+        ];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        expect(rows[0]).toMatchObject({ state: "FAILED", stateDetail: "Адмін не схвалив за 14 днів" });
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Адмін не схвалив за 14 днів" });
+        expect(rows[2]!.state).toBe("AWAITING_APPROVAL");
+        expect(s.edit).toHaveBeenCalledWith("old", "Не вийшло: Адмін не схвалив за 14 днів");
+        expect(s.edit).toHaveBeenCalledWith("pub", "Не вийшло: Адмін не схвалив за 14 днів");
+        await s.router.onChatSeen(-1005n, "update");
+        expect(s.reader.checkInvite.mock.calls.map((c) => c[0])).toEqual(["hashNew"]);
     });
 });

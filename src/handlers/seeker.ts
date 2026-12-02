@@ -13,6 +13,7 @@ import {
     renderHitCard,
     renderHitCollapsed,
     renderSettingsHome,
+    SEEKER_CHAT_TEXTS,
     SEEKER_UNDO_MS,
     type CardView,
     type ChatRow,
@@ -462,7 +463,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                         requestMessageId: msg.message_id,
                     });
                     await answer();
-                    await render({ text: "Вступаємо…", reply_markup: new InlineKeyboard() });
+                    await render({ text: SEEKER_CHAT_TEXTS.joining, reply_markup: new InlineKeyboard() });
                     void watchJoin(chat.id, render);
                     return;
                 }
@@ -470,28 +471,18 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         }
     });
 
-    /** Опитуємо стан раз на 3 с до хвилини; далі результат у це повідомлення допише читач. Поза запитом оновлення. */
+    /**
+     * Опитуємо стан раз на 3 с до хвилини. Підсумок у це повідомлення пише лише читач;
+     * тут — тільки «Ще вступаємо…», якщо за хвилину читач так і не взявся. Поза запитом оновлення.
+     */
     async function watchJoin(chatId: string, render: (v: CardView) => Promise<void>) {
         try {
-            const home = new InlineKeyboard().text("До налаштувань", "sk:home");
             for (let waited = 0; waited < JOIN_POLL_MAX_MS; waited += JOIN_POLL_MS) {
                 await deps.sleep(JOIN_POLL_MS);
                 const chat = await deps.repo.getChat(chatId);
-                if (!chat) return;
-                if (chat.state === "PENDING_JOIN") continue;
-                const detail = chat.stateDetail ? `: ${esc(chat.stateDetail)}` : "";
-                const text =
-                    chat.state === "JOINED"
-                        ? "Вступили, читаємо з цієї хвилини"
-                        : chat.state === "AWAITING_APPROVAL"
-                          ? "Чат закритий, чекаємо схвалення адміна"
-                          : chat.state === "FAILED"
-                            ? `Не вдалося вступити${detail}`
-                            : null;
-                if (text) await render({ text, reply_markup: home });
-                return;
+                if (!chat || chat.state !== "PENDING_JOIN") return;
             }
-            await render({ text: "Ще вступаємо, результат прийде сюди", reply_markup: home });
+            await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("До налаштувань", "sk:home") });
         } catch (err) {
             logger.warn({ err, chatId }, "Seeker join watch failed");
         }

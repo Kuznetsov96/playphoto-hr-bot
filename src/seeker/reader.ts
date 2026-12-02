@@ -3,6 +3,7 @@ import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage, Raw } from "telegram/events/index.js";
 import type { NewMessageEvent } from "telegram/events/index.js";
 import { LogLevel } from "telegram/extensions/Logger.js";
+import { UpdateConnectionState } from "telegram/network/index.js";
 import logger from "../core/logger.js";
 import type { ParsedChatLink } from "./links.js";
 import type { IncomingChatMessage } from "./pipeline.js";
@@ -207,6 +208,32 @@ function rethrow(err: unknown): never {
     throw err;
 }
 
+/**
+ * Сервер «забув» ключ авторизації (транспортний -404): GramJS лише шле UpdateConnectionState(broken)
+ * і перепідключається з тим самим ключем без кінця. Для нас це мертва сесія.
+ */
+export function connectionStateFatal(update: unknown): ReaderFatalError | null {
+    return isObj(update) && update.state === UpdateConnectionState.broken ? new ReaderFatalError("AUTH_KEY_BROKEN") : null;
+}
+
+export const HEALTH_FAILS_FATAL = 3;
+
+/** Перевірки стану поспіль: код мертвої сесії — одразу кінець, інші помилки — після трьох поспіль. */
+export function createHealthTracker(limit = HEALTH_FAILS_FATAL): { ok(): void; fail(err: unknown): ReaderFatalError | null } {
+    let fails = 0;
+    return {
+        ok() {
+            fails = 0;
+        },
+        fail(err) {
+            const c = classifyTelegramError(err);
+            if (c.kind === "fatal") return new ReaderFatalError(c.code);
+            fails++;
+            return fails >= limit ? new ReaderFatalError("HEALTH_CHECK_FAILED") : null;
+        },
+    };
+}
+
 const JOIN_FAILURE_UK: Record<string, string> = {
     INVITE_HASH_EXPIRED: "посилання застаріло",
     INVITE_HASH_INVALID: "посилання недійсне",
@@ -376,13 +403,23 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
                 if (tgChatId !== null) seen(tgChatId, "update");
             }, new Raw({ types: [Api.UpdateChannel] }));
 
+            client.addEventHandler(async (update: unknown) => {
+                if (stopped) return;
+                const fatal = connectionStateFatal(update);
+                if (fatal) hooks.onFatal?.(fatal);
+            }, new Raw({ types: [UpdateConnectionState as never] }));
+
             // Відкликану сесію видно лише на запиті; GramJS сам ковтає помилки свого GetState.
+            const tracker = createHealthTracker();
             health = setInterval(() => {
-                client.invoke(new Api.updates.GetState()).catch((err) => {
-                    const c = classifyTelegramError(err);
-                    if (c.kind === "fatal") hooks.onFatal?.(new ReaderFatalError(c.code));
-                    else logger.warn({ event: "seeker.reader.health_failed", error: err instanceof Error ? err.message : String(err) }, "seeker reader health check failed");
-                });
+                client.invoke(new Api.updates.GetState()).then(
+                    () => tracker.ok(),
+                    (err) => {
+                        logger.warn({ event: "seeker.reader.health_failed", error: err instanceof Error ? err.message : String(err) }, "seeker reader health check failed");
+                        const fatal = tracker.fail(err);
+                        if (fatal) hooks.onFatal?.(fatal);
+                    },
+                );
             }, HEALTH_CHECK_MS);
             health.unref();
         },

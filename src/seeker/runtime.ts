@@ -6,16 +6,14 @@ import type { IncomingChatMessage } from "./pipeline.js";
 import { DUPLICATE_CHAT_DETAIL, ReaderFatalError, ReaderFloodWait } from "./reader.js";
 import type { ChatInfo, JoinResult, ReaderPort } from "./reader.js";
 import type { ChatStatePatch, SeekerRepository } from "./repository.js";
+import { SEEKER_CHAT_TEXTS } from "./views.js";
 
 const DAY_MS = 86_400_000;
 
-/** Тексти, якими читач редагує повідомлення «Вступаємо…» в особистому чаті. */
-export const SEEKER_CHAT_TEXTS = {
-    joined: "Вступили, читаємо з цієї хвилини",
-    awaiting: "Чат закритий, чекаємо схвалення адміна",
-    failed: (reason: string) => `Не вийшло: ${reason}`,
-    left: "Вийшли з чату",
-} as const;
+export { SEEKER_CHAT_TEXTS };
+
+/** Запас понад FLOOD_WAIT: годинники сервера й наш розходяться. */
+export const FLOOD_MARGIN_MS = 2_000;
 
 // ---------- Redis: замок, зупинка, темп вступів ----------
 
@@ -115,6 +113,11 @@ type ChatRepo = Pick<SeekerRepository, "chatByTgId" | "setChatState">;
 type ActionsRepo = ChatRepo & Pick<SeekerRepository, "pendingChatActions">;
 type Edit = (chatId: string, text: string) => Promise<void>;
 
+/** Кінець очікування — від моменту відповіді Telegram (а не початку проходу) плюс запас. */
+function floodEnd(now: () => Date, err: ReaderFloodWait): number {
+    return now().getTime() + err.seconds * 1000 + FLOOD_MARGIN_MS;
+}
+
 async function safeEdit(edit: Edit, chatId: string, text: string): Promise<void> {
     try {
         await edit(chatId, text);
@@ -187,7 +190,7 @@ export async function processChatActions(
                 await reader.leave(leaving.tgChatId);
             } catch (err) {
                 if (err instanceof ReaderFloodWait) {
-                    await opts.pacing.setFloodUntil(nowMs + err.seconds * 1000);
+                    await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
                     logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "leave" }, "seeker flood wait");
                     return;
                 }
@@ -223,7 +226,7 @@ export async function processChatActions(
         result = await reader.join(link, (tgChatId) => takenByOther(repo, tgChatId, joining.id));
     } catch (err) {
         if (err instanceof ReaderFloodWait) {
-            await opts.pacing.setFloodUntil(nowMs + err.seconds * 1000);
+            await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
             logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "join" }, "seeker flood wait");
             return;
         }
@@ -245,9 +248,13 @@ export async function purgeOld(repo: Pick<SeekerRepository, "purgeOlderThan">, n
 // ---------- які повідомлення пускати в конвеєр ----------
 
 const INVITE_CHECK_GAP_MS = 5 * 60_000;
+/** Не більше одного CheckChatInvite на хвилину на всі рядки разом. */
+const INVITE_CHECK_GLOBAL_GAP_MS = 60_000;
+/** Заявку, яку адмін не схвалив за 14 днів, більше не чекаємо. */
+export const APPROVAL_WAIT_MS = 14 * DAY_MS;
 
 export interface ChatRouter {
-    /** Перечитати з бази, які чати читаємо і на які чекаємо схвалення. */
+    /** Перечитати з бази, які чати читаємо і на які чекаємо схвалення; прострочені заявки → FAILED. */
     refresh(): Promise<void>;
     /** null — чат не наш (або на паузі): у конвеєр не йде. Назва чату — з бази, як у знахідках. */
     accept(m: IncomingChatMessage): IncomingChatMessage | null;
@@ -258,18 +265,18 @@ export interface ChatRouter {
 /**
  * Фільтр у пам'яті: повідомлення з чужих діалогів відсіюються без запиту до бази.
  * Схвалення заявки: публічний чат знаємо за tgChatId; для запрошення — на UpdateChannel перевіряємо запрошення
- * (лише читання, не частіше раз на 5 хв на рядок).
+ * (лише читання): не частіше раз на 5 хв на рядок і раз на хвилину загалом; FLOOD_WAIT — спільний із вступами (Redis).
  */
 export function createChatRouter(
     repo: ChatRepo & Pick<SeekerRepository, "chatsInStates">,
     reader: Pick<ReaderPort, "checkInvite">,
-    opts: { now: () => Date; edit: Edit },
+    opts: { now: () => Date; edit: Edit; pacing: JoinPacing },
 ): ChatRouter {
     let joined = new Map<string, string | null>();
     let awaiting = new Map<string, SeekerChat>();
     let invites: { chat: SeekerChat; hash: string }[] = [];
     const lastCheck = new Map<string, number>();
-    let checksBlockedUntil = 0;
+    let lastGlobalCheck = -Infinity;
 
     async function markJoined(chat: SeekerChat, info: ChatInfo): Promise<void> {
         awaiting.delete(String(info.tgChatId));
@@ -289,12 +296,20 @@ export function createChatRouter(
     return {
         async refresh() {
             const rows = await repo.chatsInStates(["JOINED", "AWAITING_APPROVAL"]);
+            const nowMs = opts.now().getTime();
             const nextJoined = new Map<string, string | null>();
             const nextAwaiting = new Map<string, SeekerChat>();
             const nextInvites: { chat: SeekerChat; hash: string }[] = [];
             for (const row of rows) {
                 if (row.state === "JOINED") {
                     if (row.active && row.tgChatId !== null) nextJoined.set(String(row.tgChatId), row.title);
+                    continue;
+                }
+                // updatedAt — момент переходу в AWAITING_APPROVAL (пізніші правки лише подовжують очікування).
+                if (nowMs - row.updatedAt.getTime() > APPROVAL_WAIT_MS) {
+                    await repo.setChatState(row.id, "FAILED", { stateDetail: SEEKER_CHAT_TEXTS.approvalExpired });
+                    await safeEdit(opts.edit, row.id, SEEKER_CHAT_TEXTS.failed(SEEKER_CHAT_TEXTS.approvalExpired));
+                    logger.info({ event: "seeker.chat.approval_expired", chatId: row.id }, "seeker join request expired");
                     continue;
                 }
                 if (row.tgChatId !== null) nextAwaiting.set(String(row.tgChatId), row);
@@ -325,25 +340,31 @@ export function createChatRouter(
             }
             if (source !== "update" || invites.length === 0) return;
             const nowMs = opts.now().getTime();
-            if (nowMs < checksBlockedUntil) return;
-            for (const inv of [...invites]) {
-                const last = lastCheck.get(inv.chat.id);
-                if (last !== undefined && nowMs - last < INVITE_CHECK_GAP_MS) continue;
-                lastCheck.set(inv.chat.id, nowMs);
-                let info: ChatInfo | null;
-                try {
-                    info = await reader.checkInvite(inv.hash);
-                } catch (err) {
-                    if (err instanceof ReaderFloodWait) {
-                        checksBlockedUntil = nowMs + err.seconds * 1000;
-                        return;
-                    }
-                    if (err instanceof ReaderFatalError) throw err;
-                    logger.warn({ event: "seeker.chat.invite_check_failed", chatId: inv.chat.id, error: err instanceof Error ? err.message : String(err) }, "seeker invite check failed");
-                    continue;
+            if (nowMs - lastGlobalCheck < INVITE_CHECK_GLOBAL_GAP_MS) return;
+            const floodUntil = await opts.pacing.floodUntil();
+            if (floodUntil !== null && nowMs < floodUntil) return;
+
+            // Один рядок за раз: той, який найдовше не перевіряли.
+            const due = invites
+                .filter((i) => nowMs - (lastCheck.get(i.chat.id) ?? -Infinity) >= INVITE_CHECK_GAP_MS)
+                .sort((a, b) => (lastCheck.get(a.chat.id) ?? -Infinity) - (lastCheck.get(b.chat.id) ?? -Infinity))[0];
+            if (!due) return;
+            lastGlobalCheck = nowMs;
+            lastCheck.set(due.chat.id, nowMs);
+            let info: ChatInfo | null;
+            try {
+                info = await reader.checkInvite(due.hash);
+            } catch (err) {
+                if (err instanceof ReaderFloodWait) {
+                    await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
+                    logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "check_invite" }, "seeker flood wait");
+                    return;
                 }
-                if (info) await markJoined(inv.chat, info);
+                if (err instanceof ReaderFatalError) throw err;
+                logger.warn({ event: "seeker.chat.invite_check_failed", chatId: due.chat.id, error: err instanceof Error ? err.message : String(err) }, "seeker invite check failed");
+                return;
             }
+            if (info) await markJoined(due.chat, info);
         },
     };
 }
