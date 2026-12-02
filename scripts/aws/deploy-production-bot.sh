@@ -195,7 +195,8 @@ restore_rollback_runtime() {
   # --remove-orphans: a baseline compose without `seeker` must not leave the newer seeker running.
   "${selected[@]}" up -d --no-deps --force-recreate --remove-orphans bot || return 1
   # A baseline that already has `seeker` gets it back on the baseline image, not the failed one.
-  if "${selected[@]}" config --services | grep -qx seeker; then
+  services_list="$("${selected[@]}" config --services)" || return 1
+  if grep -qx seeker <<<"$services_list"; then
     "${selected[@]}" up -d --no-deps --force-recreate seeker || return 1
   fi
   wait_for_stable_container "$expected_command" "${selected[@]}" || return 1
@@ -334,4 +335,11 @@ fi
 wait_for_stable_container "$expected_command" "${selected[@]}"
 trap - ERR
 "${selected[@]}" ps
+# Seeker misconfiguration (idle on missing secrets, crash loop) is otherwise visible only in
+# CloudWatch. Informational: never fails or rolls back the deploy, live mode only.
+if [[ "$BOT_RUNTIME_MODE" == "live" ]]; then
+  echo "--- seeker status (informational) ---"
+  "${selected[@]}" ps seeker || true
+  "${selected[@]}" logs --no-color --tail 20 seeker || true
+fi
 echo "Production bot is healthy in $BOT_RUNTIME_MODE mode."
