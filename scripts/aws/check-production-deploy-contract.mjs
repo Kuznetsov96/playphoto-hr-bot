@@ -52,6 +52,8 @@ const requirements = [
         content.deploy,
         "set_env AWS_PARCELS_CANONICAL_READ_ENABLED"
     ],
+    ["mode script removes seeker on standby", content.mode, '"${live[@]}" rm -f seeker'],
+    ["mode script asserts no seeker remains", content.mode, 'ps -q seeker'],
     ["validate checks live command", content.validate, 'expected_command="start:live"'],
     ["validate checks the shadow flag", content.validate, "actual_shadow_flag"],
     ["validate checks the canonical flag", content.validate, "actual_canonical_flag"],
