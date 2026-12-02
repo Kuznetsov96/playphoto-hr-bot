@@ -1,3 +1,26 @@
 services:
   bot:
     command: ["npm", "run", "start:live"]
+
+  # Читач чатів пошуку роботи (Talent Radar). Лише в live-режимі, одна копія.
+  # Без healthcheck: валідація викату дивиться тільки на `bot`.
+  seeker:
+    image: ${BOT_IMAGE:?Set BOT_IMAGE to an immutable ECR digest}
+    command: ["npm", "run", "start:seeker"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    env_file:
+      - /opt/playphoto-bot/.env
+    depends_on:
+      redis:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.25
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:-eu-north-1}
+        awslogs-group: /playphoto/staging/bot
+        awslogs-stream: production-seeker
+        awslogs-create-group: "false"

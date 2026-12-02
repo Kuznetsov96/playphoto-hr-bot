@@ -17,6 +17,7 @@ AWS_REPLACEMENT_AUTO_CONFIRM_ENABLED="${AWS_REPLACEMENT_AUTO_CONFIRM_ENABLED:-fa
 AWS_PARCELS_CANONICAL_READ_ENABLED="${AWS_PARCELS_CANONICAL_READ_ENABLED:-false}"
 AWS_ACCESS_REVOCATIONS_ENABLED="${AWS_ACCESS_REVOCATIONS_ENABLED:-false}"
 AWS_DDS_API_WRITE_ENABLED="${AWS_DDS_API_WRITE_ENABLED:-false}"
+AWS_SEEKER_ENABLED="${AWS_SEEKER_ENABLED:-false}"
 AWS_RECRUITING_MIRROR_ENABLED="${AWS_RECRUITING_MIRROR_ENABLED:-false}"
 AWS_RECRUITING_SLOTS_ENABLED="${AWS_RECRUITING_SLOTS_ENABLED:-false}"
 AWS_RECRUITING_COMMANDS_ENABLED="${AWS_RECRUITING_COMMANDS_ENABLED:-false}"
@@ -86,6 +87,10 @@ if [[ "$AWS_PARCELS_CANONICAL_READ_ENABLED" != "true" && "$AWS_PARCELS_CANONICAL
 fi
 if [[ "$AWS_ACCESS_REVOCATIONS_ENABLED" != "true" && "$AWS_ACCESS_REVOCATIONS_ENABLED" != "false" ]]; then
   echo "AWS_ACCESS_REVOCATIONS_ENABLED must be true or false." >&2
+  exit 1
+fi
+if [[ "$AWS_SEEKER_ENABLED" != "true" && "$AWS_SEEKER_ENABLED" != "false" ]]; then
+  echo "AWS_SEEKER_ENABLED must be true or false." >&2
   exit 1
 fi
 if [[ "$AWS_DDS_API_WRITE_ENABLED" != "true" && "$AWS_DDS_API_WRITE_ENABLED" != "false" ]]; then
@@ -187,7 +192,12 @@ restore_rollback_runtime() {
   fi
 
   "${selected[@]}" config --quiet || return 1
-  "${selected[@]}" up -d --no-deps --force-recreate bot || return 1
+  # --remove-orphans: a baseline compose without `seeker` must not leave the newer seeker running.
+  "${selected[@]}" up -d --no-deps --force-recreate --remove-orphans bot || return 1
+  # A baseline that already has `seeker` gets it back on the baseline image, not the failed one.
+  if "${selected[@]}" config --services | grep -qx seeker; then
+    "${selected[@]}" up -d --no-deps --force-recreate seeker || return 1
+  fi
   wait_for_stable_container "$expected_command" "${selected[@]}" || return 1
   install -m 0600 \
     "$ROLLBACK_DIRECTORY/installed-release.env" \
@@ -293,6 +303,7 @@ set_env AWS_REPLACEMENT_AUTO_CONFIRM_ENABLED "$AWS_REPLACEMENT_AUTO_CONFIRM_ENAB
 set_env AWS_PARCELS_CANONICAL_READ_ENABLED "$AWS_PARCELS_CANONICAL_READ_ENABLED"
 set_env AWS_ACCESS_REVOCATIONS_ENABLED "$AWS_ACCESS_REVOCATIONS_ENABLED"
 set_env AWS_DDS_API_WRITE_ENABLED "$AWS_DDS_API_WRITE_ENABLED"
+set_env AWS_SEEKER_ENABLED "$AWS_SEEKER_ENABLED"
 set_env AWS_RECRUITING_MIRROR_ENABLED "$AWS_RECRUITING_MIRROR_ENABLED"
 set_env AWS_RECRUITING_SLOTS_ENABLED "$AWS_RECRUITING_SLOTS_ENABLED"
 set_env AWS_RECRUITING_COMMANDS_ENABLED "$AWS_RECRUITING_COMMANDS_ENABLED"
