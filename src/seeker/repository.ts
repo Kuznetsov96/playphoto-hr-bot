@@ -44,6 +44,7 @@ export interface SeekerRepository {
     recentHitByAuthor(tgId: bigint, since: Date): Promise<SeekerHitView | null>;
     addRepeat(hitId: string, chatTitle: string): Promise<void>;
     setGroupMessageId(hitId: string, messageId: number): Promise<void>;
+    getHitView(hitId: string): Promise<SeekerHitView | null>;
     markHit(hitId: string, status: "CONTACTED" | "REJECTED", by: bigint, byName: string): Promise<boolean>;
     undoHit(hitId: string, by: bigint): Promise<boolean>;
     listCities(): Promise<SeekerCity[]>;
@@ -103,6 +104,11 @@ export const seekerRepository: SeekerRepository = {
 
     async setGroupMessageId(hitId, messageId) {
         await prisma.seekerHit.update({ where: { id: hitId }, data: { groupMessageId: messageId } });
+    },
+
+    async getHitView(hitId) {
+        const hit = await prisma.seekerHit.findUnique({ where: { id: hitId } });
+        return hit ? toView(hit) : null;
     },
 
     async markHit(hitId, status, by, byName) {

@@ -18,6 +18,7 @@ import { supportHandlers, handleSupportMessage } from "./support.js";
 import { staffLogisticsHandlers } from "../modules/staff/handlers/logistics.js";
 import { preferencesHandlers } from "./preferences-flow.js";
 import { shootTaskHandlers } from "./shoot-tasks.js";
+import { seekerHandlers } from "./seeker.js";
 import { registerTrainingReviewHandlers } from "./training-review.js";
 import { bot } from "../core/bot.js";
 import { shouldRouteMessageToPrivateRoleFlows } from "../utils/message-routing.js";
@@ -75,6 +76,9 @@ handlers.use(preferencesHandlers);
 
 // Кнопки нагадувань фотографу про зйомки (план 4): sdp/sdd/sdc/sdb/sds, підписані, за ref.
 handlers.use(shootTaskHandlers);
+
+// Кнопки сповіщень «Пошук людей» у групі рекрутерів (sk:c/r/u/t); лише з SEEKER_CHAT_ID.
+handlers.use(seekerHandlers);
 
 // 0. Menus should be handled at root level now
 
