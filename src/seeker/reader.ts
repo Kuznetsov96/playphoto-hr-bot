@@ -57,6 +57,14 @@ export class ReaderRestricted extends Error {
     }
 }
 
+/** Чату немає ні в кеші сутностей, ні в діалогах (уже завантажених): після рестарту так виглядає чат, звідки вигнали. */
+export class ReaderNoEntity extends Error {
+    constructor(channelId: string) {
+        super(`chat ${channelId} is not among the reader's dialogs`);
+        this.name = "ReaderNoEntity";
+    }
+}
+
 export interface ChatInfo {
     tgChatId: bigint;
     title?: string;
@@ -87,7 +95,8 @@ export type InspectResult =
     /** Треба вступати: JoinChannel / ImportChatInvite. */
     | { kind: "joinable"; target: JoinTarget };
 
-export type MemberState = { state: "member"; info: ChatInfo } | { state: "removed"; code: string } | { state: "unknown" };
+/** unknown + reason "no_entity": чату немає серед діалогів — перевірити через посилання (inspect). */
+export type MemberState = { state: "member"; info: ChatInfo } | { state: "removed"; code: string } | { state: "unknown"; reason?: "no_entity" };
 
 /** Повідомлення з історії чату (догін після перепідключення). message = null — службове/порожнє, лише id. */
 export interface HistoryItem {
@@ -102,7 +111,10 @@ export interface ReaderHooks {
     /** Сесія перестала працювати поза join/leave (перевірка стану, помилка циклу оновлень). */
     onFatal?: (err: ReaderFatalError) => void;
     /** Будь-яке повідомлення з групи або UpdateChannel: так помічаємо схвалення заявки на вступ. */
-    onChatSeen?: (tgChatId: bigint, source: "message" | "update") => void | Promise<void>;
+    /** dateMs — коли надіслано повідомлення (лише для source "message"). */
+    onChatSeen?: (tgChatId: bigint, source: "message" | "update", dateMs?: number) => void | Promise<void>;
+    /** Зв'язок обірвався: зафіксувати курсори догону, поки живі повідомлення їх не посунули. */
+    onDisconnected?: () => void;
     /** GramJS сам перепідключився після обриву (не перший connect): час догнати пропущене. */
     onReconnected?: () => void;
 }
@@ -235,6 +247,7 @@ export function toIncoming(event: unknown): IncomingChatMessage | null {
         authorUsername: user ? usernameOf(user) : null,
         text,
         chatTitle,
+        ...(typeof msg.date === "number" ? { dateMs: msg.date * 1000 } : {}),
     };
 }
 
@@ -416,17 +429,26 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
     /** Доступ до каналу. Після рестарту кеш сутностей порожній — тоді один раз за процес завантажуємо діалоги. */
     async function inputChannel(channelId: bigint): Promise<Api.TypeInputChannel> {
         const peer = new Api.PeerChannel({ channelId: helpers.returnBigInt(channelId.toString()) });
+        const noEntity = (err: unknown): never => {
+            // Не помилка Telegram (GramJS: «Could not find the input entity») — чату немає серед діалогів.
+            if (classifyTelegramError(err).kind === "other" && !isReaderError(err)) throw new ReaderNoEntity(channelId.toString());
+            rethrow(err);
+        };
         try {
             return utils.getInputChannel(await client.getInputEntity(peer));
         } catch (err) {
-            if (dialogsLoaded) rethrow(err);
+            if (dialogsLoaded) noEntity(err);
             dialogsLoaded = true;
             try {
                 await client.getDialogs({});
             } catch (e) {
                 rethrow(e);
             }
-            return utils.getInputChannel(await client.getInputEntity(peer));
+            try {
+                return utils.getInputChannel(await client.getInputEntity(peer));
+            } catch (e) {
+                return noEntity(e);
+            }
         }
     }
 
@@ -452,6 +474,7 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
             return { state: "member", info: chatInfo(chat)! };
         } catch (err) {
             if (isReaderError(err)) throw err;
+            if (err instanceof ReaderNoEntity) return { state: "unknown", reason: "no_entity" };
             const c = classifyTelegramError(err);
             if (c.kind === "rpc" && REMOVED_CODES.has(c.code)) return { state: "removed", code: c.code };
             if (c.kind === "flood") throw new ReaderFloodWait(c.seconds);
@@ -557,9 +580,9 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
                 rethrow(err);
             }
 
-            const seenNow = async (tgChatId: bigint, source: "message" | "update") => {
+            const seenNow = async (tgChatId: bigint, source: "message" | "update", dateMs?: number) => {
                 try {
-                    await hooks.onChatSeen?.(tgChatId, source);
+                    await hooks.onChatSeen?.(tgChatId, source, dateMs);
                 } catch (err) {
                     if (err instanceof ReaderFatalError) hooks.onFatal?.(err);
                     else logger.warn({ event: "seeker.reader.chat_seen_failed", error: String(err) }, "seeker chat seen hook failed");
@@ -572,12 +595,14 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
                 const tgChatId = chatIdOfPeer(event.message?.peerId);
                 if (tgChatId === null) return; // особисті повідомлення ігноруємо повністю
                 const m = toIncoming(event);
+                const date = event.message?.date;
+                const dateMs = typeof date === "number" ? date * 1000 : undefined;
                 // Черга: спершу «чат помічено» (схвалення заявки чи повернення після видалення стає JOINED),
                 // потім конвеєр — тож повідомлення, що повернуло чат, обробляється вже як з читаного чату.
                 queue = queue
                     .then(async () => {
                         if (stopped) return;
-                        await seenNow(tgChatId, "message");
+                        await seenNow(tgChatId, "message", dateMs);
                         if (m && !stopped) await onMessage(m);
                     })
                     .catch((err) => logger.error({ event: "seeker.pipeline.failed", error: err instanceof Error ? err.message : String(err) }, "seeker pipeline failed"));
@@ -606,8 +631,10 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
                     return;
                 }
                 if (!isObj(update)) return;
-                if (update.state === UpdateConnectionState.disconnected) wasDisconnected = true;
-                else if (update.state === UpdateConnectionState.connected && wasDisconnected) {
+                if (update.state === UpdateConnectionState.disconnected) {
+                    if (!wasDisconnected) hooks.onDisconnected?.();
+                    wasDisconnected = true;
+                } else if (update.state === UpdateConnectionState.connected && wasDisconnected) {
                     wasDisconnected = false;
                     hooks.onReconnected?.();
                 }

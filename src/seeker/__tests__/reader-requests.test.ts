@@ -144,3 +144,19 @@ describe("memberState and history", () => {
         expect(await t.reader.history(-100777n, 1, 100)).toEqual({ kind: "removed", code: "CHANNEL_PRIVATE" });
     });
 });
+
+describe("a chat missing from dialogs after a restart", () => {
+    it("memberState says unknown with reason no_entity (so the router checks through the link)", async () => {
+        const t = withTelegram((r) => {
+            if (r.className === "channels.GetChannels") return rpc(400, "CHANNEL_INVALID", r);
+            if (r.className === "messages.GetDialogs") return new Api.messages.Dialogs({ dialogs: [], messages: [], chats: [], users: [] });
+            throw new Error(`unexpected ${r.className}`);
+        });
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        expect(await t.reader.memberState(-100777n)).toEqual({ state: "unknown", reason: "no_entity" });
+        // Діалоги вантажимо один раз за процес; далі — одразу no_entity.
+        expect(await t.reader.memberState(-100777n)).toEqual({ state: "unknown", reason: "no_entity" });
+        expect(t.calls.filter((c) => c === "messages.GetDialogs")).toHaveLength(1);
+        expect(t.calls.every((c) => c === "channels.GetChannels" || c === "messages.GetDialogs")).toBe(true);
+    });
+});

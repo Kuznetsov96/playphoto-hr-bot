@@ -8,7 +8,7 @@ vi.mock("../../db/core.js", () => ({ default: {} }));
 const { ReaderFatalError, ReaderFloodWait, ReaderRestricted } = await import("../reader.js");
 const {
     acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
-    createChatRouter, createCheckLimiter, catchUpChats, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, parseMaxJoinsPerDay,
+    createChatRouter, createCheckLimiter, catchUpChats, createCatchUpScheduler, mergeCursors, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, parseMaxJoinsPerDay,
 } = await import("../runtime.js");
 const { kyivWallToUtc } = await import("../join-window.js");
 
@@ -767,18 +767,122 @@ describe("createChatRouter", () => {
         expect(s.notifyGroup).toHaveBeenCalledTimes(1);
     });
 
-    it("a message from a chat the reader was removed from brings it back: JOINED, «Back in …», and the message is read", async () => {
-        const rows = [chatRow({ id: "c1", state: "FAILED", stateDetail: REMOVED, tgChatId: -1001n, title: "Робота Самбір", city: "Sambir" })];
+    it("a message sent after the removal brings the chat back: JOINED, DM «Back in …», the message is read; the group only after a confirming check", async () => {
+        const rows = [chatRow({ id: "c1", state: "FAILED", stateDetail: REMOVED, tgChatId: -1001n, title: "Робота Самбір", city: "Sambir", updatedAt: new Date(T0) })];
         const s = routerSetup(rows);
         await s.router.refresh();
         expect(s.router.accept(msg())).toBeNull();
-        await s.router.onChatSeen(-1001n, "message");
+        await s.router.onChatSeen(-1001n, "message", T0 + 30_000);
         expect(rows[0]).toMatchObject({ state: "JOINED", stateDetail: null });
         expect(s.send).toHaveBeenCalledWith("c1", "Back in Робота Самбір · Sambir — reading again.", undefined);
-        expect(s.notifyGroup).toHaveBeenCalledWith("Back in Робота Самбір · Sambir — reading again.", undefined);
+        expect(s.notifyGroup).not.toHaveBeenCalled();
         expect(s.router.accept(msg())).toMatchObject({ chatTitle: "Робота Самбір" });
-        await s.router.onChatSeen(-1001n, "message");
+        await s.router.onChatSeen(-1001n, "message", T0 + 40_000);
         expect(s.send).toHaveBeenCalledTimes(1);
+        // Підтвердження: одна перевірка членства (через межу) — тоді і в групу.
+        s.reader.memberState.mockResolvedValueOnce({ state: "member", info: { tgChatId: -1001n, title: "Робота Самбір" } });
+        await s.router.periodicCheck();
+        expect(s.reader.memberState).toHaveBeenCalledTimes(1);
+        expect(s.notifyGroup).toHaveBeenCalledWith("Back in Робота Самбір · Sambir — reading again.", undefined);
+    });
+
+    it("a message sent before the removal was recorded (or without a date) proves nothing", async () => {
+        const rows = [chatRow({ id: "c1", state: "FAILED", stateDetail: REMOVED, tgChatId: -1001n, updatedAt: new Date(T0) })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "message", T0 - 1000);
+        await s.router.onChatSeen(-1001n, "message", T0);
+        await s.router.onChatSeen(-1001n, "message");
+        expect(rows[0]!.state).toBe("FAILED");
+        expect(s.send).not.toHaveBeenCalled();
+    });
+
+    it("removed in this process: an old message queued behind the removal does not flip it back", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, updatedAt: new Date(T0 - DAY) })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        s.advance(10 * MIN);
+        s.reader.memberState.mockResolvedValueOnce({ state: "removed", code: "LEFT" });
+        await s.router.onChatSeen(-1001n, "update");
+        expect(rows[0]!.state).toBe("FAILED");
+        await s.router.onChatSeen(-1001n, "message", T0 + 5 * MIN); // надіслано до того, як ми помітили
+        expect(rows[0]!.state).toBe("FAILED");
+    });
+
+    it("an unconfirmed return that the check finds removed again is reported removed, never «Back in» to the group", async () => {
+        const rows = [chatRow({ id: "c1", state: "FAILED", stateDetail: REMOVED, tgChatId: -1001n, updatedAt: new Date(T0) })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "message", T0 + 1000);
+        s.reader.memberState.mockResolvedValueOnce({ state: "removed", code: "LEFT" });
+        await s.router.periodicCheck();
+        expect(rows[0]).toMatchObject({ state: "FAILED", stateDetail: REMOVED });
+        expect(s.notifyGroup.mock.calls.every((c) => !String(c[0]).startsWith("Back in"))).toBe(true);
+    });
+
+    it("approval is announced to the group too", async () => {
+        const rows = [chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n, title: "Закритий", city: "Lviv" })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "message", T0);
+        expect(s.notifyGroup).toHaveBeenCalledWith("Approved: Закритий · Lviv — reading from now on", undefined);
+    });
+
+    it("an UpdateChannel check refused by the limit is not lost: periodicCheck serves it first", async () => {
+        const rows = [chatRow({ id: "a", state: "JOINED", tgChatId: -1001n }), chatRow({ id: "b", state: "JOINED", tgChatId: -1002n })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "update"); // бере межу
+        await s.router.onChatSeen(-1002n, "update"); // межа не пустила
+        expect(s.reader.memberState.mock.calls.map((c) => c[0])).toEqual([-1001n]);
+        s.advance(MIN);
+        s.reader.memberState.mockResolvedValueOnce({ state: "removed", code: "LEFT" });
+        await s.router.periodicCheck();
+        expect(s.reader.memberState.mock.calls.map((c) => c[0])).toEqual([-1001n, -1002n]);
+        expect(rows[1]!.state).toBe("FAILED");
+    });
+
+    it("a fresh join is checked within 4–9 min (captcha kicks), before the regular round", async () => {
+        const rows = [chatRow({ id: "old", state: "JOINED", tgChatId: -1001n }), chatRow({ id: "new", state: "PENDING_JOIN" })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        Object.assign(rows[1]!, { state: "JOINED", tgChatId: -1002n });
+        await s.router.refresh();
+        s.advance(4 * MIN);
+        await s.router.periodicCheck();
+        expect(s.reader.memberState.mock.calls.map((c) => c[0])).toEqual([-1002n]);
+    });
+
+    it("after a restart a chat missing from dialogs is checked through its link: joinable → removed", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, inviteLink: "https://t.me/rabota" })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        s.advance(4 * MIN);
+        s.reader.memberState.mockResolvedValueOnce({ state: "unknown", reason: "no_entity" });
+        await s.router.periodicCheck();
+        expect(rows[0]!.state).toBe("JOINED");
+        await s.router.periodicCheck(); // межа раз на хвилину
+        expect(s.reader.inspect).not.toHaveBeenCalled();
+        s.advance(MIN);
+        s.reader.inspect.mockResolvedValueOnce({ kind: "joinable", target: { kind: "channel", channelId: "1", accessHash: "2", info: { tgChatId: -1001n } } });
+        await s.router.periodicCheck();
+        expect(s.reader.inspect).toHaveBeenCalledWith({ kind: "public", username: "rabota" });
+        expect(rows[0]).toMatchObject({ state: "FAILED", stateDetail: REMOVED });
+    });
+
+    it("…and member → stays reading", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, inviteLink: "https://t.me/+abc" })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        s.advance(4 * MIN);
+        s.reader.memberState.mockResolvedValueOnce({ state: "unknown", reason: "no_entity" });
+        await s.router.periodicCheck();
+        s.advance(MIN);
+        s.reader.inspect.mockResolvedValueOnce({ kind: "member", info: { tgChatId: -1001n } });
+        await s.router.periodicCheck();
+        expect(s.reader.inspect).toHaveBeenCalledWith({ kind: "invite", hash: "abc" });
+        expect(rows[0]!.state).toBe("JOINED");
+        expect(s.notifyGroup).not.toHaveBeenCalled();
     });
 
     it("other FAILED rows never come back by a message", async () => {
@@ -822,7 +926,37 @@ describe("catchUpChats", () => {
         expect(s.reader.history).toHaveBeenCalledWith(-1001n, 50, 100);
         expect(s.fed.map((m) => m.messageId)).toEqual([52, 55]);
         expect(rows[0]!.lastSeenMessageId).toBe(55);
-        expect(r).toEqual({ chats: 1, fed: 2 });
+        expect(r).toMatchObject({ chats: 1, fed: 2 });
+        expect(r.leftover.size).toBe(0);
+    });
+
+    it("a failing message stops that chat at the last processed id and moves on; nothing is lost", async () => {
+        const rows = [chatRow({ id: "a", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 }), chatRow({ id: "b", state: "JOINED", tgChatId: -1002n, lastSeenMessageId: 20 })];
+        const s = catchSetup(rows);
+        s.reader.history.mockImplementation(async (tg) => ({
+            kind: "ok",
+            items: tg === -1001n ? [item(11, MIN), item(12, MIN), item(13, MIN)] : [item(21, MIN)],
+        }));
+        const feed = vi.fn(async (m: IncomingChatMessage) => {
+            if (m.messageId === 12) throw new Error("bedrock down");
+        });
+        const r = await catchUpChats(s.repo as never, s.reader, {
+            feed, onRemoved: async () => {}, now: () => new Date(NOW), sleep: async () => {}, stopped: () => false, pacing: s.pacing, random: () => 0,
+        });
+        expect(feed.mock.calls.map((c) => c[0].messageId).sort()).toEqual([11, 12, 21]);
+        expect(rows[0]!.lastSeenMessageId).toBe(11);
+        expect(rows[1]!.lastSeenMessageId).toBe(21);
+        expect([...r.leftover]).toEqual([["-1001", 11]]);
+    });
+
+    it("the snapshot cursor wins over a cursor that live messages already moved", async () => {
+        const rows = [chatRow({ id: "a", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 90 })];
+        const s = catchSetup(rows);
+        await catchUpChats(s.repo as never, s.reader, {
+            feed: async () => {}, onRemoved: async () => {}, now: () => new Date(NOW), sleep: async () => {}, stopped: () => false, pacing: s.pacing,
+            cursors: new Map([["-1001", 50]]),
+        });
+        expect(s.reader.history).toHaveBeenCalledWith(-1001n, 50, 100);
     });
 
     it("no cursor, a paused chat or a paused city: nothing is fetched", async () => {
@@ -903,5 +1037,112 @@ describe("parseMaxJoinsPerDay", () => {
         expect(parseMaxJoinsPerDay("50")).toEqual({ value: 20, invalid: false });
         expect(parseMaxJoinsPerDay("abc")).toEqual({ value: 10, invalid: true });
         expect(parseMaxJoinsPerDay("2.5")).toEqual({ value: 10, invalid: true });
+    });
+});
+
+describe("createCatchUpScheduler", () => {
+    function sched() {
+        let now = T0;
+        const timers: { at: number; fn: () => void }[] = [];
+        const runs: Map<string, number>[] = [];
+        let finish: ((left: Map<string, number>) => void) | null = null;
+        const sch = createCatchUpScheduler({
+            now: () => now,
+            schedule: (fn, ms) => timers.push({ at: now + ms, fn }),
+            run: (from) => {
+                runs.push(from);
+                return new Promise((resolve) => { finish = resolve; });
+            },
+        });
+        const flush = () => new Promise((r) => setTimeout(r, 0));
+        return {
+            sch, runs, timers, flush,
+            advance: async (ms: number) => {
+                now += ms;
+                for (const t of timers.splice(0).filter((x) => { if (x.at <= now) return true; timers.push(x); return false; })) t.fn();
+                await flush();
+            },
+            finish: async (left = new Map<string, number>()) => { finish!(left); await flush(); },
+        };
+    }
+    const snap = (k: string, v: number) => new Map([[k, v]]);
+
+    it("snapshot at disconnect is used, not cursors moved by live messages later", async () => {
+        const t = sched();
+        t.sch.begin(snap("a", 10));
+        await t.finish();
+        t.sch.disconnected(snap("a", 20));
+        await t.advance(5 * MIN);
+        t.sch.connected();
+        expect(t.runs.at(-1)).toEqual(snap("a", 20));
+    });
+
+    it("a reconnect during a running catch-up gives exactly one trailing catch-up", async () => {
+        const t = sched();
+        t.sch.begin(snap("a", 10));
+        t.sch.disconnected(snap("a", 15));
+        await t.advance(MIN);
+        t.sch.connected();
+        t.sch.disconnected(snap("b", 5));
+        await t.advance(MIN);
+        t.sch.connected();
+        expect(t.runs).toHaveLength(1);
+        await t.finish();
+        await t.advance(5 * MIN);
+        expect(t.runs).toHaveLength(2);
+        expect(t.runs[1]).toEqual(new Map([["a", 15], ["b", 5]]));
+    });
+
+    it("leftover goes back into the next snapshot", async () => {
+        const t = sched();
+        t.sch.begin(snap("a", 10));
+        await t.finish(snap("a", 11));
+        t.sch.disconnected(snap("b", 3));
+        await t.advance(3 * MIN);
+        t.sch.connected();
+        expect(t.runs[1]).toEqual(new Map([["a", 11], ["b", 3]]));
+    });
+
+    it("disconnects shorter than 30 s do not start a catch-up (the snapshot waits for the next one)", async () => {
+        const t = sched();
+        t.sch.begin(snap("a", 1));
+        await t.finish();
+        await t.advance(10 * MIN);
+        t.sch.disconnected(snap("a", 7));
+        await t.advance(29_000);
+        t.sch.connected();
+        expect(t.runs).toHaveLength(1);
+        t.sch.disconnected(snap("a", 9));
+        await t.advance(31_000);
+        t.sch.connected();
+        expect(t.runs).toHaveLength(2);
+        expect(t.runs[1]).toEqual(snap("a", 7));
+    });
+
+    it("flapping grows the pause up to 15 min, quiet resets it to 2 min", async () => {
+        const t = sched();
+        t.sch.begin(snap("a", 1));
+        await t.finish();
+        for (let i = 0; i < 6; i++) {
+            t.sch.disconnected(snap("a", 1));
+            await t.advance(40_000);
+            t.sch.connected();
+        }
+        expect(t.sch.state().gap).toBe(15 * MIN);
+        expect(t.runs).toHaveLength(1);
+        await t.advance(16 * MIN);
+        expect(t.runs).toHaveLength(2);
+        await t.finish();
+        await t.advance(20 * MIN);
+        t.sch.disconnected(snap("a", 2));
+        await t.advance(40_000);
+        t.sch.connected();
+        expect(t.runs).toHaveLength(3);
+        expect(t.sch.state().gap).toBe(2 * MIN);
+    });
+
+    it("mergeCursors keeps the earliest cursor", () => {
+        expect(mergeCursors(snap("a", 5), new Map([["a", 3], ["b", 9]]))).toEqual(new Map([["a", 3], ["b", 9]]));
+        expect(mergeCursors(null, snap("a", 5))).toEqual(snap("a", 5));
     });
 });

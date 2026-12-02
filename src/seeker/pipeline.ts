@@ -13,6 +13,8 @@ export interface IncomingChatMessage {
     authorUsername: string | null;
     text: string;
     chatTitle: string;
+    /** Коли повідомлення надіслано (Telegram date, мс); з подій GramJS і з історії. */
+    dateMs?: number;
 }
 
 export interface PipelineDeps {

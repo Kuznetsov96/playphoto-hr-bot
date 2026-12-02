@@ -588,17 +588,19 @@ export interface ChatRouter {
     knows(tgChatId: bigint): boolean;
     /**
      * Помітили чат. Повідомлення — доказ членства: заявка схвалена (JOINED) або акаунт повернувся у чат, звідки його
-     * вигнали (JOINED + «Back in …»). UpdateChannel / «видалено акаунт» — перевірка членства запитом-читанням:
-     * читаний чат без членства → FAILED «Removed…» і повідомлення з кнопкою.
+     * вигнали — лише якщо повідомлення надіслано ПІСЛЯ того, як ми записали видалення (dateMs). UpdateChannel /
+     * «видалено акаунт» — перевірка членства запитом-читанням: читаний чат без членства → FAILED «Removed…».
      */
-    onChatSeen(tgChatId: bigint, source: "message" | "update"): Promise<void>;
-    /** Раз на прохід: щонайбільше одна перевірка членства читаного чату раз на випадкові 4–9 хв. */
+    onChatSeen(tgChatId: bigint, source: "message" | "update", dateMs?: number): Promise<void>;
+    /** Раз на прохід: спершу відкладені перевірки (свіжі вступи, відмовлені межею, «Back in» без підтвердження), далі одна читаного чату раз на 4–9 хв. */
     periodicCheck(): Promise<void>;
     /** Вигнали з чату (перевірка, догін): FAILED і два нових повідомлення. */
     removed(chat: SeekerChat): Promise<void>;
 }
 
 type RouterRepo = ChatRepo & Pick<SeekerRepository, "chatsInStates" | "markRemoved" | "restoreRemoved">;
+
+type CheckResult<T> = { ran: false } | { ran: true; value: T | null };
 
 /**
  * Фільтр у пам'яті: повідомлення з чужих діалогів відсіюються без запиту до бази.
@@ -607,7 +609,7 @@ type RouterRepo = ChatRepo & Pick<SeekerRepository, "chatsInStates" | "markRemov
  */
 export function createChatRouter(
     repo: RouterRepo,
-    reader: Pick<ReaderPort, "checkInvite" | "checkMembership" | "memberState">,
+    reader: Pick<ReaderPort, "checkInvite" | "checkMembership" | "memberState" | "inspect">,
     opts: { now: () => Date; edit: Edit; send?: Send; notifyGroup?: NotifyGroup; pacing: JoinPacing; limiter: CheckLimiter; random?: Random },
 ): ChatRouter {
     const random = opts.random ?? Math.random;
@@ -620,6 +622,18 @@ export function createChatRouter(
     const nextCheck = new Map<string, number>();
     const lastPeriodic = new Map<string, number>();
     let nextPeriodicAt: number | null = null;
+    /** Відкладені перевірки членства: id рядка → не раніше. Ідуть першими в periodicCheck. */
+    const pending = new Map<string, number>();
+    /** Чату немає серед діалогів — наступна перевірка через посилання (inspect). */
+    const needsInspect = new Set<string>();
+    /** Повернулись за повідомленням: у групу «Back in …» — лише після підтвердження запитом. */
+    const backUnconfirmed = new Set<string>();
+    /** Коли ми записали видалення (мс); після рестарту — updatedAt рядка FAILED. */
+    const removedAt = new Map<string, number>();
+    let seenIds: Set<string> | null = null;
+
+    const nowMs = () => opts.now().getTime();
+    nextPeriodicAt = nowMs() + randomCheckGapMs(random);
 
     async function markJoined(chat: SeekerChat, info: ChatInfo): Promise<void> {
         awaiting.delete(String(info.tgChatId));
@@ -632,8 +646,12 @@ export function createChatRouter(
         }
         await repo.setChatState(chat.id, "JOINED", infoPatch(info));
         track({ ...chat, state: "JOINED", tgChatId: info.tgChatId, title: info.title ?? chat.title });
+        // Капча-боти виганяють за кілька хвилин: свіжий чат перевіряємо раніше за чергу.
+        pending.set(chat.id, nowMs() + randomCheckGapMs(random));
         await safeEdit(opts.edit, chat.id, SEEKER_CHAT_TEXTS.joined);
-        await safeSend(opts.send, chat.id, `Approved: ${chatNoticeLabel(chat, info.title)} — reading from now on`);
+        const text = `Approved: ${chatNoticeLabel(chat, info.title)} — reading from now on`;
+        await safeSend(opts.send, chat.id, text);
+        await safeGroup(opts.notifyGroup, text);
         logger.info({ event: "seeker.chat.approved", chatId: chat.id }, "seeker join approved");
     }
 
@@ -650,21 +668,32 @@ export function createChatRouter(
         reading.delete(String(tgChatId));
     }
 
-    /** Акаунт повернувся в чат, звідки його вигнали: JOINED і «Back in …» тому, хто додав, і в групу. */
-    async function markBack(chat: SeekerChat, info: ChatInfo): Promise<void> {
+    /**
+     * Акаунт повернувся в чат, звідки його вигнали: JOINED і «Back in …» тому, хто додав.
+     * У групу — лише коли членство підтверджено запитом (confirmed); інакше підтвердимо найближчою перевіркою.
+     */
+    async function markBack(chat: SeekerChat, info: ChatInfo, confirmed: boolean): Promise<void> {
         gone.delete(String(info.tgChatId));
-        const patch = infoPatch(info);
-        if (!(await repo.restoreRemoved(chat.id, REMOVED_DETAIL, patch))) return;
-        track({ ...chat, state: "JOINED", title: info.title ?? chat.title });
+        if (!(await repo.restoreRemoved(chat.id, REMOVED_DETAIL, infoPatch(info)))) return;
+        removedAt.delete(chat.id);
+        track({ ...chat, state: "JOINED", stateDetail: null, title: info.title ?? chat.title });
         const label = chatNoticeLabel(chat, info.title);
         await safeSend(opts.send, chat.id, radarNotices.back(label));
-        await safeGroup(opts.notifyGroup, radarNotices.back(label));
-        logger.info({ event: "seeker.chat.back", chatId: chat.id, via: "message" }, "seeker back in a chat");
+        if (confirmed) await safeGroup(opts.notifyGroup, radarNotices.back(label));
+        else {
+            backUnconfirmed.add(chat.id);
+            pending.set(chat.id, nowMs());
+        }
+        logger.info({ event: "seeker.chat.back", chatId: chat.id, confirmed }, "seeker back in a chat");
     }
 
     async function removed(chat: SeekerChat): Promise<void> {
         untrack(chat.tgChatId);
+        pending.delete(chat.id);
+        needsInspect.delete(chat.id);
+        backUnconfirmed.delete(chat.id);
         if (!(await repo.markRemoved(chat.id, REMOVED_DETAIL))) return;
+        removedAt.set(chat.id, nowMs());
         if (chat.tgChatId !== null) gone.set(String(chat.tgChatId), { ...chat, state: "FAILED", stateDetail: REMOVED_DETAIL });
         const label = chatNoticeLabel(chat);
         await safeSend(opts.send, chat.id, radarNotices.removed(label), { captcha: true });
@@ -676,12 +705,12 @@ export function createChatRouter(
      * Запит-перевірка з межами: раз на хвилину загалом, не під час FLOOD_WAIT. ran: false — межа не пустила;
      * value: null — перевірка зірвалась (або сама нічого не знайшла).
      */
-    async function guardedCheck<T>(chatId: string, op: string, check: () => Promise<T>): Promise<{ ran: false } | { ran: true; value: T | null }> {
-        const nowMs = opts.now().getTime();
+    async function guardedCheck<T>(chatId: string, op: string, check: () => Promise<T>): Promise<CheckResult<T>> {
+        const at = nowMs();
         const floodUntil = await opts.pacing.floodUntil();
-        if (floodUntil !== null && nowMs < floodUntil) return { ran: false };
-        if (!opts.limiter.take(nowMs)) return { ran: false };
-        nextCheck.set(chatId, nowMs + randomCheckGapMs(random));
+        if (floodUntil !== null && at < floodUntil) return { ran: false };
+        if (!opts.limiter.take(at)) return { ran: false };
+        nextCheck.set(chatId, at + randomCheckGapMs(random));
         try {
             return { ran: true, value: await check() };
         } catch (err) {
@@ -695,14 +724,67 @@ export function createChatRouter(
             return { ran: true, value: null };
         }
     }
-    const value = <T,>(r: { ran: false } | { ran: true; value: T | null }): T | null => (r.ran ? r.value : null);
+    const value = <T,>(r: CheckResult<T>): T | null => (r.ran ? r.value : null);
 
-    const due = (chatId: string, nowMs: number) => nowMs >= (nextCheck.get(chatId) ?? -Infinity);
+    const due = (chatId: string, at: number) => at >= (nextCheck.get(chatId) ?? -Infinity);
+
+    /** Підсумок перевірки читаного чату: member (у т.ч. підтвердження «Back in»), removed, unknown. */
+    async function settleReading(chat: SeekerChat, state: "member" | "removed" | "unknown", info?: ChatInfo): Promise<void> {
+        if (state === "removed") {
+            if (chat.tgChatId !== null && reading.has(String(chat.tgChatId))) await removed(chat);
+            return;
+        }
+        if (state === "member" && backUnconfirmed.delete(chat.id)) {
+            await safeGroup(opts.notifyGroup, radarNotices.back(chatNoticeLabel(chat, info?.title)));
+        }
+    }
+
+    /** Членство читаного чату; чату немає серед діалогів — наступна перевірка через посилання. */
+    async function checkReading(chat: SeekerChat): Promise<boolean> {
+        if (needsInspect.has(chat.id)) return inspectReading(chat);
+        const r = await guardedCheck(chat.id, "member_state", () => reader.memberState(chat.tgChatId!));
+        if (!r.ran) return false;
+        const st = r.value;
+        if (st?.state === "unknown" && st.reason === "no_entity") {
+            needsInspect.add(chat.id);
+            pending.set(chat.id, nowMs());
+            return true;
+        }
+        if (st) await settleReading(chat, st.state, st.state === "member" ? st.info : undefined);
+        return true;
+    }
+
+    /** Після рестарту чату, звідки вигнали, немає в діалогах: inspect за посиланням (лише читання). */
+    async function inspectReading(chat: SeekerChat): Promise<boolean> {
+        const link = parseChatLink(chat.inviteLink);
+        if (link.kind === "invalid") {
+            needsInspect.delete(chat.id);
+            return true;
+        }
+        const r = await guardedCheck(chat.id, "inspect_member", () => reader.inspect(link));
+        if (!r.ran) return false;
+        needsInspect.delete(chat.id);
+        const res = r.value;
+        if (res?.kind === "joinable") await settleReading(chat, "removed");
+        else if (res?.kind === "member") await settleReading(chat, "member", res.info);
+        return true;
+    }
+
+    /** Рядок «вигнали»: членство підтверджено запитом — повертаємо з «Back in» і в групу. */
+    async function checkGone(chat: SeekerChat): Promise<boolean> {
+        const r = await guardedCheck(chat.id, "member_state", () => reader.memberState(chat.tgChatId!));
+        if (!r.ran) return false;
+        const st = r.value;
+        if (st?.state === "member" && chat.tgChatId !== null && gone.has(String(chat.tgChatId))) await markBack(chat, st.info, true);
+        return true;
+    }
+
+    const byId = (id: string): SeekerChat | undefined => [...reading.values()].find((c) => c.id === id) ?? [...gone.values()].find((c) => c.id === id);
 
     return {
         async refresh() {
             const rows = await repo.chatsInStates(["JOINED", "AWAITING_APPROVAL", "FAILED"]);
-            const nowMs = opts.now().getTime();
+            const at = nowMs();
             const nextJoined = new Map<string, string | null>();
             const nextReading = new Map<string, SeekerChat>();
             const nextAwaiting = new Map<string, SeekerChat>();
@@ -710,18 +792,24 @@ export function createChatRouter(
             const nextInvites: { chat: SeekerChat; hash: string }[] = [];
             for (const row of rows) {
                 if (row.state === "FAILED") {
-                    if (isRemovedFailure(row) && row.tgChatId !== null) nextGone.set(String(row.tgChatId), row);
+                    if (isRemovedFailure(row) && row.tgChatId !== null) {
+                        nextGone.set(String(row.tgChatId), row);
+                        // Після рестарту — updatedAt (markRemoved його ставить; пізніші правки лише посувають уперед — суворіше).
+                        if (!removedAt.has(row.id)) removedAt.set(row.id, row.updatedAt.getTime());
+                    }
                     continue;
                 }
                 if (row.state === "JOINED") {
                     if (row.tgChatId !== null) {
                         nextReading.set(String(row.tgChatId), row);
                         if (row.active) nextJoined.set(String(row.tgChatId), row.title);
+                        // Щойно вступили (не на першому читанні): капча може вигнати за хвилини — перевірити раніше.
+                        if (seenIds && !seenIds.has(row.id) && !pending.has(row.id)) pending.set(row.id, at + randomCheckGapMs(random));
                     }
                     continue;
                 }
                 // updatedAt — момент переходу в AWAITING_APPROVAL (пізніші правки лише подовжують очікування).
-                if (nowMs - row.updatedAt.getTime() > APPROVAL_WAIT_MS) {
+                if (at - row.updatedAt.getTime() > APPROVAL_WAIT_MS) {
                     await repo.setChatState(row.id, "FAILED", { stateDetail: SEEKER_CHAT_TEXTS.approvalExpired });
                     await safeEdit(opts.edit, row.id, SEEKER_CHAT_TEXTS.failed(SEEKER_CHAT_TEXTS.approvalExpired));
                     await safeSend(opts.send, row.id, `Not approved in 14 days: ${chatNoticeLabel(row)}`);
@@ -739,6 +827,8 @@ export function createChatRouter(
             awaiting = nextAwaiting;
             gone = nextGone;
             invites = nextInvites;
+            seenIds = new Set([...nextReading.values(), ...nextGone.values()].map((r) => r.id));
+            for (const id of pending.keys()) if (!seenIds.has(id)) pending.delete(id);
         },
 
         accept(m) {
@@ -754,26 +844,28 @@ export function createChatRouter(
 
         removed,
 
-        async onChatSeen(tgChatId, source) {
+        async onChatSeen(tgChatId, source, dateMs) {
             const key = String(tgChatId);
-            const nowMs = opts.now().getTime();
+            const at = nowMs();
             const read = reading.get(key);
             if (read) {
                 // Повідомлення — доказ членства. UpdateChannel буває і на зміну назви — перевіряємо, з межами частоти.
-                if (source === "message" || !due(read.id, nowMs)) return;
-                const st = value(await guardedCheck(read.id, "member_state", () => reader.memberState(tgChatId)));
-                if (st?.state === "removed" && reading.has(key)) await removed(read);
+                if (source === "message" || !due(read.id, at)) return;
+                // Межа не пустила — не губимо: перевіримо першочергово в periodicCheck.
+                if (!(await checkReading(read))) pending.set(read.id, Math.min(pending.get(read.id) ?? Infinity, at));
                 return;
             }
             const lost = gone.get(key);
             if (lost) {
                 if (source === "message") {
-                    await markBack(lost, { tgChatId });
+                    // Повідомлення, надіслане до того, як ми записали видалення, нічого не доводить.
+                    const since = removedAt.get(lost.id) ?? lost.updatedAt.getTime();
+                    if (dateMs === undefined || dateMs <= since) return;
+                    await markBack(lost, { tgChatId }, false);
                     return;
                 }
-                if (!due(lost.id, nowMs)) return;
-                const st = value(await guardedCheck(lost.id, "member_state", () => reader.memberState(tgChatId)));
-                if (st?.state === "member" && gone.has(key)) await markBack(lost, st.info);
+                if (!due(lost.id, at)) return;
+                if (!(await checkGone(lost))) pending.set(lost.id, Math.min(pending.get(lost.id) ?? Infinity, at));
                 return;
             }
             const known = awaiting.get(key);
@@ -784,7 +876,7 @@ export function createChatRouter(
                     await markJoined(known, { tgChatId });
                     return;
                 }
-                if (!due(known.id, nowMs)) return;
+                if (!due(known.id, at)) return;
                 const info = value(await guardedCheck(known.id, "check_membership", () => reader.checkMembership(tgChatId)));
                 if (info && awaiting.has(key)) await markJoined(known, info);
                 return;
@@ -792,7 +884,7 @@ export function createChatRouter(
             if (source !== "update" || invites.length === 0) return;
             // Один рядок за раз: той, який найдовше не перевіряли.
             const next = invites
-                .filter((i) => due(i.chat.id, nowMs))
+                .filter((i) => due(i.chat.id, at))
                 .sort((a, b) => (nextCheck.get(a.chat.id) ?? -Infinity) - (nextCheck.get(b.chat.id) ?? -Infinity))[0];
             if (!next) return;
             const info = value(await guardedCheck(next.chat.id, "check_invite", () => reader.checkInvite(next.hash)));
@@ -800,16 +892,26 @@ export function createChatRouter(
         },
 
         async periodicCheck() {
-            const nowMs = opts.now().getTime();
-            if (nextPeriodicAt === null) nextPeriodicAt = nowMs + randomCheckGapMs(random);
-            if (nowMs < nextPeriodicAt || reading.size === 0) return;
+            const at = nowMs();
+            // Відкладені — першими (найраніші), кожна в межах спільного ліміту.
+            const first = [...pending.entries()].filter(([, t]) => t <= at).sort((a, b) => a[1] - b[1])[0];
+            if (first) {
+                const chat = byId(first[0]);
+                if (!chat || chat.tgChatId === null) {
+                    pending.delete(first[0]);
+                    return;
+                }
+                const ran = reading.has(String(chat.tgChatId)) ? await checkReading(chat) : await checkGone(chat);
+                if (ran && !needsInspect.has(chat.id)) pending.delete(chat.id);
+                if (ran) lastPeriodic.set(chat.id, at);
+                return;
+            }
+            if (nextPeriodicAt === null) nextPeriodicAt = at + randomCheckGapMs(random);
+            if (at < nextPeriodicAt || reading.size === 0) return;
             const chat = [...reading.values()].sort((a, b) => (lastPeriodic.get(a.id) ?? -Infinity) - (lastPeriodic.get(b.id) ?? -Infinity))[0]!;
-            const r = await guardedCheck(chat.id, "member_state", () => reader.memberState(chat.tgChatId!));
-            if (!r.ran) return; // межа чи FLOOD_WAIT — спробуємо наступного проходу
-            lastPeriodic.set(chat.id, nowMs);
-            nextPeriodicAt = nowMs + randomCheckGapMs(random);
-            const st = r.value;
-            if (st?.state === "removed" && chat.tgChatId !== null && reading.has(String(chat.tgChatId))) await removed(chat);
+            if (!(await checkReading(chat))) return; // межа чи FLOOD_WAIT — спробуємо наступного проходу
+            lastPeriodic.set(chat.id, at);
+            nextPeriodicAt = at + randomCheckGapMs(random);
         },
     };
 }
@@ -821,10 +923,22 @@ export const CATCH_UP_MAX_AGE_MS = 12 * 60 * 60_000;
 export const CATCH_UP_PAUSE_MIN_MS = 2_000;
 export const CATCH_UP_PAUSE_MAX_MS = 6_000;
 
+/** Курсори догону: tgChatId (рядок) → id останнього обробленого повідомлення. */
+export type Cursors = Map<string, number>;
+
+export interface CatchUpResult {
+    chats: number;
+    fed: number;
+    /** Чати, які не догнали до кінця (збій конвеєра, FLOOD_WAIT, зупинка): курсор, з якого продовжити. */
+    leftover: Cursors;
+}
+
 /**
  * Для кожного читаного активного чату (випадковий порядок, пауза 2–6 с між чатами) — messages.GetHistory від курсора
- * lastSeenMessageId: щонайбільше 100 повідомлень і не старші 12 год, від старших до новіших — через звичайний конвеєр
- * (дублі відсікає унікальність chat+message). Курсора немає — чат не доганяємо (читаємо з цього моменту).
+ * (знімок на момент обриву, cursors; без знімка — lastSeenMessageId з бази): щонайбільше 100 повідомлень і не старші
+ * 12 год, від старших до новіших — через звичайний конвеєр (дублі відсікає унікальність chat+message).
+ * Курсора немає — чат не доганяємо. Збій конвеєра на повідомленні — курсор чату стоїть на останньому обробленому,
+ * чат іде в leftover, переходимо до наступного.
  */
 export async function catchUpChats(
     repo: Pick<SeekerRepository, "chatsInStates" | "listCities" | "bumpLastSeen">,
@@ -837,35 +951,49 @@ export async function catchUpChats(
         stopped: () => boolean;
         pacing: JoinPacing;
         random?: Random;
+        cursors?: Cursors;
     },
-): Promise<{ chats: number; fed: number }> {
+): Promise<CatchUpResult> {
     const random = opts.random ?? Math.random;
+    const cursorOf = (r: SeekerChat): number | null =>
+        opts.cursors ? (r.tgChatId === null ? null : opts.cursors.get(String(r.tgChatId)) ?? null) : r.lastSeenMessageId;
     const pausedCities = new Set((await repo.listCities()).filter((c) => !c.active).map((c) => c.city));
-    const rows = (await repo.chatsInStates(["JOINED"])).filter(
-        (r) => r.active && r.tgChatId !== null && r.lastSeenMessageId !== null && !pausedCities.has(r.city),
-    );
+    const rows = (await repo.chatsInStates(["JOINED"])).filter((r) => r.active && r.tgChatId !== null && cursorOf(r) !== null && !pausedCities.has(r.city));
     // Випадковий порядок (Фішер–Єйтс).
     for (let i = rows.length - 1; i > 0; i--) {
         const j = Math.floor(random() * (i + 1));
         [rows[i], rows[j]] = [rows[j]!, rows[i]!];
     }
+    const leftover: Cursors = new Map();
     let chats = 0;
     let fed = 0;
+    let halt = false;
     for (const [i, row] of rows.entries()) {
+        const key = String(row.tgChatId);
+        const cursor = cursorOf(row)!;
+        if (halt) {
+            leftover.set(key, cursor);
+            continue;
+        }
         if (i > 0) await opts.sleep(Math.round(CATCH_UP_PAUSE_MIN_MS + random() * (CATCH_UP_PAUSE_MAX_MS - CATCH_UP_PAUSE_MIN_MS)));
-        if (opts.stopped()) break;
         const floodUntil = await opts.pacing.floodUntil();
-        if (floodUntil !== null && opts.now().getTime() < floodUntil) break;
+        if (opts.stopped() || (floodUntil !== null && opts.now().getTime() < floodUntil)) {
+            halt = true;
+            leftover.set(key, cursor);
+            continue;
+        }
         let res: Awaited<ReturnType<ReaderPort["history"]>>;
         try {
-            res = await reader.history(row.tgChatId!, row.lastSeenMessageId!, CATCH_UP_LIMIT);
+            res = await reader.history(row.tgChatId!, cursor, CATCH_UP_LIMIT);
         } catch (err) {
+            if (err instanceof ReaderFatalError) throw err;
+            leftover.set(key, cursor);
             if (err instanceof ReaderFloodWait) {
                 await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
                 logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "history" }, "seeker flood wait");
-                break;
+                halt = true;
+                continue;
             }
-            if (err instanceof ReaderFatalError) throw err;
             logger.warn({ event: "seeker.catch_up.failed", chatId: row.id, error: err instanceof Error ? err.message : String(err) }, "seeker catch-up failed for a chat");
             continue;
         }
@@ -875,16 +1003,131 @@ export async function catchUpChats(
             continue;
         }
         const oldest = opts.now().getTime() - CATCH_UP_MAX_AGE_MS;
-        const items = res.items.filter((it) => it.id > row.lastSeenMessageId! && it.dateMs >= oldest).sort((a, b) => a.id - b.id);
+        const items = res.items.filter((it) => it.id > cursor).sort((a, b) => a.id - b.id);
+        let done = cursor;
+        let broke = false;
         for (const it of items) {
-            if (opts.stopped()) break;
-            if (!it.message) continue;
-            await opts.feed(it.message);
-            fed++;
+            if (opts.stopped()) {
+                broke = true;
+                break;
+            }
+            if (it.message && it.dateMs >= oldest) {
+                try {
+                    await opts.feed(it.message);
+                    fed++;
+                } catch (err) {
+                    // Без тексту повідомлення: лише id і причина.
+                    logger.warn({ event: "seeker.catch_up.feed_failed", chatId: row.id, messageId: it.id, error: err instanceof Error ? err.message : String(err) }, "seeker catch-up message failed");
+                    broke = true;
+                    break;
+                }
+            }
+            done = it.id;
         }
-        const maxId = res.items.reduce((m, it) => Math.max(m, it.id), 0);
-        if (maxId > row.lastSeenMessageId! && !opts.stopped()) await repo.bumpLastSeen(row.tgChatId!, maxId);
+        if (done > cursor) await repo.bumpLastSeen(row.tgChatId!, done);
+        if (broke) leftover.set(key, done);
     }
-    logger.info({ event: "seeker.catch_up.done", chats, fed }, "seeker catch-up done");
-    return { chats, fed };
+    logger.info({ event: "seeker.catch_up.done", chats, fed, leftover: leftover.size }, "seeker catch-up done");
+    return { chats, fed, leftover };
+}
+
+/** Найменший курсор із двох знімків: догін починається з найранішого пропущеного. */
+export function mergeCursors(into: Cursors | null, add: Cursors): Cursors {
+    const out = new Map(into ?? []);
+    for (const [k, v] of add) out.set(k, Math.min(out.get(k) ?? Infinity, v));
+    return out;
+}
+
+export const CATCH_UP_MIN_GAP_MS = 2 * 60_000;
+export const CATCH_UP_MAX_GAP_MS = 15 * 60_000;
+/** Обрив коротший за це догону не запускає (знімок лишається до наступного). */
+export const SHORT_DISCONNECT_MS = 30_000;
+
+/**
+ * Коли доганяти. Знімок курсорів — на старті сесії і в мить обриву (живі повідомлення його не посувають).
+ * Один догін за раз; запит під час догону чи в межах паузи — один «хвостовий» догін потім. Пауза між догонами
+ * 2 хв, при частих обривах удвічі довша, до 15 хв; після тиші — знову 2 хв. Недогнане (leftover) повертається в знімок.
+ */
+export function createCatchUpScheduler(o: {
+    run: (from: Cursors) => Promise<Cursors>;
+    now: () => number;
+    schedule: (fn: () => void, ms: number) => void;
+}) {
+    let from: Cursors | null = null;
+    let running = false;
+    let trailing = false;
+    let timer = false;
+    let lastRun = -Infinity;
+    let gap = CATCH_UP_MIN_GAP_MS;
+    let disconnectedAt: number | null = null;
+
+    function start(): void {
+        const snap = from!;
+        from = null;
+        running = true;
+        lastRun = o.now();
+        o.run(snap)
+            .then((left) => {
+                if (left.size) from = mergeCursors(from, left);
+            })
+            .catch((err) => {
+                // Невідомий збій — повертаємо знімок цілком, наступний догін продовжить.
+                from = mergeCursors(from, snap);
+                logger.warn({ event: "seeker.catch_up.crashed", error: err instanceof Error ? err.message : String(err) }, "seeker catch-up crashed");
+            })
+            .finally(() => {
+                running = false;
+                if (trailing) {
+                    trailing = false;
+                    request();
+                }
+            });
+    }
+
+    function request(): void {
+        if (!from || from.size === 0) return;
+        if (running) {
+            trailing = true;
+            return;
+        }
+        const now = o.now();
+        if (now - lastRun >= CATCH_UP_MAX_GAP_MS) gap = CATCH_UP_MIN_GAP_MS; // тиша — пауза знову коротка
+        const wait = lastRun + gap - now;
+        if (wait > 0) {
+            // Часті обриви: наступна пауза довша.
+            gap = Math.min(gap * 2, CATCH_UP_MAX_GAP_MS);
+            trailing = true;
+            if (!timer) {
+                timer = true;
+                o.schedule(() => {
+                    timer = false;
+                    if (trailing && !running) {
+                        trailing = false;
+                        request();
+                    }
+                }, lastRun + gap - now);
+            }
+            return;
+        }
+        start();
+    }
+
+    return {
+        /** Нова сесія читача: курсори з бази. */
+        begin(cursors: Cursors): void {
+            from = mergeCursors(from, cursors);
+            request();
+        },
+        disconnected(cursors: Cursors): void {
+            if (disconnectedAt === null) disconnectedAt = o.now();
+            from = mergeCursors(from, cursors);
+        },
+        connected(): void {
+            const since = disconnectedAt;
+            disconnectedAt = null;
+            if (since === null || o.now() - since < SHORT_DISCONNECT_MS) return;
+            request();
+        },
+        state: () => ({ running, trailing, gap, pending: from }),
+    };
 }

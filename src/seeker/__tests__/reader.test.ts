@@ -44,6 +44,10 @@ describe("toIncoming", () => {
         });
     });
 
+    it("carries the send time when Telegram gives one", () => {
+        expect(toIncoming(event({ date: 1_700_000_000 }))?.dateMs).toBe(1_700_000_000_000);
+    });
+
     it("a photo with a caption gives the caption as text", () => {
         const m = toIncoming(event({ message: "Шукаю роботу, ось я", media: { className: "MessageMediaPhoto" } }));
         expect(m?.text).toBe("Шукаю роботу, ось я");

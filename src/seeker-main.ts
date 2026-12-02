@@ -16,9 +16,10 @@ import type { IncomingChatMessage, PipelineDeps } from "./seeker/pipeline.js";
 import { ReaderFatalError, createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
 import {
-    catchUpChats, createChatRouter, createCheckLimiter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge,
+    catchUpChats, createCatchUpScheduler, createChatRouter, createCheckLimiter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge,
 } from "./seeker/runtime.js";
-import type { ChatRouter, NotifyGroup, Send } from "./seeker/runtime.js";
+import type { ChatRouter, Cursors, NotifyGroup, Send } from "./seeker/runtime.js";
+import type { ReaderPort } from "./seeker/reader.js";
 import { superviseSeeker } from "./seeker/supervisor.js";
 import { captchaKeyboard, renderHitCard } from "./seeker/views.js";
 
@@ -163,6 +164,39 @@ async function main(): Promise<void> {
     /** Зупинені читачі: догін старого підключення не ходить у мертвий клієнт. */
     const stoppedReaders = new WeakSet<object>();
 
+    /** Поточна сесія: догін іде через її читача й роутер; зупинена сесія — догін повертає знімок у чергу. */
+    let current: { reader: ReaderPort; router: ChatRouter; onFatal: (err: ReaderFatalError) => void; stopped: () => boolean } | null = null;
+
+    const catchUp = createCatchUpScheduler({
+        now: () => Date.now(),
+        schedule: (fn, ms) => {
+            setTimeout(fn, ms).unref();
+        },
+        async run(from) {
+            const s = current;
+            if (!s || s.stopped()) return from;
+            try {
+                const res = await catchUpChats(seekerRepository, s.reader, {
+                    feed: (m) => processMessage(s.router, m),
+                    onRemoved: (chat) => s.router.removed(chat),
+                    now: () => new Date(),
+                    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+                    stopped: s.stopped,
+                    pacing,
+                    random,
+                    cursors: from,
+                });
+                return res.leftover;
+            } catch (err) {
+                if (err instanceof ReaderFatalError) {
+                    s.onFatal(err);
+                    return from;
+                }
+                throw err;
+            }
+        },
+    });
+
     /** Живі повідомлення і догін — одна черга: повідомлення обробляються по одному. */
     let chain: Promise<void> = Promise.resolve();
     const processMessage = (r: ChatRouter, m: IncomingChatMessage): Promise<void> => {
@@ -199,31 +233,16 @@ async function main(): Promise<void> {
             const r = createChatRouter(seekerRepository, reader, { now: () => new Date(), edit, send, notifyGroup, pacing, limiter, random });
             router = r;
             await r.refresh();
+            // Знімок курсорів до першого живого повідомлення цієї сесії: з нього доганяємо обрив між сесіями.
+            const fromDb: Cursors = new Map();
+            for (const row of await seekerRepository.chatsInStates(["JOINED"])) {
+                if (row.tgChatId === null || row.lastSeenMessageId === null) continue;
+                const key = String(row.tgChatId);
+                fromDb.set(key, row.lastSeenMessageId);
+                if ((lastSeen.get(key) ?? 0) < row.lastSeenMessageId) lastSeen.set(key, row.lastSeenMessageId);
+            }
             let stopped = false;
-            let catchingUp = false;
-            let lastCatchUp = -Infinity;
-            const catchUp = () => {
-                // Один догін за раз і не частіше раз на 2 хв (перепідключення GramJS бувають пачкою).
-                if (catchingUp || Date.now() - lastCatchUp < 2 * 60_000) return;
-                catchingUp = true;
-                lastCatchUp = Date.now();
-                void catchUpChats(seekerRepository, reader, {
-                    feed: (m) => processMessage(r, m),
-                    onRemoved: (chat) => r.removed(chat),
-                    now: () => new Date(),
-                    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-                    stopped: () => stopped || router !== r || stoppedReaders.has(reader),
-                    pacing,
-                    random,
-                })
-                    .catch((err) => {
-                        if (err instanceof ReaderFatalError) hooks.onFatal(err);
-                        else logger.warn({ event: "seeker.catch_up.crashed", error: errText(err) }, "seeker catch-up crashed");
-                    })
-                    .finally(() => {
-                        catchingUp = false;
-                    });
-            };
+            current = { reader, router: r, onFatal: hooks.onFatal, stopped: () => stopped || router !== r || stoppedReaders.has(reader) };
             await reader.start(
                 (m) => processMessage(r, m),
                 {
@@ -231,11 +250,13 @@ async function main(): Promise<void> {
                         stopped = true;
                         hooks.onFatal(err);
                     },
-                    onChatSeen: (tgChatId, source) => r.onChatSeen(tgChatId, source),
-                    onReconnected: catchUp,
+                    onChatSeen: (tgChatId, source, dateMs) => r.onChatSeen(tgChatId, source, dateMs),
+                    // Мить обриву: курсори з пам'яті (живі повідомлення після цього знімок не посувають).
+                    onDisconnected: () => catchUp.disconnected(new Map(lastSeen)),
+                    onReconnected: () => catchUp.connected(),
                 },
             );
-            catchUp();
+            catchUp.begin(fromDb);
         },
         async actionsPass(reader) {
             await processChatActions(seekerRepository, reader, { maxJoinsPerDay, now: () => new Date(), edit, send, notifyGroup, pacing, limiter, random, prechecked });
