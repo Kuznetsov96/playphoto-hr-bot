@@ -1,5 +1,5 @@
 import logger from "../core/logger.js";
-import { ReaderFatalError } from "./reader.js";
+import { FATAL_SESSION_CODES, ReaderFatalError } from "./reader.js";
 import type { ReaderPort } from "./reader.js";
 import { LOCK_RENEW_MS, acquireLock, haltKey, releaseLock, renewLock } from "./runtime.js";
 import type { SeekerRedis } from "./runtime.js";
@@ -10,6 +10,13 @@ import type { SeekerRedis } from "./runtime.js";
  */
 
 export const LOCK_LOST_NOTICE = "Читач зупинився: втрачено блокування, пробую знову";
+export const CONNECTION_LOST_NOTICE = "Читач втратив зв'язок, пробую перепідключитись";
+
+/**
+ * Лише ці коди означають мертву сесію і ставлять постійний ключ зупинки.
+ * Решта (напр. HEALTH_CHECK_FAILED — довгий збій мережі) — перепідключення з паузою.
+ */
+export const HALT_CODES: ReadonlySet<string> = new Set([...FATAL_SESSION_CODES, "AUTH_KEY_BROKEN"]);
 export const fatalNotice = (code: string) => `Читач відключився, пошук зупинено. Причина: ${code}`;
 
 export interface SupervisorTimings {
@@ -18,6 +25,10 @@ export interface SupervisorTimings {
     renewMs: number;
     actionsMs: number;
     purgeMs: number;
+    backoffBaseMs: number;
+    backoffMaxMs: number;
+    /** Сесія, що прожила стільки, вважається здоровою: пауза знову з backoffBaseMs. */
+    healthySessionMs: number;
 }
 
 const DEFAULT_TIMINGS: SupervisorTimings = {
@@ -26,6 +37,9 @@ const DEFAULT_TIMINGS: SupervisorTimings = {
     renewMs: LOCK_RENEW_MS,
     actionsMs: 5_000,
     purgeMs: 24 * 60 * 60_000,
+    backoffBaseMs: 60_000,
+    backoffMaxMs: 15 * 60_000,
+    healthySessionMs: 60 * 60_000,
 };
 
 export interface SupervisorDeps {
@@ -44,7 +58,7 @@ export interface SupervisorDeps {
     timings?: Partial<SupervisorTimings>;
 }
 
-type Outcome = { kind: "stopped" } | { kind: "lost" } | { kind: "retry" } | { kind: "fatal"; err: ReaderFatalError };
+type Outcome = { kind: "stopped" } | { kind: "lost" } | { kind: "retry"; unhealthy: boolean } | { kind: "fatal"; err: ReaderFatalError };
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -56,20 +70,41 @@ export async function superviseSeeker(d: SupervisorDeps): Promise<"halted" | "st
         Promise.race([new Promise<void>((resolve) => setTimeout(resolve, ms)), d.stopSignal]);
     const halt = haltKey(d.session);
     let lostNoticeSent = false;
+    let connectionNoticeSent = false;
+    let backoff = t.backoffBaseMs;
+    /** Пауза перед повтором: 60 с, далі вдвічі довше, не більше 15 хв. */
+    const backOff = async () => {
+        const ms = backoff;
+        backoff = Math.min(backoff * 2, t.backoffMaxMs);
+        await pause(ms);
+    };
 
     while (!stopped) {
-        if (await d.redis.exists(halt)) {
+        let halted: boolean;
+        let locked: boolean;
+        try {
+            halted = (await d.redis.exists(halt)) > 0;
+            locked = halted ? false : await acquireLock(d.redis, d.holder);
+        } catch (err) {
+            // Redis недоступний: не падаємо, пробуємо знову після паузи.
+            logger.error({ event: "seeker.redis_unavailable", error: errText(err) }, "seeker redis unavailable, retrying");
+            await backOff();
+            continue;
+        }
+        if (halted) {
             logger.warn({ event: "seeker.halted" }, "seeker halted for this session, idle until stop");
             return "halted";
         }
-        if (!(await acquireLock(d.redis, d.holder))) {
+        if (!locked) {
             logger.info({ event: "seeker.lock_busy" }, "seeker lock held by another process, waiting");
             await pause(t.lockRetryMs);
             continue;
         }
         logger.info({ event: "seeker.lock_acquired" }, "seeker lock acquired");
 
+        const startedAt = Date.now();
         const outcome = await runSession(d, t);
+        if (Date.now() - startedAt >= t.healthySessionMs) backoff = t.backoffBaseMs;
 
         if (outcome.kind === "fatal") {
             logger.error({ event: "seeker.fatal", code: outcome.err.code }, "seeker session unusable, halting");
@@ -84,9 +119,13 @@ export async function superviseSeeker(d: SupervisorDeps): Promise<"halted" | "st
             return "stopped";
         }
         if (outcome.kind === "retry") {
-            // Не підключились (мережа тощо): замок віддаємо, пробуємо після паузи.
+            // Не підключились або зв'язок довго не працює: замок віддаємо, новий читач — після паузи.
             await releaseLock(d.redis, d.holder).catch(() => false);
-            await pause(t.lockLostPauseMs);
+            if (outcome.unhealthy && !connectionNoticeSent) {
+                connectionNoticeSent = true;
+                await d.notifyGroup(CONNECTION_LOST_NOTICE).catch((e) => logger.error({ event: "seeker.notice_failed", error: errText(e) }, "seeker notice failed"));
+            }
+            await backOff();
             continue;
         }
         // Замок втрачено: читача вже зупинено; повідомляємо групу один раз за процес і пробуємо знову.
@@ -128,14 +167,20 @@ async function runSession(d: SupervisorDeps, t: SupervisorTimings): Promise<Outc
         );
     }, t.renewMs));
 
-    const onFatal = (err: ReaderFatalError) => end({ kind: "fatal", err });
+    const onFatal = (err: ReaderFatalError) => {
+        if (HALT_CODES.has(err.code)) end({ kind: "fatal", err });
+        else {
+            logger.warn({ event: "seeker.reconnect", code: err.code }, "seeker reader unhealthy, reconnecting");
+            end({ kind: "retry", unhealthy: true });
+        }
+    };
     const started = d.startReader(reader, { onFatal }).then(
         () => true,
         (err) => {
             if (err instanceof ReaderFatalError) onFatal(err);
             else {
                 logger.error({ event: "seeker.start_failed", error: errText(err) }, "seeker reader failed to start");
-                end({ kind: "retry" });
+                end({ kind: "retry", unhealthy: false });
             }
             return false;
         },

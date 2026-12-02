@@ -5,7 +5,7 @@ vi.mock("../../db/core.js", () => ({ default: {} }));
 
 const { ReaderFatalError } = await import("../reader.js");
 const { haltKey, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT } = await import("../runtime.js");
-const { superviseSeeker, LOCK_LOST_NOTICE } = await import("../supervisor.js");
+const { superviseSeeker, LOCK_LOST_NOTICE, CONNECTION_LOST_NOTICE } = await import("../supervisor.js");
 
 class FakeRedis {
     store = new Map<string, string>();
@@ -180,5 +180,102 @@ describe("superviseSeeker start failure", () => {
         expect(s.deps.notifyGroup).not.toHaveBeenCalled();
         s.stop();
         await run;
+    });
+});
+
+describe("superviseSeeker reconnect without halting", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("failed health checks do not halt: reader rebuilt after a doubling pause, notice once", async () => {
+        const s = setup();
+        const run = superviseSeeker(s.deps);
+        await vi.advanceTimersByTimeAsync(1);
+        s.fatal("HEALTH_CHECK_FAILED");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(s.readers[0]!.stop).toHaveBeenCalled();
+        expect(s.redis.store.has(haltKey("sess"))).toBe(false);
+        expect(s.redis.store.has("seeker:lock")).toBe(false);
+        expect(s.deps.notifyGroup).toHaveBeenCalledWith(CONNECTION_LOST_NOTICE);
+        expect(CONNECTION_LOST_NOTICE).toBe("Читач втратив зв'язок, пробую перепідключитись");
+
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(2);
+
+        // Друга поспіль невдача — пауза вдвічі довша, повідомлення не повторюється.
+        s.fatal("HEALTH_CHECK_FAILED");
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(3);
+        expect(s.deps.notifyGroup).toHaveBeenCalledTimes(1);
+        expect(s.maxConnected()).toBe(1);
+
+        s.stop();
+        await expect(run).resolves.toBe("stopped");
+    });
+
+    it("the pause stops growing at 15 minutes and resets after a healthy session", async () => {
+        const s = setup();
+        const run = superviseSeeker(s.deps);
+        const pauses: number[] = [];
+        for (let i = 0; i < 6; i++) {
+            await vi.advanceTimersByTimeAsync(1);
+            const before = s.deps.createReader.mock.calls.length;
+            s.fatal("HEALTH_CHECK_FAILED");
+            let waited = 0;
+            while (s.deps.createReader.mock.calls.length === before) {
+                await vi.advanceTimersByTimeAsync(10_000);
+                waited += 10_000;
+            }
+            pauses.push(waited);
+        }
+        expect(pauses).toEqual([60_000, 120_000, 240_000, 480_000, 900_000, 900_000]);
+
+        // Сесія прожила годину — пауза знову з хвилини.
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        const before = s.deps.createReader.mock.calls.length;
+        s.fatal("HEALTH_CHECK_FAILED");
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(s.deps.createReader.mock.calls.length).toBe(before + 1);
+        s.stop();
+        await run;
+    });
+
+    it("a Redis error at the halt check or lock pauses and retries instead of crashing", async () => {
+        const s = setup();
+        const exists = s.redis.exists.bind(s.redis);
+        let fail = 2;
+        s.redis.exists = async (key: string) => {
+            if (fail-- > 0) throw new Error("ECONNREFUSED");
+            return exists(key);
+        };
+        const run = superviseSeeker(s.deps);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(s.deps.createReader).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(s.deps.createReader).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(1);
+
+        s.stop();
+        await expect(run).resolves.toBe("stopped");
+    });
+
+    it("a Redis error while acquiring the lock also retries", async () => {
+        const s = setup();
+        const set = s.redis.set.bind(s.redis);
+        let fail = 1;
+        s.redis.set = async (key: string, value: string, ...args: (string | number)[]) => {
+            if (key === "seeker:lock" && fail-- > 0) throw new Error("ECONNRESET");
+            return set(key, value, ...args);
+        };
+        const run = superviseSeeker(s.deps);
+        await vi.advanceTimersByTimeAsync(60_001);
+        expect(s.deps.createReader).toHaveBeenCalledTimes(1);
+        s.stop();
+        await expect(run).resolves.toBe("stopped");
     });
 });
