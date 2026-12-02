@@ -44,6 +44,8 @@ export interface SessionData {
     step: string;
     /** Talent Radar: чекаємо в особистому чаті посилання на чат; id повідомлення-запиту, що редагується на місці. */
     seekerAwaitingLink?: boolean;
+    /** Коли почали чекати посилання (мс); через 10 хвилин очікування спливає. */
+    seekerAwaitingSince?: number;
     seekerPendingLink?: string;
     seekerPromptMessageId?: number;
     navStack: StackEntry[]; // Smart navigation history with state preservation

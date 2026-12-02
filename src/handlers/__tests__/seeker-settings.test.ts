@@ -15,6 +15,8 @@ function chatRow(over: Record<string, unknown> = {}) {
     } as any;
 }
 
+const clock = { t: Date.now() };
+
 function setup(opts: { member?: boolean; chats?: any[]; cityRows?: any[]; addState?: string; failOn?: string } = {}) {
     const chats = opts.chats ?? [chatRow()];
     const cityRows = opts.cityRows ?? [];
@@ -38,7 +40,7 @@ function setup(opts: { member?: boolean; chats?: any[]; cityRows?: any[]; addSta
     const deps: SeekerHandlerDeps = {
         repo: repo as any, cities: async () => CITIES, sleep: vi.fn(async () => {}),
         enabled: () => true, chatId: () => GROUP, isMember: vi.fn(async () => opts.member ?? true),
-        now: () => Date.now(), later: () => {},
+        now: () => clock.t, later: () => {},
     };
     const mw = createSeekerHandlers(deps).middleware();
     const session: any = { step: "idle" };
@@ -210,6 +212,55 @@ describe("seeker settings", () => {
         expect(b.ctx.reply).not.toHaveBeenCalled();
         const c = await s.send("/start");
         expect(c.next).toHaveBeenCalled();
+    });
+});
+
+describe("awaiting link guards", () => {
+    it("flag set, then a non-sk: callback, then text -> next()", async () => {
+        const s = setup();
+        await s.press("sk:add");
+        await s.press("contact_hr");
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
+        const r = await s.send("привіт");
+        expect(r.next).toHaveBeenCalled();
+        expect(s.api.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it("flag older than 10 min -> next() and flag cleared", async () => {
+        const s = setup();
+        await s.press("sk:add");
+        clock.t += 10 * 60 * 1000 + 1;
+        const r = await s.send("t.me/rabota_khm");
+        clock.t = Date.now();
+        expect(r.next).toHaveBeenCalled();
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
+    });
+
+    it("another flow active -> next() and flag cleared", async () => {
+        const s = setup();
+        await s.press("sk:add");
+        s.session.step = "create_ticket";
+        const r = await s.send("t.me/rabota_khm");
+        expect(r.next).toHaveBeenCalled();
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
+    });
+
+    it("invalid link -> message not deleted, reason shown, still waiting", async () => {
+        const s = setup();
+        await s.press("sk:add");
+        await s.send("привіт");
+        expect(s.api.deleteMessage).not.toHaveBeenCalled();
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("не схоже на посилання на чат");
+        expect(s.session.seekerAwaitingLink).toBe(true);
+    });
+
+    it("non-member -> flag cleared", async () => {
+        const s = setup({ member: false });
+        s.session.seekerAwaitingLink = true;
+        s.session.seekerAwaitingSince = clock.t;
+        const r = await s.send("t.me/rabota_khm");
+        expect(r.next).toHaveBeenCalled();
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
     });
 });
 
