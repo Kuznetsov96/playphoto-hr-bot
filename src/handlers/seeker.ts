@@ -16,7 +16,9 @@ import {
     renderHitCollapsed,
     renderSettingsHome,
     SEEKER_CHAT_TEXTS,
-    queuedUntil,
+    RECHECK_DETAIL,
+    REMOVED_DETAIL,
+    isQueueMarker,
     SEEKER_UNDO_MS,
     type CardView,
     type ChatRow,
@@ -53,7 +55,7 @@ export interface SeekerHandlerDeps {
         SeekerRepository,
         | "getHitView" | "markHit" | "undoHit"
         | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChats" | "retryChat"
-        | "chatStats" | "getChat" | "contactedCount"
+        | "chatStats" | "getChat" | "contactedCount" | "recheckRemoved"
     >;
     cities: () => Promise<OurCity[]>;
     sleep: (ms: number) => Promise<void>;
@@ -79,6 +81,8 @@ const defaultDeps: SeekerHandlerDeps = {
 
 export const SEEKER_NOT_MEMBER = "Settings are available to Talent Radar group members";
 export const SEEKER_SETTINGS_PAYLOAD = "radar_settings";
+const CAPTCHA_ACK = "Checking that the reader is back in the chat. The result will come as a new message.";
+const CAPTCHA_STALE = "Nothing to check: the chat is no longer marked as removed.";
 const JOIN_POLL_MS = 3000;
 const JOIN_POLL_MAX_MS = 60_000;
 const STATS_DAYS = 7;
@@ -221,8 +225,9 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
 
     async function chatView(cities: OurCity[], chat: SeekerChat): Promise<CardView> {
         const since = new Date(deps.now() - STATS_DAYS * 86_400_000);
-        const [stats, contacted] = await Promise.all([deps.repo.chatStats(chat.id, since), deps.repo.contactedCount(chat.id, since)]);
-        return renderChatScreen(toChatRow(chat, cities), { hits7d: stats.hits, contacted7d: contacted });
+        const [stats, contacted, stored] = await Promise.all([deps.repo.chatStats(chat.id, since), deps.repo.contactedCount(chat.id, since), deps.repo.listCities()]);
+        const cityActive = stored.find((c) => c.city === chat.city)?.active ?? true;
+        return renderChatScreen({ ...toChatRow(chat, cities), cityActive }, { hits7d: stats.hits, contacted7d: contacted });
     }
 
     async function openHome(ctx: MyContext) {
@@ -393,7 +398,32 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         return next();
     });
 
-    composer.callbackQuery(/^sk:(home|city|ct|chat|cht|mv|mvto|del|delok|add|addin|addc)(?::(.+))?$/, async (ctx, next) => {
+    /**
+     * «I passed the captcha» під повідомленням «Removed from …» (особисте чи в групі): рядок знову в черзі, але лише
+     * на перевірку членства — читач нічого не вступає; уже в чаті — JOINED і «Back in …».
+     */
+    composer.callbackQuery(/^sk:cap:([^:]+)$/, async (ctx, next) => {
+        const msg = ctx.callbackQuery.message;
+        if (!deps.enabled() || !msg) return next();
+        const inGroup = String(msg.chat.id) === deps.chatId();
+        if (msg.chat.type !== "private" && !inGroup) return next();
+        try {
+            if (!(await deps.isMember(ctx.api, ctx.callbackQuery.from.id))) {
+                await ctx.answerCallbackQuery({ text: SEEKER_NOT_MEMBER, show_alert: true });
+                return;
+            }
+            const ok = await deps.repo.recheckRemoved(ctx.match[1]!, REMOVED_DETAIL, RECHECK_DETAIL);
+            await ctx.answerCallbackQuery({ text: ok ? CAPTCHA_ACK : CAPTCHA_STALE, show_alert: !ok });
+            await ctx.api
+                .editMessageReplyMarkup(msg.chat.id, msg.message_id, inGroup ? {} : { reply_markup: new InlineKeyboard().text("To settings", "sk:home") })
+                .catch((err) => logger.debug({ err }, "Seeker captcha button removal skipped"));
+        } catch (err) {
+            logger.error({ event: "seeker.captcha.failed", err }, "Seeker captcha button failed");
+            await ctx.answerCallbackQuery({ text: "Something went wrong, try again", show_alert: true }).catch(() => {});
+        }
+    });
+
+    composer.callbackQuery(/^sk:(home|city|ct|chat|cht|mv|mvto|del|delok|add|addin|addc|capc)(?::(.+))?$/, async (ctx, next) => {
         const maybeMsg = ctx.callbackQuery.message;
         if (!deps.enabled() || !maybeMsg || maybeMsg.chat.type !== "private") return next();
         const msg = maybeMsg;
@@ -499,6 +529,14 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     await render(renderDeleteConfirm(toChatRow(chat, cities)));
                     return;
                 }
+                case "capc": {
+                    const chat = await loadChat(arg);
+                    if (!chat) return gone();
+                    const ok = await deps.repo.recheckRemoved(chat.id, REMOVED_DETAIL, RECHECK_DETAIL);
+                    await answer(ok ? CAPTCHA_ACK : CAPTCHA_STALE, !ok);
+                    await showChat((await deps.repo.getChat(chat.id)) ?? chat);
+                    return;
+                }
                 case "delok": {
                     const chat = await loadChat(arg);
                     if (!chat) return gone();
@@ -566,7 +604,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             }
             const last = await deps.repo.getChat(chatId);
             // The reader already wrote a queued message with the expected time: do not overwrite it.
-            if (last?.state === "PENDING_JOIN" && queuedUntil(last.stateDetail) !== null) return;
+            if (last?.state === "PENDING_JOIN" && isQueueMarker(last.stateDetail)) return;
             await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
         } catch (err) {
             logger.warn({ err, chatId }, "Seeker join watch failed");

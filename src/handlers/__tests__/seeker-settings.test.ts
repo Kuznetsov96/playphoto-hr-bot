@@ -37,6 +37,12 @@ function setup(opts: { existing?: (key: any) => any; member?: boolean; chats?: a
         getChat: vi.fn(async (id: string) => chats.find((c) => c.id === id) ?? null),
         contactedCount: vi.fn(async () => 2),
         retryChat: vi.fn(async (id: string, data: any) => { const c = chats.find((x) => x.id === id); Object.assign(c, { city: data.city, state: "PENDING_JOIN", stateDetail: null }); return c; }),
+        recheckRemoved: vi.fn(async (id: string, removed: string, recheck: string) => {
+            const c = chats.find((x) => x.id === id);
+            if (!c || c.state !== "FAILED" || c.stateDetail !== removed) return false;
+            Object.assign(c, { state: "PENDING_JOIN", stateDetail: recheck });
+            return true;
+        }),
         findExistingChats: vi.fn(async (key: any) => { const r = opts.existing ? opts.existing(key) : null; return r ? (Array.isArray(r) ? r : [r]) : []; }),
     };
     const deps: SeekerHandlerDeps = {
@@ -48,12 +54,12 @@ function setup(opts: { existing?: (key: any) => any; member?: boolean; chats?: a
     const mw = composer.middleware();
     const session: any = { step: "idle" };
     const api = {
-        editMessageText: vi.fn().mockResolvedValue(true), deleteMessage: vi.fn().mockResolvedValue(true),
+        editMessageText: vi.fn().mockResolvedValue(true), deleteMessage: vi.fn().mockResolvedValue(true), editMessageReplyMarkup: vi.fn().mockResolvedValue(true),
         pinChatMessage: vi.fn().mockResolvedValue(true), getChatMember: vi.fn(),
     };
-    const press = async (data: string) => {
+    const press = async (data: string, chat: { id: number; type: string } = { id: 10, type: "private" }) => {
         const ctx: any = {
-            callbackQuery: { data, from: { id: 10, first_name: "Анна" }, message: { message_id: 99, chat: { id: 10, type: "private" } } },
+            callbackQuery: { data, from: { id: 10, first_name: "Анна" }, message: { message_id: 99, chat } },
             answerCallbackQuery: vi.fn().mockResolvedValue(true), api, session, me: { username: "pp_bot" },
         };
         ctx.update = { update_id: 1, callback_query: ctx.callbackQuery };
@@ -516,5 +522,59 @@ describe("admin entry", () => {
         await t.press("sk:addc:Sambir");
         expect(t.repo.addChat).toHaveBeenCalled();
         expect(t.repo.retryChat).not.toHaveBeenCalled();
+    });
+});
+
+describe("I passed the captcha", () => {
+    const removed = () => chatRow({ id: "rm1", state: "FAILED", stateDetail: "Removed from the chat (captcha or admin?)", tgChatId: -1001n });
+
+    it("from the notice in the group: the row goes back for a membership check, the button disappears", async () => {
+        const s = setup({ chats: [removed()] });
+        const { ctx, next } = await s.press("sk:cap:rm1", { id: Number(GROUP), type: "supergroup" });
+        expect(next).not.toHaveBeenCalled();
+        expect(s.chats[0]).toMatchObject({ state: "PENDING_JOIN", stateDetail: "recheck" });
+        expect(ctx.answerCallbackQuery.mock.calls[0][0].text).toContain("Checking that the reader is back in the chat");
+        expect(s.api.editMessageReplyMarkup).toHaveBeenCalledWith(Number(GROUP), 99, {});
+    });
+
+    it("from the private notice: same, with «To settings» left", async () => {
+        const s = setup({ chats: [removed()] });
+        await s.press("sk:cap:rm1");
+        expect(s.chats[0]!.state).toBe("PENDING_JOIN");
+        expect(JSON.stringify(s.api.editMessageReplyMarkup.mock.calls[0]![2])).toContain("sk:home");
+    });
+
+    it("only for Talent Radar members; a stale tap changes nothing", async () => {
+        const s = setup({ chats: [removed()], member: false });
+        const { ctx } = await s.press("sk:cap:rm1");
+        expect(s.chats[0]!.state).toBe("FAILED");
+        expect(ctx.answerCallbackQuery.mock.calls[0][0]).toMatchObject({ show_alert: true });
+        const t = setup({ chats: [chatRow({ id: "j1", state: "JOINED" })] });
+        const r = await t.press("sk:cap:j1");
+        expect(t.chats[0]!.state).toBe("JOINED");
+        expect(r.ctx.answerCallbackQuery.mock.calls[0][0].text).toContain("Nothing to check");
+    });
+
+    it("a tap from some other group is not ours", async () => {
+        const s = setup({ chats: [removed()] });
+        const { next } = await s.press("sk:cap:rm1", { id: -100999, type: "supergroup" });
+        expect(next).toHaveBeenCalled();
+        expect(s.chats[0]!.state).toBe("FAILED");
+    });
+
+    it("the chat screen shows the button for a removed chat and re-renders after the tap", async () => {
+        const s = setup({ chats: [removed()] });
+        const r = await s.press("sk:chat:rm1");
+        expect(JSON.stringify(r.last()[3].reply_markup)).toContain("sk:capc:rm1");
+        const after = await s.press("sk:capc:rm1");
+        expect(s.chats[0]!.state).toBe("PENDING_JOIN");
+        expect(after.last()[2]).toContain("checking that the reader is back in the chat");
+        expect(JSON.stringify(after.last()[3].reply_markup)).not.toContain("sk:capc:");
+    });
+
+    it("a paused city: a queued chat shows «· paused» in the list", async () => {
+        const s = setup({ chats: [chatRow({ id: "q1", state: "PENDING_JOIN", stateDetail: "queued:paused" })], cityRows: [{ city: "Khmelnytskyi", active: false }] });
+        const r = await s.press("sk:city:Khmelnytskyi");
+        expect(JSON.stringify(r.last()[3].reply_markup)).toContain("· paused");
     });
 });

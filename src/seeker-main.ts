@@ -3,21 +3,24 @@ import { hostname } from "node:os";
 import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Api, InlineKeyboard } from "grammy";
-import { BOT_TOKEN, SEEKER_CONFIG, SEEKER_ENABLED } from "./config.js";
+import { ADMIN_IDS, BOT_TOKEN, SEEKER_CONFIG, SEEKER_ENABLED } from "./config.js";
 import logger from "./core/logger.js";
 import redis from "./core/redis.js";
 import prisma from "./db/core.js";
 import { resolveAuthor } from "./seeker/author.js";
 import { createClassifier } from "./seeker/classifier.js";
 import { loadOurCities } from "./seeker/cities.js";
+import { createGroupHealth } from "./seeker/group-health.js";
 import { handleIncoming } from "./seeker/pipeline.js";
-import type { PipelineDeps } from "./seeker/pipeline.js";
-import { createGramJsReader } from "./seeker/reader.js";
+import type { IncomingChatMessage, PipelineDeps } from "./seeker/pipeline.js";
+import { ReaderFatalError, createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
-import { createChatRouter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge } from "./seeker/runtime.js";
-import type { ChatRouter } from "./seeker/runtime.js";
+import {
+    catchUpChats, createChatRouter, createCheckLimiter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge,
+} from "./seeker/runtime.js";
+import type { ChatRouter, NotifyGroup, Send } from "./seeker/runtime.js";
 import { superviseSeeker } from "./seeker/supervisor.js";
-import { renderHitCard } from "./seeker/views.js";
+import { captchaKeyboard, renderHitCard } from "./seeker/views.js";
 
 /**
  * Окремий контейнер читача Talent Radar. Акаунт користувача сидить у міських чатах і лише читає їх.
@@ -90,12 +93,23 @@ async function main(): Promise<void> {
         });
     };
 
-    /** Новим повідомленням тому, хто додав чат: підсумок очікування схвалення. Лише Bot API. */
-    const send = async (chatId: string, text: string) => {
+    /** Новим повідомленням тому, хто додав чат (схвалення, вигнали, повернулись). Лише Bot API. */
+    const send: Send = async (chatId, text, opts) => {
         const chat = await seekerRepository.getChat(chatId);
         if (!chat?.requestChatId) return;
-        await api.sendMessage(Number(chat.requestChatId), text, { reply_markup: home });
+        const kb = opts?.captcha ? captchaKeyboard(chatId).row().text("To settings", "sk:home") : home;
+        await api.sendMessage(Number(chat.requestChatId), text, { reply_markup: kb, link_preview_options: { is_disabled: true } });
     };
+
+    /** Повідомлення в групу Talent Radar. Лише Bot API. */
+    const notifyGroup: NotifyGroup = async (text, opts) => {
+        await api.sendMessage(groupChatId, text, {
+            link_preview_options: { is_disabled: true },
+            ...(opts?.captchaChatId ? { reply_markup: captchaKeyboard(opts.captchaChatId) } : {}),
+        });
+    };
+
+    const groupHealth = createGroupHealth({ redis, adminIds: ADMIN_IDS, dm: (userId, text) => api.sendMessage(userId, text) });
 
     const classify = createClassifier(new AnthropicBedrock({ awsRegion: SEEKER_CONFIG.bedrockRegion, maxRetries: 6 }), SEEKER_CONFIG.bedrockModel);
     const deps: PipelineDeps = {
@@ -107,8 +121,14 @@ async function main(): Promise<void> {
         notifier: {
             async send(hit) {
                 const card = renderHitCard(hit);
-                const msg = await api.sendMessage(groupChatId, card.text, { ...html, reply_markup: card.reply_markup });
-                return msg.message_id;
+                try {
+                    const msg = await api.sendMessage(groupChatId, card.text, { ...html, reply_markup: card.reply_markup });
+                    groupHealth.ok();
+                    return msg.message_id;
+                } catch (err) {
+                    await groupHealth.failed(err);
+                    throw err;
+                }
             },
             async appendRepeat(hit) {
                 // Уже відмічену картку (згорнуту) не розгортаємо назад.
@@ -122,32 +142,105 @@ async function main(): Promise<void> {
     };
 
     const pacing = createJoinPacing(redis);
-    // Роутер — на кожне підключення свій (він ходить у checkInvite свого читача).
+    const random = Math.random;
+    // Роутер і межа перевірок — на кожне підключення свої (вони ходять у запити свого читача).
     let router: ChatRouter | null = null;
+    let limiter = createCheckLimiter();
+    // Рядки, перевірені «а чи ми вже там» (на процес; рестарт перевіряє ще раз — з тією ж межею раз на хвилину).
+    const prechecked = new Map<string, number>();
+
+    /** Курсор догону: пишемо в базу лише коли id більший за відомий. */
+    const lastSeen = new Map<string, number>();
+    const bumpLastSeen = async (tgChatId: bigint, messageId: number) => {
+        const key = String(tgChatId);
+        if ((lastSeen.get(key) ?? 0) >= messageId) return;
+        lastSeen.set(key, messageId);
+        await seekerRepository.bumpLastSeen(tgChatId, messageId).catch((err) =>
+            logger.warn({ event: "seeker.last_seen_failed", error: errText(err) }, "seeker last seen update failed"),
+        );
+    };
+
+    /** Зупинені читачі: догін старого підключення не ходить у мертвий клієнт. */
+    const stoppedReaders = new WeakSet<object>();
+
+    /** Живі повідомлення і догін — одна черга: повідомлення обробляються по одному. */
+    let chain: Promise<void> = Promise.resolve();
+    const processMessage = (r: ChatRouter, m: IncomingChatMessage): Promise<void> => {
+        const run = async () => {
+            const accepted = r.accept(m);
+            if (accepted) {
+                const result = await handleIncoming(accepted, deps);
+                if (result === "notified") logger.info({ event: "seeker.hit.notified", tgChatId: String(m.tgChatId) }, "seeker hit");
+            }
+            // Чат на паузі теж посуваємо: після Resume пропущене за паузу не доганяється.
+            if (r.knows(m.tgChatId)) await bumpLastSeen(m.tgChatId, m.messageId);
+        };
+        const next = chain.then(run);
+        chain = next.catch(() => {});
+        return next;
+    };
 
     await superviseSeeker({
         redis,
         holder,
         session,
         stopSignal,
-        createReader: () => createGramJsReader({ apiId, apiHash, session }),
+        createReader: () => {
+            const reader = createGramJsReader({ apiId, apiHash, session });
+            const stop = reader.stop.bind(reader);
+            reader.stop = async () => {
+                stoppedReaders.add(reader);
+                await stop();
+            };
+            return reader;
+        },
         async startReader(reader, hooks) {
-            const r = createChatRouter(seekerRepository, reader, { now: () => new Date(), edit, send, pacing });
+            limiter = createCheckLimiter();
+            const r = createChatRouter(seekerRepository, reader, { now: () => new Date(), edit, send, notifyGroup, pacing, limiter, random });
             router = r;
             await r.refresh();
+            let stopped = false;
+            let catchingUp = false;
+            let lastCatchUp = -Infinity;
+            const catchUp = () => {
+                // Один догін за раз і не частіше раз на 2 хв (перепідключення GramJS бувають пачкою).
+                if (catchingUp || Date.now() - lastCatchUp < 2 * 60_000) return;
+                catchingUp = true;
+                lastCatchUp = Date.now();
+                void catchUpChats(seekerRepository, reader, {
+                    feed: (m) => processMessage(r, m),
+                    onRemoved: (chat) => r.removed(chat),
+                    now: () => new Date(),
+                    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+                    stopped: () => stopped || router !== r || stoppedReaders.has(reader),
+                    pacing,
+                    random,
+                })
+                    .catch((err) => {
+                        if (err instanceof ReaderFatalError) hooks.onFatal(err);
+                        else logger.warn({ event: "seeker.catch_up.crashed", error: errText(err) }, "seeker catch-up crashed");
+                    })
+                    .finally(() => {
+                        catchingUp = false;
+                    });
+            };
             await reader.start(
-                async (m) => {
-                    const accepted = r.accept(m);
-                    if (!accepted) return;
-                    const result = await handleIncoming(accepted, deps);
-                    if (result === "notified") logger.info({ event: "seeker.hit.notified", tgChatId: String(m.tgChatId) }, "seeker hit");
+                (m) => processMessage(r, m),
+                {
+                    onFatal: (err) => {
+                        stopped = true;
+                        hooks.onFatal(err);
+                    },
+                    onChatSeen: (tgChatId, source) => r.onChatSeen(tgChatId, source),
+                    onReconnected: catchUp,
                 },
-                { onFatal: hooks.onFatal, onChatSeen: (tgChatId, source) => r.onChatSeen(tgChatId, source) },
             );
+            catchUp();
         },
         async actionsPass(reader) {
-            await processChatActions(seekerRepository, reader, { maxJoinsPerDay, now: () => new Date(), edit, pacing });
+            await processChatActions(seekerRepository, reader, { maxJoinsPerDay, now: () => new Date(), edit, send, notifyGroup, pacing, limiter, random, prechecked });
             await router?.refresh();
+            await router?.periodicCheck();
         },
         async notifyGroup(text) {
             await api.sendMessage(groupChatId, text);

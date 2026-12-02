@@ -10,6 +10,13 @@ import {
     renderHitCard,
     renderHitCollapsed,
     renderSettingsHome,
+    REMOVED_DETAIL,
+    captchaCallback,
+    captchaKeyboard,
+    captchaScreenCallback,
+    isQueueMarker,
+    queuedUntil,
+    radarNotices,
     type ChatRow,
     type CityRow,
 } from "../views.js";
@@ -218,5 +225,36 @@ describe("queued marker in the past", () => {
         const later = chat({ state: "PENDING_JOIN", stateDetail: `queued:${Date.now() + 3_600_000}` });
         expect(renderChatScreen(later, { hits7d: 0, contacted7d: 0 }).text).toContain("queued until ~");
         expect(JSON.stringify(renderCityScreen(city(), [stale]).reply_markup)).toContain("· joining…");
+    });
+});
+
+describe("paused queue, removed chat, captcha button", () => {
+    it("a pending row of a paused chat or paused city shows «· paused», not a queue time", () => {
+        const pending = chat({ state: "PENDING_JOIN", stateDetail: "queued:paused" });
+        expect(JSON.stringify(renderCityScreen(city({ active: false }), [pending]).reply_markup)).toContain("· paused");
+        expect(JSON.stringify(renderCityScreen(city(), [chat({ state: "PENDING_JOIN", active: false })]).reply_markup)).toContain("· paused");
+        expect(JSON.stringify(renderCityScreen(city(), [pending]).reply_markup)).toContain("· joining…");
+        expect(renderChatScreen({ ...pending, cityActive: false }, { hits7d: 0, contacted7d: 0 }).text).toContain("Status: paused, will join after Resume");
+        expect(queuedUntil("queued:paused")).toBeNull();
+        expect(isQueueMarker("queued:paused")).toBe(true);
+    });
+
+    it("a removed chat shows the reason and «I passed the captcha» (callback ≤ 64 bytes)", () => {
+        const removed = chat({ state: "FAILED", stateDetail: REMOVED_DETAIL });
+        const c = renderChatScreen(removed, { hits7d: 0, contacted7d: 0 });
+        expect(c.text).toContain("Failed: Removed from the chat (captcha or admin?)");
+        expect(texts(c.reply_markup)[0]).toBe("I passed the captcha");
+        expect(cbs(c.reply_markup)).toContain(`sk:capc:${cuid}`);
+        expect(Buffer.byteLength(captchaCallback(cuid))).toBeLessThanOrEqual(64);
+        expect(Buffer.byteLength(captchaScreenCallback(cuid))).toBeLessThanOrEqual(64);
+        expect(texts(renderChatScreen(chat({ state: "FAILED", stateDetail: "the link has expired" }), { hits7d: 0, contacted7d: 0 }).reply_markup)).not.toContain("I passed the captcha");
+        expect(JSON.stringify(captchaKeyboard(cuid))).toContain(`sk:cap:${cuid}`);
+        expect(renderChatScreen(chat({ state: "PENDING_JOIN", stateDetail: "recheck" }), { hits7d: 0, contacted7d: 0 }).text).toContain("checking that the reader is back in the chat");
+    });
+
+    it("notice texts", () => {
+        expect(radarNotices.removed("Робота · Sambir")).toBe("Removed from Робота · Sambir. Open the chat on the reader's phone, pass the captcha, then tap the button below.");
+        expect(radarNotices.back("Робота · Sambir")).toBe("Back in Робота · Sambir — reading again.");
+        expect(radarNotices.groupUnreachable("Forbidden")).toBe("Talent Radar can't post to the group: Forbidden. Check that the bot is still an admin.");
     });
 });

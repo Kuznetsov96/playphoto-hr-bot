@@ -2,9 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 
 const {
     toIncoming, chatIdOfPeer, classifyTelegramError, guardInvoke, ALLOWED_REQUESTS, createGramJsReader, ReaderFatalError, ReaderFloodWait,
-    connectionStateFatal, createHealthTracker,
+    connectionStateFatal, createHealthTracker, ReaderRestricted, historyItems, removedSelf, REMOVED_CODES,
 } = await import("../reader.js");
+const { Api } = await import("telegram");
+const { RPCMessageToError } = await import("telegram/errors/index.js");
 const { UpdateConnectionState } = await import("telegram/network/index.js");
+const { helpers } = await import("telegram");
+const helpersBig = (v: string) => helpers.returnBigInt(v);
 
 /** Повідомлення так, як його бачить GramJS (лише поля, які читає toIncoming). */
 function event(over: Record<string, unknown> = {}, sender: Record<string, unknown> | null = {
@@ -110,6 +114,23 @@ describe("classifyTelegramError", () => {
         expect(classifyTelegramError(new Error("socket closed"))).toEqual({ kind: "other" });
     });
 
+    it("account restrictions are their own kind (joins pause for a day, not a dead session)", () => {
+        for (const code of ["PEER_FLOOD", "USER_RESTRICTED", "FLOOD_PREMIUM_WAIT_60"]) {
+            expect(classifyTelegramError({ errorMessage: code, code: 400 })).toEqual({ kind: "restricted", code });
+        }
+        expect(new ReaderRestricted("PEER_FLOOD").code).toBe("PEER_FLOOD");
+    });
+
+    it("errors as GramJS 2.26.22 builds them: PEER_FLOOD keeps its code; FLOOD_PREMIUM_WAIT_N arrives as a plain flood wait", () => {
+        const req = new Api.channels.JoinChannel({ channel: new Api.InputChannelEmpty() });
+        expect(classifyTelegramError(RPCMessageToError(new Api.RpcError({ errorCode: 400, errorMessage: "PEER_FLOOD" }), req))).toEqual({ kind: "restricted", code: "PEER_FLOOD" });
+        expect(classifyTelegramError(RPCMessageToError(new Api.RpcError({ errorCode: 403, errorMessage: "USER_RESTRICTED" }), req))).toEqual({ kind: "restricted", code: "USER_RESTRICTED" });
+        expect(classifyTelegramError(RPCMessageToError(new Api.RpcError({ errorCode: 420, errorMessage: "FLOOD_PREMIUM_WAIT_77" }), req))).toEqual({ kind: "flood", seconds: 77 });
+        expect(classifyTelegramError(RPCMessageToError(new Api.RpcError({ errorCode: 420, errorMessage: "FLOOD_WAIT_31" }), req))).toEqual({ kind: "flood", seconds: 31 });
+        expect(classifyTelegramError(RPCMessageToError(new Api.RpcError({ errorCode: 400, errorMessage: "CHANNEL_PRIVATE" }), req))).toEqual({ kind: "rpc", code: "CHANNEL_PRIVATE" });
+        expect(REMOVED_CODES.has("CHANNEL_PRIVATE") && REMOVED_CODES.has("USER_BANNED_IN_CHANNEL")).toBe(true);
+    });
+
     it("errors carry their data", () => {
         expect(new ReaderFloodWait(10).seconds).toBe(10);
         expect(new ReaderFatalError("SESSION_REVOKED").code).toBe("SESSION_REVOKED");
@@ -138,11 +159,51 @@ describe("guardInvoke", () => {
         const invoke = vi.fn(async (_req: unknown) => "ok");
         const client = { invoke };
         guardInvoke(client);
-        for (const name of ["contacts.ResolveUsername", "channels.JoinChannel", "messages.ImportChatInvite", "messages.CheckChatInvite", "channels.LeaveChannel", "updates.GetState", "users.GetUsers"]) {
+        for (const name of [
+            "contacts.ResolveUsername", "channels.JoinChannel", "messages.ImportChatInvite", "messages.CheckChatInvite", "channels.LeaveChannel", "updates.GetState", "users.GetUsers",
+            "channels.GetChannels", "messages.GetChats", "messages.GetHistory",
+        ]) {
             await expect(client.invoke(req(name))).resolves.toBe("ok");
         }
-        expect(invoke).toHaveBeenCalledTimes(7);
+        expect(invoke).toHaveBeenCalledTimes(10);
         expect([...ALLOWED_REQUESTS].some((n) => /Send|Read|Typing|UpdateStatus|Forward|Reaction/.test(n))).toBe(false);
+    });
+});
+
+describe("history and service messages", () => {
+    it("historyItems: raw GetHistory answer → messages with author and chat from the lists; service messages keep only id", () => {
+        const res = new Api.messages.ChannelMessages({
+            pts: 1, count: 3, topics: [],
+            messages: [
+                new Api.Message({
+                    id: 12, date: 1_700_000_000, message: "Шукаю роботу", peerId: new Api.PeerChannel({ channelId: helpersBig("1234567") }),
+                    fromId: new Api.PeerUser({ userId: helpersBig("42") }),
+                }),
+                new Api.MessageService({
+                    id: 11, date: 1_699_999_000, peerId: new Api.PeerChannel({ channelId: helpersBig("1234567") }),
+                    action: new Api.MessageActionChatJoinedByRequest(),
+                }),
+                new Api.Message({ id: 10, date: 1_699_998_000, message: "", peerId: new Api.PeerChannel({ channelId: helpersBig("1234567") }) }),
+            ],
+            chats: [new Api.Channel({ id: helpersBig("1234567"), title: "Робота Львів", photo: new Api.ChatPhotoEmpty(), date: 0, megagroup: true })],
+            users: [new Api.User({ id: helpersBig("42"), firstName: "Олена", username: "olena_k" })],
+        });
+        const items = historyItems(res);
+        expect(items.map((i) => [i.id, i.dateMs])).toEqual([[12, 1_700_000_000_000], [11, 1_699_999_000_000], [10, 1_699_998_000_000]]);
+        expect(items[0]!.message).toMatchObject({ tgChatId: -1001234567n, messageId: 12, authorTgId: 42n, authorName: "Олена", authorUsername: "olena_k", chatTitle: "Робота Львів" });
+        expect(items[1]!.message).toBeNull();
+        expect(items[2]!.message).toBeNull();
+        expect(historyItems(new Api.messages.MessagesNotModified({ count: 0 }))).toEqual([]);
+    });
+
+    it("removedSelf: only «member removed» about this very account", () => {
+        const svc = (userId: string) => new Api.MessageService({
+            id: 1, date: 0, peerId: new Api.PeerChat({ chatId: helpersBig("5") }), action: new Api.MessageActionChatDeleteUser({ userId: helpersBig(userId) }),
+        });
+        expect(removedSelf(svc("99"), "99")).toBe(true);
+        expect(removedSelf(svc("98"), "99")).toBe(false);
+        expect(removedSelf(svc("99"), null)).toBe(false);
+        expect(removedSelf(new Api.Message({ id: 1, date: 0, message: "x", peerId: new Api.PeerChat({ chatId: helpersBig("5") }) }), "99")).toBe(false);
     });
 });
 
@@ -153,6 +214,9 @@ describe("createGramJsReader", () => {
         expect(typeof reader.join).toBe("function");
         expect(typeof reader.leave).toBe("function");
         expect(typeof reader.checkMembership).toBe("function");
+        expect(typeof reader.inspect).toBe("function");
+        expect(typeof reader.memberState).toBe("function");
+        expect(typeof reader.history).toBe("function");
         expect(typeof reader.stop).toBe("function");
     });
 });

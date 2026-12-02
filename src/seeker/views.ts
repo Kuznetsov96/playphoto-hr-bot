@@ -25,7 +25,12 @@ export interface ChatRow {
     active: boolean;
     state: SeekerChatState;
     stateDetail: string | null;
+    /** false — the chat's city is paused (unknown = searching). */
+    cityActive?: boolean;
 }
+
+/** A row that is not joined yet and will not be while the chat or its city is paused. */
+const pausedPending = (chat: ChatRow) => chat.state === "PENDING_JOIN" && (!chat.active || chat.cityActive === false);
 
 /**
  * Тексти повідомлення «Вступаємо…» в особистому чаті. Підсумок (вступили / чекаємо / не вийшло / вийшли)
@@ -53,12 +58,47 @@ const LEGACY_DUPLICATE_DETAIL = "Цей чат уже читаємо";
 export const isDuplicateFailure = (chat: { state: SeekerChatState; stateDetail: string | null }) =>
     chat.state === "FAILED" && (chat.stateDetail === DUPLICATE_CHAT_DETAIL || chat.stateDetail === LEGACY_DUPLICATE_DETAIL);
 
+/** The reader is no longer a member of a chat it read (captcha bot, kick, ban). */
+export const REMOVED_DETAIL = "Removed from the chat (captcha or admin?)";
+export const isRemovedFailure = (chat: { state: SeekerChatState; stateDetail: string | null }) =>
+    chat.state === "FAILED" && chat.stateDetail === REMOVED_DETAIL;
+
+/** A broadcast channel, not a group chat: never joined. */
+export const CHANNEL_DETAIL = "This is a channel, not a chat";
+
+/** PENDING_JOIN after "I passed the captcha": only a membership check, never a join. */
+export const RECHECK_DETAIL = "recheck";
+
+/** "I passed the captcha" — the same callback in the removed notice (DM and group) and on the chat screen. */
+export const CAPTCHA_BUTTON = "I passed the captcha";
+export const captchaCallback = (chatId: string) => `sk:cap:${chatId}`;
+/** Те саме з екрана чату в налаштуваннях: після натискання екран перемальовується, а не втрачає кнопки. */
+export const captchaScreenCallback = (chatId: string) => `sk:capc:${chatId}`;
+export const captchaKeyboard = (chatId: string) => new InlineKeyboard().text(CAPTCHA_BUTTON, captchaCallback(chatId));
+
+export const radarNotices = {
+    removed: (label: string) =>
+        `Removed from ${label}. Open the chat on the reader's phone, pass the captcha, then tap the button below.`,
+    stillRemoved: (label: string) =>
+        `The reader is still not in ${label}. Open the chat on the reader's phone, pass the captcha, then tap the button below.`,
+    back: (label: string) => `Back in ${label} — reading again.`,
+    restricted: (untilMs: number, nowMs: number) =>
+        `Telegram limited the reader account for joining. Joins paused until ~${formatQueueTime(untilMs, nowMs)} (Kyiv time); reading continues.`,
+    groupUnreachable: (error: string) => `Talent Radar can't post to the group: ${error}. Check that the bot is still an admin.`,
+};
+
 /** Marker kept in stateDetail of a PENDING_JOIN row that cannot be attempted yet: `queued:<epoch ms>`. */
 const QUEUED_PREFIX = "queued:";
 export const queuedDetail = (untilMs: number) => `${QUEUED_PREFIX}${untilMs}`;
+/** A paused chat or city: the row waits for Resume, no time estimate. */
+export const PAUSED_QUEUE_DETAIL = `${QUEUED_PREFIX}paused`;
+/** Any queue marker (time or paused): the reader already told the person why the join waits. */
+export const isQueueMarker = (detail: string | null) => !!detail?.startsWith(QUEUED_PREFIX);
 export function queuedUntil(detail: string | null): number | null {
     if (!detail?.startsWith(QUEUED_PREFIX)) return null;
-    const n = Number(detail.slice(QUEUED_PREFIX.length));
+    const rest = detail.slice(QUEUED_PREFIX.length);
+    if (!/^\d+$/.test(rest)) return null;
+    const n = Number(rest);
     return Number.isFinite(n) ? n : null;
 }
 
@@ -81,7 +121,12 @@ export const queuedText = {
         `Queued — daily join limit reached (${max} per day). Will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
     flood: (untilMs: number, nowMs: number) =>
         `Queued — Telegram asked us to wait. Will try at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    restricted: (untilMs: number, nowMs: number) =>
+        `Queued — Telegram limited joins for the reader account. Will try at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    window: (untilMs: number, nowMs: number) =>
+        `Queued — the reader joins chats only 09:00–22:00 Kyiv time. Will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
     generic: (untilMs: number, nowMs: number) => `Queued — will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    paused: "Queued — the chat or its city is paused. The reader will join after Resume.",
 };
 
 /** Скільки секунд-вікно «Скасувати» живе після відмітки (мс). */
@@ -190,6 +235,7 @@ export function renderSettingsHome(cities: CityRow[], opts: { fromAdmin?: boolea
 
 /** Позначка в списку міста: усе, що не є «читаємо зараз», видно одразу. */
 function listSuffix(chat: ChatRow): string {
+    if (pausedPending(chat)) return " · paused";
     switch (chat.state) {
         case "JOINED":
             return chat.active ? "" : " · paused";
@@ -198,6 +244,7 @@ function listSuffix(chat: ChatRow): string {
         case "FAILED":
             return " · failed";
         case "PENDING_JOIN": {
+            if (chat.stateDetail === RECHECK_DETAIL) return " · checking…";
             const q = queuedUntil(chat.stateDetail);
             return q === null || q <= Date.now() ? " · joining…" : ` · queued until ~${formatQueueTime(q, Date.now())}`;
         }
@@ -216,18 +263,20 @@ export function renderCityScreen(city: CityRow, chats: ChatRow[]): CardView {
     kb.text("+ Add chat", `sk:addin:${city.key}`).row();
     kb.text(city.active ? "Pause" : "Resume", `sk:ct:${city.key}`).row();
     for (const ch of chats) {
-        kb.text(`${chatLabel(ch)}${listSuffix(ch)}`, `sk:chat:${ch.id}`).row();
+        kb.text(`${chatLabel(ch)}${listSuffix({ ...ch, cityActive: city.active })}`, `sk:chat:${ch.id}`).row();
     }
     kb.text("← Back", "sk:home");
     return { text: lines.join("\n"), reply_markup: kb };
 }
 
 function stateWords(chat: ChatRow): string {
+    if (pausedPending(chat)) return "paused, will join after Resume";
     const detail = chat.stateDetail ? ` (${esc(chat.stateDetail)})` : "";
     switch (chat.state) {
         case "JOINED":
             return chat.active ? "reading" : "paused";
         case "PENDING_JOIN": {
+            if (chat.stateDetail === RECHECK_DETAIL) return "checking that the reader is back in the chat…";
             const q = queuedUntil(chat.stateDetail);
             return q === null || q <= Date.now() ? "joining…" : `queued until ~${formatQueueTime(q, Date.now())}`;
         }
@@ -257,8 +306,9 @@ export function renderChatScreen(chat: ChatRow, stats: { hits7d: number; contact
         "",
         `Last 7 days: ${stats.hits7d} ${stats.hits7d === 1 ? "alert" : "alerts"}, marked "Contacted": ${stats.contacted7d}`,
     ];
-    const kb = new InlineKeyboard()
-        .text(chat.active ? "Pause" : "Resume", `sk:cht:${chat.id}`)
+    const kb = new InlineKeyboard();
+    if (isRemovedFailure(chat)) kb.text(CAPTCHA_BUTTON, captchaScreenCallback(chat.id)).row();
+    kb.text(chat.active ? "Pause" : "Resume", `sk:cht:${chat.id}`)
         .row()
         .text("Move to another city", `sk:mv:${chat.id}`)
         .row()
