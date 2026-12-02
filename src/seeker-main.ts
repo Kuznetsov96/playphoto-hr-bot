@@ -88,7 +88,7 @@ async function main(): Promise<void> {
         });
     };
 
-    const classify = createClassifier(new AnthropicBedrock({ awsRegion: SEEKER_CONFIG.bedrockRegion }), SEEKER_CONFIG.bedrockModel);
+    const classify = createClassifier(new AnthropicBedrock({ awsRegion: SEEKER_CONFIG.bedrockRegion, maxRetries: 6 }), SEEKER_CONFIG.bedrockModel);
     const deps: PipelineDeps = {
         repo: seekerRepository,
         classify,
