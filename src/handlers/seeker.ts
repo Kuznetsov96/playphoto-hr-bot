@@ -304,8 +304,8 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             .catch((err) => logger.warn({ err, chatId: ctx.chat.id }, "Seeker settings pin failed"));
     });
 
-    // Вхід із закріпленої кнопки: /start radar_settings. Решта payload (зокрема «radar» з тексту першого
-    // повідомлення людині) проходить далі до звичайного старту.
+    // Вхід із закріпленої кнопки: /start radar_settings. Решта payload (зокрема «source_radar» з тексту першого
+    // повідомлення людині — облік джерела кандидатки в commands.ts) проходить далі до звичайного старту.
     composer.command("start", async (ctx, next) => {
         if (ctx.match !== SEEKER_SETTINGS_PAYLOAD || ctx.chat.type !== "private" || !ctx.from || !deps.enabled()) return next();
         clearAwaiting(ctx);

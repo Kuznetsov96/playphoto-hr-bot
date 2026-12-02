@@ -221,7 +221,7 @@ export function renderFirstMessageText(botUsername: string): string;
 
 ### Task 7: Настройки и добавление чата (личный чат с ботом)
 
-**Files:** Modify `src/handlers/seeker.ts`, `src/types/context.ts` (`SessionData.seekerAwaitingLink?: boolean; seekerPendingLink?: string`); Modify `src/handlers/commands.ts` (`/radar` в личке для участников группы — единственная команда, вход; плюс закреплённое ботом сообщение в группе с кнопкой «Налаштування» → deep link `t.me/<bot>?start=radar`); Test `src/handlers/__tests__/seeker.test.ts`
+**Files:** Modify `src/handlers/seeker.ts`, `src/types/context.ts` (`SessionData.seekerAwaitingLink?: boolean; seekerPendingLink?: string`); Modify `src/handlers/commands.ts` (`/radar` в личке для участников группы — единственная команда, вход; плюс закреплённое ботом сообщение в группе с кнопкой «Налаштування» → deep link `t.me/<bot>?start=radar_settings`; ссылка в тексте первого сообщения кандидатке — `?start=source_radar`, учёт источника `candidate.source.tracked`); Test `src/handlers/__tests__/seeker.test.ts`
 
 **Interfaces — Consumes:** `renderSettingsHome/CityScreen/ChatScreen/CityPicker`, `parseChatLink`, repository-методы настроек, `isSeekerMember`, `findAllCities(true, true)` + `formatCityUk`.
 

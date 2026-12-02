@@ -139,7 +139,7 @@ describe("seeker group buttons", () => {
         const { api } = await s.press("sk:t:h1");
         expect(api.sendMessage.mock.calls[0]![0]).toBe(10);
         expect(api.sendMessage.mock.calls[0]![1]).toContain("<code>");
-        expect(api.sendMessage.mock.calls[0]![1]).toContain("t.me/pp_bot?start=radar");
+        expect(api.sendMessage.mock.calls[0]![1]).toContain("t.me/pp_bot?start=source_radar");
     });
 
     it("alerts when the bot cannot write privately", async () => {

@@ -221,7 +221,7 @@ export function renderFirstMessageText(botUsername: string): string {
     return [
         "Доброго дня! Я з PlayPhoto: ми робимо фото дітей у зонах розважальних центрів і зараз збираємо команду.",
         "Побачила, що ви шукаєте роботу. Якщо цікаво, заповніть, будь ласка, коротку анкету, це кілька хвилин:",
-        `https://t.me/${botUsername}?start=radar`,
+        `https://t.me/${botUsername}?start=source_radar`,
         "Після цього ми напишемо вам і розкажемо про зміни.",
     ].join("\n");
 }

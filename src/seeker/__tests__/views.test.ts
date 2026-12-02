@@ -207,7 +207,7 @@ describe("налаштування", () => {
 describe("renderFirstMessageText", () => {
     it("містить посилання на анкету і PlayPhoto", () => {
         const t = renderFirstMessageText("playphoto_hr_bot");
-        expect(t).toContain("https://t.me/playphoto_hr_bot?start=radar");
+        expect(t).toContain("https://t.me/playphoto_hr_bot?start=source_radar");
         expect(t).toContain("PlayPhoto");
     });
 });

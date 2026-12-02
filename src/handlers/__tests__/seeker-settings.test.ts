@@ -218,12 +218,12 @@ describe("seeker settings", () => {
         await expect(s.send("/radar", { id: Number(GROUP), type: "supergroup" })).resolves.toBeTruthy();
     });
 
-    it("/start radar_settings opens settings; /start radar passes through to the candidate funnel", async () => {
+    it("/start radar_settings opens settings; /start source_radar passes through to the candidate funnel", async () => {
         const s = setup();
         const a = await s.send("/start radar_settings");
         expect(a.ctx.reply.mock.calls[0]![0]).toContain("Пошук людей");
         expect(a.next).not.toHaveBeenCalled();
-        const b = await s.send("/start radar");
+        const b = await s.send("/start source_radar");
         expect(b.next).toHaveBeenCalled();
         expect(b.ctx.reply).not.toHaveBeenCalled();
         const c = await s.send("/start");
