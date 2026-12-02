@@ -199,7 +199,7 @@ function listSuffix(chat: ChatRow): string {
             return " · failed";
         case "PENDING_JOIN": {
             const q = queuedUntil(chat.stateDetail);
-            return q === null ? " · joining…" : ` · queued until ~${formatQueueTime(q, Date.now())}`;
+            return q === null || q <= Date.now() ? " · joining…" : ` · queued until ~${formatQueueTime(q, Date.now())}`;
         }
         case "PENDING_LEAVE":
             return " · leaving…";
@@ -229,7 +229,7 @@ function stateWords(chat: ChatRow): string {
             return chat.active ? "reading" : "paused";
         case "PENDING_JOIN": {
             const q = queuedUntil(chat.stateDetail);
-            return q === null ? "joining…" : `queued until ~${formatQueueTime(q, Date.now())}`;
+            return q === null || q <= Date.now() ? "joining…" : `queued until ~${formatQueueTime(q, Date.now())}`;
         }
         case "AWAITING_APPROVAL":
             return `waiting for admin approval${detail}`;

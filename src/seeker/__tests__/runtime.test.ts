@@ -53,6 +53,12 @@ function makeRepo(rows: Row[]) {
         chatsInStates: vi.fn(async (states: string[]) => rows.filter((r) => states.includes(r.state))),
         chatByTgId: vi.fn(async (tg: bigint) => rows.find((r) => r.tgChatId === tg) ?? null),
         getChat: vi.fn(async (id: string) => rows.find((r) => r.id === id) ?? null),
+        setQueuedDetail: vi.fn(async (id: string, stateDetail: string) => {
+            const r = rows.find((x) => x.id === id);
+            if (!r || r.state !== "PENDING_JOIN") return false;
+            r.stateDetail = stateDetail;
+            return true;
+        }),
         setChatState: vi.fn(async (id: string, state: string, patch: Partial<Row> = {}) => {
             const r = rows.find((x) => x.id === id)!;
             if (patch.tgChatId != null && rows.some((x) => x.id !== id && x.tgChatId === patch.tgChatId)) throw new Error("P2002 unique tgChatId");
@@ -561,6 +567,22 @@ describe("queued joins", () => {
         s.advance(2 * MIN);
         await s.run();
         expect(queuedEdits(s)).toHaveLength(1);
+    });
+
+    it("a chat deleted while the queue notice is prepared is not revived and not edited", async () => {
+        const rows = [chatRow({ id: "r1" })];
+        const s = setup(rows, async () => ({ state: "FAILED", detail: "x" }));
+        await s.redis.set("seeker:joins", JSON.stringify([T0 - 1000, T0 - 2000, T0 - 3000, T0 - 4000, T0 - 5000, T0 - 6000, T0 - 7000, T0 - 8000, T0 - 9000, T0 - 10000]));
+        const original = s.repo.pendingChatActions.getMockImplementation()!;
+        s.repo.pendingChatActions.mockImplementationOnce(async () => {
+            const read = (await original()).map((r) => ({ ...r }));
+            rows[0]!.state = "PENDING_LEAVE"; // the recruiter deleted the chat right after the list was read
+            return read;
+        });
+        s.setNow(T0);
+        await s.run();
+        expect(rows[0]!.state).toBe("PENDING_LEAVE");
+        expect(queuedEdits(s)).toHaveLength(0);
     });
 });
 

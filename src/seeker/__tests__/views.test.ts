@@ -210,3 +210,13 @@ describe("renderCandidateLink", () => {
         expect(renderCandidateLink("playphoto_hr_bot")).toBe("https://t.me/playphoto_hr_bot?start=source_radar");
     });
 });
+
+describe("queued marker in the past", () => {
+    it("shows joining instead of a stale queued time", () => {
+        const stale = chat({ state: "PENDING_JOIN", stateDetail: `queued:${Date.now() - 60_000}` });
+        expect(renderChatScreen(stale, { hits7d: 0, contacted7d: 0 }).text).toContain("Status: joining…");
+        const later = chat({ state: "PENDING_JOIN", stateDetail: `queued:${Date.now() + 3_600_000}` });
+        expect(renderChatScreen(later, { hits7d: 0, contacted7d: 0 }).text).toContain("queued until ~");
+        expect(JSON.stringify(renderCityScreen(city(), [stale]).reply_markup)).toContain("· joining…");
+    });
+});

@@ -16,7 +16,6 @@ import {
     renderHitCollapsed,
     renderSettingsHome,
     SEEKER_CHAT_TEXTS,
-    queuedText,
     queuedUntil,
     SEEKER_UNDO_MS,
     type CardView,
@@ -53,7 +52,7 @@ export interface SeekerHandlerDeps {
     repo: Pick<
         SeekerRepository,
         | "getHitView" | "markHit" | "undoHit"
-        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChat" | "retryChat"
+        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChats" | "retryChat"
         | "chatStats" | "getChat" | "contactedCount"
     >;
     cities: () => Promise<OurCity[]>;
@@ -232,8 +231,11 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         await ctx.reply(view.text, { parse_mode: "HTML", reply_markup: view.reply_markup });
     }
 
-    const findExisting = (parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>) =>
-        deps.repo.findExistingChat(parsed.kind === "public" ? { username: parsed.username } : { inviteHash: parsed.hash });
+    /** A live row wins; a FAILED row is only a retry candidate, and duplicate-failure rows carry no information. */
+    const findExisting = async (parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>) => {
+        const rows = await deps.repo.findExistingChats(parsed.kind === "public" ? { username: parsed.username } : { inviteHash: parsed.hash });
+        return rows.find((r) => r.state !== "FAILED") ?? rows.find((r) => !isDuplicateFailure(r)) ?? null;
+    };
 
     /** Чат із цим ніком чи запрошенням уже доданий: нічого не створюємо, показуємо наявний. */
     async function duplicateView(parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>): Promise<CardView | null> {
@@ -285,7 +287,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         void watchJoin(chat.id, opts.render);
     }
 
-    const LINK_LOOKING = /^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i;
+    const firstToken = (text: string) => text.trim().split(/\s+/)[0] ?? "";
 
     // Текст особистого чату, поки чекаємо посилання. Лише для учасниць групи; команди скасовують очікування.
     composer.on("message:text", async (ctx, next) => {
@@ -298,7 +300,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         }
 
         const promptId = ctx.session.seekerPromptMessageId;
-        const parsed = parseChatLink(ctx.message.text);
+        const parsed = parseChatLink(firstToken(ctx.message.text));
         const presetCity = ctx.session.seekerPendingCity;
         const back = presetCity ? `sk:city:${presetCity}` : "sk:home";
         const show = async (text: string, kb: InlineKeyboard) => {
@@ -315,7 +317,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             return;
         }
         await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
-        const link = ctx.message.text.trim();
+        const link = firstToken(ctx.message.text);
         const dup = await duplicateView(parsed);
         if (dup) {
             clearAwaiting(ctx);
@@ -346,31 +348,6 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         ctx.session.seekerAwaitingSince = deps.now();
         const picker = renderCityPicker(await deps.cities(), "add");
         await show(picker.text, picker.reply_markup);
-    });
-
-    // Посилання на чат без «+ Додати чат»: людина просто вставила його. Пропонуємо вибрати місто.
-    composer.on("message:text", async (ctx, next) => {
-        if (ctx.chat.type !== "private" || !ctx.from || ctx.session?.seekerAwaitingLink) return next();
-        const text = ctx.message.text.trim();
-        if (text.startsWith("/") || !LINK_LOOKING.test(text)) return next();
-        if (ctx.session.step && ctx.session.step !== "idle") return next();
-        if (!deps.enabled() || !(await deps.isMember(ctx.api, ctx.from.id))) return next();
-        const parsed = parseChatLink(text);
-        if (parsed.kind === "invalid") {
-            await ctx.reply(`${esc(parsed.reasonUk)}. Send a chat link.`.replace(/^./, (c) => c.toUpperCase()), { parse_mode: "HTML" });
-            return;
-        }
-        await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
-        const dup = await duplicateView(parsed);
-        if (dup) {
-            await ctx.reply(dup.text, { parse_mode: "HTML", reply_markup: dup.reply_markup });
-            return;
-        }
-        ctx.session.seekerPendingLink = text;
-        ctx.session.seekerAwaitingSince = deps.now();
-        delete ctx.session.seekerPendingCity;
-        const picker = renderCityPicker(await deps.cities(), "add", "Add this chat? Pick a city");
-        await ctx.reply(picker.text, { parse_mode: "HTML", reply_markup: picker.reply_markup });
     });
 
     composer.command("radar", async (ctx, next) => {
@@ -588,9 +565,9 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                 if (!chat || chat.state !== "PENDING_JOIN") return;
             }
             const last = await deps.repo.getChat(chatId);
-            const queued = last?.state === "PENDING_JOIN" ? queuedUntil(last.stateDetail) : null;
-            const text = queued !== null ? queuedText.generic(queued, deps.now()) : SEEKER_CHAT_TEXTS.stillJoining;
-            await render({ text, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
+            // The reader already wrote a queued message with the expected time: do not overwrite it.
+            if (last?.state === "PENDING_JOIN" && queuedUntil(last.stateDetail) !== null) return;
+            await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
         } catch (err) {
             logger.warn({ err, chatId }, "Seeker join watch failed");
         }

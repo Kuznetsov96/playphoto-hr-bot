@@ -58,7 +58,9 @@ export interface SeekerRepository {
     /** Уже доданий (не LEFT) чат з тим самим публічним ніком (без урахування регістру) або хешем запрошення. */
     /** Повторна спроба для чату, що провалився: той самий рядок, нове місто й нове повідомлення-запит. */
     retryChat(chatId: string, data: { city: string; addedBy: bigint; requestChatId: bigint; requestMessageId: number }): Promise<SeekerChat>;
-    findExistingChat(key: { username: string } | { inviteHash: string }): Promise<SeekerChat | null>;
+    findExistingChats(key: { username: string } | { inviteHash: string }): Promise<SeekerChat[]>;
+    /** Only patches the queue marker, and only while the row is still PENDING_JOIN (a deleted chat is never revived). */
+    setQueuedDetail(chatId: string, stateDetail: string): Promise<boolean>;
     pendingChatActions(): Promise<SeekerChat[]>;
     chatsInStates(states: SeekerChatState[]): Promise<SeekerChat[]>;
     setChatState(chatId: string, state: SeekerChatState, patch?: ChatStatePatch): Promise<void>;
@@ -168,8 +170,13 @@ export const seekerRepository: SeekerRepository = {
     retryChat: (chatId, data) =>
         prisma.seekerChat.update({ where: { id: chatId }, data: { ...data, state: "PENDING_JOIN", stateDetail: null, active: true } }),
 
-    findExistingChat: (key) =>
-        prisma.seekerChat.findFirst({
+    async setQueuedDetail(chatId, stateDetail) {
+        const r = await prisma.seekerChat.updateMany({ where: { id: chatId, state: "PENDING_JOIN" }, data: { stateDetail } });
+        return r.count === 1;
+    },
+
+    findExistingChats: (key) =>
+        prisma.seekerChat.findMany({
             where: {
                 state: { not: "LEFT" },
                 ...("username" in key

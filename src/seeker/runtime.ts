@@ -121,7 +121,7 @@ export function createJoinPacing(redis: SeekerRedis): JoinPacing {
 export const MIN_JOIN_GAP_MS = 60_000;
 
 type ChatRepo = Pick<SeekerRepository, "chatByTgId" | "setChatState">;
-type ActionsRepo = ChatRepo & Pick<SeekerRepository, "pendingChatActions">;
+type ActionsRepo = ChatRepo & Pick<SeekerRepository, "pendingChatActions" | "setQueuedDetail">;
 type Edit = (chatId: string, text: string) => Promise<void>;
 
 /** Кінець очікування — від моменту відповіді Telegram (а не початку проходу) плюс запас. */
@@ -237,7 +237,8 @@ async function announceQueue(
         const known = queuedUntil(row.stateDetail);
         if (known !== null && Math.abs(until - known) < QUEUE_REEDIT_MS) continue;
         const flooded = floodUntil !== null && floodUntil > nowMs && recent.length < opts.maxJoinsPerDay;
-        await repo.setChatState(row.id, "PENDING_JOIN", { stateDetail: queuedDetail(until) });
+        // The recruiter may have deleted the chat since the list was read: then nothing is written or edited.
+        if (!(await repo.setQueuedDetail(row.id, queuedDetail(until)))) continue;
         await safeEdit(opts.edit, row.id, flooded ? queuedText.flood(until, nowMs) : queuedText.limit(opts.maxJoinsPerDay, until, nowMs));
     }
 }
