@@ -10,7 +10,7 @@ function hit(over: Record<string, unknown> = {}) {
         id: "h1", status: "NEW", handledBy: null, handledByName: null, handledAt: null,
         authorName: "Оля", authorUsername: "olya", text: "шукаю роботу", verdict: "SEEKING", authorStatus: "NONE",
         formerStaffNote: null, repeatChatTitles: [], tgMessageId: 5, chatTitle: "Чат", chatUsername: "chat", chatTgId: BigInt(7),
-        cityUk: "Львів", ...over,
+        cityUk: "Львів", groupMessageId: 99, ...over,
     } as any;
 }
 
@@ -98,6 +98,23 @@ describe("seeker group buttons", () => {
         expect(s.repo.undoHit).not.toHaveBeenCalled();
         expect(api.editMessageText).not.toHaveBeenCalled();
         expect(ctx.answerCallbackQuery.mock.calls[0]![0].show_alert).toBe(true);
+    });
+
+    it("refuses a button whose hit belongs to another card", async () => {
+        const s = setup({ stored: hit({ groupMessageId: 55, status: "CONTACTED", handledBy: BigInt(10), handledByName: "Анна К", handledAt: new Date(T0) }) });
+        for (const data of ["sk:c:h1", "sk:r:h1", "sk:u:h1"]) {
+            const { api, ctx } = await s.press(data);
+            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Сповіщення не знайдено.", show_alert: true });
+            expect(api.editMessageText).not.toHaveBeenCalled();
+        }
+        expect(s.repo.markHit).not.toHaveBeenCalled();
+        expect(s.repo.undoHit).not.toHaveBeenCalled();
+    });
+
+    it("accepts a button on a hit whose card id is not recorded yet", async () => {
+        const s = setup({ stored: hit({ groupMessageId: null }) });
+        await s.press("sk:c:h1");
+        expect(s.repo.markHit).toHaveBeenCalled();
     });
 
     it("ignores callbacks from other chats", async () => {

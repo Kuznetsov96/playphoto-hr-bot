@@ -128,7 +128,8 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         const inWindow = (hit: SeekerHitView) => hit.handledAt !== null && deps.now() - hit.handledAt.getTime() <= SEEKER_UNDO_MS;
 
         const hit = await deps.repo.getHitView(hitId);
-        if (!hit) {
+        // Кнопка має належати саме картці цієї знахідки: чужа чи підроблена картка нічого не відмічає.
+        if (!hit || (hit.groupMessageId !== null && hit.groupMessageId !== msg.message_id)) {
             await answer("Сповіщення не знайдено.", true);
             return;
         }
