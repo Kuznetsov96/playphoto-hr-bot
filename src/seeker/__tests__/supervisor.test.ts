@@ -55,7 +55,6 @@ function setup() {
             fatalHook = hooks.onFatal;
         }),
         actionsPass: vi.fn(async () => {}),
-        purge: vi.fn(async () => {}),
         notifyGroup: vi.fn(async (_text: string) => {}),
     };
     return {
@@ -151,12 +150,11 @@ describe("superviseSeeker", () => {
         await expect(run).resolves.toBe("halted");
     });
 
-    it("runs chat actions every 5 s and purge at start; SIGTERM releases the lock", async () => {
+    it("runs chat actions every 5 s; SIGTERM releases the lock", async () => {
         const s = setup();
         const run = superviseSeeker(s.deps);
         await vi.advanceTimersByTimeAsync(15_001);
         expect(s.deps.actionsPass).toHaveBeenCalledTimes(3);
-        expect(s.deps.purge).toHaveBeenCalledTimes(1);
         s.stop();
         await expect(run).resolves.toBe("stopped");
         expect(s.readers[0]!.stop).toHaveBeenCalled();

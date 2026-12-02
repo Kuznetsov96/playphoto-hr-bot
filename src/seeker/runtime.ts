@@ -245,6 +245,22 @@ export async function purgeOld(repo: Pick<SeekerRepository, "purgeOlderThan">, n
     return repo.purgeOlderThan(new Date(now.getTime() - PURGE_AFTER_DAYS * DAY_MS));
 }
 
+export const PURGE_INTERVAL_MS = DAY_MS;
+
+/**
+ * Очищення раз на добу (і одразу на старті) — незалежно від замка й підключення читача:
+ * персональні дані мають зникати й тоді, коли пошук вимкнено чи зупинено.
+ */
+export function schedulePurge(purge: () => Promise<void>, intervalMs = PURGE_INTERVAL_MS): () => void {
+    const run = () =>
+        void purge().catch((err) =>
+            logger.error({ event: "seeker.purge_failed", error: err instanceof Error ? err.message : String(err) }, "seeker purge failed"),
+        );
+    const timer = setInterval(run, intervalMs);
+    run();
+    return () => clearInterval(timer);
+}
+
 // ---------- які повідомлення пускати в конвеєр ----------
 
 const INVITE_CHECK_GAP_MS = 5 * 60_000;

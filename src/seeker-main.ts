@@ -14,19 +14,21 @@ import { handleIncoming } from "./seeker/pipeline.js";
 import type { PipelineDeps } from "./seeker/pipeline.js";
 import { createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
-import { createChatRouter, createJoinPacing, parseApiId, processChatActions, purgeOld } from "./seeker/runtime.js";
+import { createChatRouter, createJoinPacing, parseApiId, processChatActions, purgeOld, schedulePurge } from "./seeker/runtime.js";
 import type { ChatRouter } from "./seeker/runtime.js";
 import { superviseSeeker } from "./seeker/supervisor.js";
 import { renderHitCard } from "./seeker/views.js";
 
 /**
  * Окремий контейнер читача Talent Radar. Акаунт користувача сидить у міських чатах і лише читає їх.
- * Цикл (замок, підключення, черга, очищення) — у seeker/supervisor.ts.
+ * Цикл (замок, підключення, черга) — у seeker/supervisor.ts; очищення 90 днів — свій таймер тут, за будь-якого стану.
  */
 
 const SEEKER_MAX_JOINS_PER_DAY = 5;
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+let stopPurge: () => void = () => {};
 
 let wakeStop: () => void = () => {};
 const stopSignal = new Promise<void>((resolve) => {
@@ -34,6 +36,7 @@ const stopSignal = new Promise<void>((resolve) => {
 });
 
 async function shutdown(code = 0): Promise<never> {
+    stopPurge();
     await prisma.$disconnect().catch(() => {});
     await redis.quit().catch(() => {});
     process.exit(code);
@@ -42,6 +45,12 @@ async function shutdown(code = 0): Promise<never> {
 async function main(): Promise<void> {
     process.once("SIGTERM", () => wakeStop());
     process.once("SIGINT", () => wakeStop());
+
+    // Персональні дані старші 90 днів прибираються навіть коли пошук вимкнено, зупинено чи немає зв'язку.
+    stopPurge = schedulePurge(async () => {
+        const purged = await purgeOld(seekerRepository, new Date());
+        logger.info({ event: "seeker.purge", purged }, "seeker purge done");
+    });
 
     if (!SEEKER_ENABLED) {
         logger.info({ event: "seeker.disabled" }, "seeker disabled, idle until stop");
@@ -130,10 +139,6 @@ async function main(): Promise<void> {
         async actionsPass(reader) {
             await processChatActions(seekerRepository, reader, { maxJoinsPerDay: SEEKER_MAX_JOINS_PER_DAY, now: () => new Date(), edit, pacing });
             await router?.refresh();
-        },
-        async purge() {
-            const purged = await purgeOld(seekerRepository, new Date());
-            logger.info({ event: "seeker.purge", purged }, "seeker purge done");
         },
         async notifyGroup(text) {
             await api.sendMessage(groupChatId, text);

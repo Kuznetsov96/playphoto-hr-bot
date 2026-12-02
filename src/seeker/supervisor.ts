@@ -5,7 +5,7 @@ import { LOCK_RENEW_MS, acquireLock, haltKey, releaseLock, renewLock } from "./r
 import type { SeekerRedis } from "./runtime.js";
 
 /**
- * Життєвий цикл читача: замок → підключення → проходи черги / очищення → зупинка.
+ * Життєвий цикл читача: замок → підключення → проходи черги → зупинка. Очищення — окремо, schedulePurge у runtime.ts.
  * Завжди не більше одного підключення: новий читач створюється лише після stop() попереднього.
  */
 
@@ -24,7 +24,6 @@ export interface SupervisorTimings {
     lockLostPauseMs: number;
     renewMs: number;
     actionsMs: number;
-    purgeMs: number;
     backoffBaseMs: number;
     backoffMaxMs: number;
     /** Сесія, що прожила стільки, вважається здоровою: пауза знову з backoffBaseMs. */
@@ -36,7 +35,6 @@ const DEFAULT_TIMINGS: SupervisorTimings = {
     lockLostPauseMs: 60_000,
     renewMs: LOCK_RENEW_MS,
     actionsMs: 5_000,
-    purgeMs: 24 * 60 * 60_000,
     backoffBaseMs: 60_000,
     backoffMaxMs: 15 * 60_000,
     healthySessionMs: 60 * 60_000,
@@ -52,7 +50,6 @@ export interface SupervisorDeps {
     startReader(reader: ReaderPort, hooks: { onFatal: (err: ReaderFatalError) => void }): Promise<void>;
     /** Один прохід черги вступів/виходів. */
     actionsPass(reader: ReaderPort): Promise<void>;
-    purge(): Promise<void>;
     /** Повідомлення в групу через Bot API. */
     notifyGroup(text: string): Promise<void>;
     timings?: Partial<SupervisorTimings>;
@@ -201,10 +198,7 @@ async function runSession(d: SupervisorDeps, t: SupervisorTimings): Promise<Outc
                 running = false;
             }
         };
-        const purge = () => d.purge().catch((err) => logger.error({ event: "seeker.purge_failed", error: errText(err) }, "seeker purge failed"));
         timers.push(setInterval(() => void pass(), t.actionsMs));
-        timers.push(setInterval(() => void purge(), t.purgeMs));
-        void purge();
     }
 
     const outcome = await ended;

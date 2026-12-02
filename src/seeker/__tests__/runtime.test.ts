@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ParsedChatLink } from "../links.js";
 import type { IncomingChatMessage } from "../pipeline.js";
 import type { ChatInfo, JoinResult, ReaderPort } from "../reader.js";
@@ -7,7 +7,7 @@ vi.mock("../../db/core.js", () => ({ default: {} }));
 
 const { ReaderFatalError, ReaderFloodWait } = await import("../reader.js");
 const {
-    acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld,
+    acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
     createChatRouter, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT,
 } = await import("../runtime.js");
 
@@ -289,6 +289,33 @@ describe("purgeOld", () => {
         expect(hits).toHaveLength(2);
         expect(hits[0]).toMatchObject({ text: null, authorTgId: null, authorName: null, authorUsername: null });
         expect(hits[1]).toMatchObject({ text: "Шукаю роботу", authorTgId: 2n });
+    });
+});
+
+describe("schedulePurge", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("purges at start and every 24 h without any reader, until stopped", async () => {
+        vi.useFakeTimers();
+        const purge = vi.fn(async () => {});
+        const stop = schedulePurge(purge);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(purge).toHaveBeenCalledTimes(1);
+        expect(PURGE_INTERVAL_MS).toBe(DAY);
+        await vi.advanceTimersByTimeAsync(DAY);
+        expect(purge).toHaveBeenCalledTimes(2);
+        stop();
+        await vi.advanceTimersByTimeAsync(3 * DAY);
+        expect(purge).toHaveBeenCalledTimes(2);
+    });
+
+    it("a failed purge does not stop the schedule", async () => {
+        vi.useFakeTimers();
+        const purge = vi.fn(async () => { throw new Error("db down"); });
+        const stop = schedulePurge(purge);
+        await vi.advanceTimersByTimeAsync(DAY);
+        expect(purge).toHaveBeenCalledTimes(2);
+        stop();
     });
 });
 
