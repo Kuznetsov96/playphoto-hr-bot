@@ -152,6 +152,7 @@ describe("createGramJsReader", () => {
         expect(typeof reader.start).toBe("function");
         expect(typeof reader.join).toBe("function");
         expect(typeof reader.leave).toBe("function");
+        expect(typeof reader.checkMembership).toBe("function");
         expect(typeof reader.stop).toBe("function");
     });
 });

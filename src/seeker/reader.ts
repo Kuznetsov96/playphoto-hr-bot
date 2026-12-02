@@ -71,6 +71,8 @@ export interface ReaderPort {
     leave(tgChatId: bigint): Promise<void>;
     /** Лише читання: якщо акаунт уже в чаті за цим запрошенням — дані чату, інакше null. */
     checkInvite(hash: string): Promise<ChatInfo | null>;
+    /** Лише читання (channels.GetChannels): акаунт у цьому каналі/супергрупі — дані чату, інакше (left, недоступний) null. */
+    checkMembership(tgChatId: bigint): Promise<ChatInfo | null>;
     stop(): Promise<void>;
 }
 
@@ -456,6 +458,23 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
         async checkInvite(hash) {
             const invite = await invoke<Api.TypeChatInvite>(new Api.messages.CheckChatInvite({ hash }));
             return invite instanceof Api.ChatInviteAlready ? chatInfo(invite.chat) : null;
+        },
+
+        async checkMembership(tgChatId) {
+            const s = tgChatId.toString();
+            if (!s.startsWith("-100")) return null; // заявки на вступ бувають лише в супергрупах
+            try {
+                const channel = await inputChannel(BigInt(s.slice(4)));
+                const res = await invoke<Api.messages.TypeChats>(new Api.channels.GetChannels({ id: [channel] }));
+                const chat = res.chats.find((c) => c instanceof Api.Channel && `-100${c.id.toString()}` === s);
+                if (!(chat instanceof Api.Channel) || chat.left) return null;
+                return chatInfo(chat);
+            } catch (err) {
+                if (err instanceof ReaderFloodWait || err instanceof ReaderFatalError) throw err;
+                const c = classifyTelegramError(err);
+                if (c.kind === "rpc" && ALREADY_OUT.has(c.code)) return null;
+                rethrow(err);
+            }
         },
 
         async stop() {

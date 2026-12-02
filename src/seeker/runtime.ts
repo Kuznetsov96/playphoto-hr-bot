@@ -274,18 +274,19 @@ export interface ChatRouter {
     refresh(): Promise<void>;
     /** null — чат не наш (або на паузі): у конвеєр не йде. Назва чату — з бази, як у знахідках. */
     accept(m: IncomingChatMessage): IncomingChatMessage | null;
-    /** Помітили чат (повідомлення чи UpdateChannel): якщо на нього чекали — тепер JOINED. */
+    /** Помітили чат: повідомлення з чату, якого чекали, — JOINED; UpdateChannel — лише після перевірки членства. */
     onChatSeen(tgChatId: bigint, source: "message" | "update"): Promise<void>;
 }
 
 /**
  * Фільтр у пам'яті: повідомлення з чужих діалогів відсіюються без запиту до бази.
- * Схвалення заявки: публічний чат знаємо за tgChatId; для запрошення — на UpdateChannel перевіряємо запрошення
- * (лише читання): не частіше раз на 5 хв на рядок і раз на хвилину загалом; FLOOD_WAIT — спільний із вступами (Redis).
+ * Схвалення заявки: повідомлення з відомого чату — доказ; на UpdateChannel перевіряємо членство (channels.GetChannels)
+ * або, якщо чат відомий лише за запрошенням, запрошення (обидва лише читання): не частіше раз на 5 хв на рядок
+ * і раз на хвилину загалом; FLOOD_WAIT — спільний із вступами (Redis).
  */
 export function createChatRouter(
     repo: ChatRepo & Pick<SeekerRepository, "chatsInStates">,
-    reader: Pick<ReaderPort, "checkInvite">,
+    reader: Pick<ReaderPort, "checkInvite" | "checkMembership">,
     opts: { now: () => Date; edit: Edit; pacing: JoinPacing },
 ): ChatRouter {
     let joined = new Map<string, string | null>();
@@ -307,6 +308,32 @@ export function createChatRouter(
         if (chat.active) joined.set(String(info.tgChatId), info.title ?? chat.title);
         await safeEdit(opts.edit, chat.id, SEEKER_CHAT_TEXTS.joined);
         logger.info({ event: "seeker.chat.approved", chatId: chat.id }, "seeker join approved");
+    }
+
+    /**
+     * Запит-перевірка (запрошення чи членство) з межами: раз на хвилину загалом, раз на 5 хв на рядок,
+     * не під час FLOOD_WAIT (спільний із вступами). null — перевірки не було або вона нічого не дала.
+     */
+    async function limitedCheck(chat: SeekerChat, op: string, check: () => Promise<ChatInfo | null>): Promise<ChatInfo | null> {
+        const nowMs = opts.now().getTime();
+        if (nowMs - lastGlobalCheck < INVITE_CHECK_GLOBAL_GAP_MS) return null;
+        if (nowMs - (lastCheck.get(chat.id) ?? -Infinity) < INVITE_CHECK_GAP_MS) return null;
+        const floodUntil = await opts.pacing.floodUntil();
+        if (floodUntil !== null && nowMs < floodUntil) return null;
+        lastGlobalCheck = nowMs;
+        lastCheck.set(chat.id, nowMs);
+        try {
+            return await check();
+        } catch (err) {
+            if (err instanceof ReaderFloodWait) {
+                await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
+                logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op }, "seeker flood wait");
+                return null;
+            }
+            if (err instanceof ReaderFatalError) throw err;
+            logger.warn({ event: `seeker.chat.${op}_failed`, chatId: chat.id, error: err instanceof Error ? err.message : String(err) }, "seeker chat check failed");
+            return null;
+        }
     }
 
     return {
@@ -351,35 +378,24 @@ export function createChatRouter(
             if (joined.has(key)) return;
             const known = awaiting.get(key);
             if (known) {
-                await markJoined(known, { tgChatId });
+                // Повідомлення з чату — доказ членства. UpdateChannel буває й на відхилену заявку чи зміну назви:
+                // тоді перевіряємо членство запитом (лише читання), з тими самими межами частоти.
+                if (source === "message") {
+                    await markJoined(known, { tgChatId });
+                    return;
+                }
+                const info = await limitedCheck(known, "check_membership", () => reader.checkMembership(tgChatId));
+                if (info && awaiting.has(key)) await markJoined(known, info);
                 return;
             }
             if (source !== "update" || invites.length === 0) return;
             const nowMs = opts.now().getTime();
-            if (nowMs - lastGlobalCheck < INVITE_CHECK_GLOBAL_GAP_MS) return;
-            const floodUntil = await opts.pacing.floodUntil();
-            if (floodUntil !== null && nowMs < floodUntil) return;
-
             // Один рядок за раз: той, який найдовше не перевіряли.
             const due = invites
                 .filter((i) => nowMs - (lastCheck.get(i.chat.id) ?? -Infinity) >= INVITE_CHECK_GAP_MS)
                 .sort((a, b) => (lastCheck.get(a.chat.id) ?? -Infinity) - (lastCheck.get(b.chat.id) ?? -Infinity))[0];
             if (!due) return;
-            lastGlobalCheck = nowMs;
-            lastCheck.set(due.chat.id, nowMs);
-            let info: ChatInfo | null;
-            try {
-                info = await reader.checkInvite(due.hash);
-            } catch (err) {
-                if (err instanceof ReaderFloodWait) {
-                    await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
-                    logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "check_invite" }, "seeker flood wait");
-                    return;
-                }
-                if (err instanceof ReaderFatalError) throw err;
-                logger.warn({ event: "seeker.chat.invite_check_failed", chatId: due.chat.id, error: err instanceof Error ? err.message : String(err) }, "seeker invite check failed");
-                return;
-            }
+            const info = await limitedCheck(due.chat, "check_invite", () => reader.checkInvite(due.hash));
             if (info) await markJoined(due.chat, info);
         },
     };

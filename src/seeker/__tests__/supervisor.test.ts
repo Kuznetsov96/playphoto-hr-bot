@@ -44,6 +44,7 @@ function setup() {
                 join: vi.fn(),
                 leave: vi.fn(),
                 checkInvite: vi.fn(),
+                checkMembership: vi.fn(),
                 stop: vi.fn(async () => { connected--; }),
             } as unknown as ReaderPort & { stop: ReturnType<typeof vi.fn> };
             readers.push(reader);

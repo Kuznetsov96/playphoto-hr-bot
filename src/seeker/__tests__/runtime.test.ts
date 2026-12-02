@@ -70,6 +70,7 @@ function makeReader(join: (link: ParsedChatLink, guard?: (id: bigint) => Promise
         join: vi.fn(join),
         leave: vi.fn(async () => {}),
         checkInvite: vi.fn(async (_hash: string): Promise<ChatInfo | null> => null),
+        checkMembership: vi.fn(async (_tgChatId: bigint): Promise<ChatInfo | null> => null),
     } satisfies ReaderPort;
 }
 
@@ -374,6 +375,53 @@ describe("createChatRouter", () => {
         expect(s.router.accept(msg())).not.toBeNull();
         await s.router.onChatSeen(-1001n, "message");
         expect(s.edit).toHaveBeenCalledTimes(1);
+    });
+
+    it("an UpdateChannel for an awaiting chat without membership does not mark it joined", async () => {
+        const s = routerSetup([chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n })]);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "update");
+        expect(s.reader.checkMembership).toHaveBeenCalledWith(-1001n);
+        expect(s.repo.rows[0]!.state).toBe("AWAITING_APPROVAL");
+        expect(s.edit).not.toHaveBeenCalled();
+        expect(s.router.accept(msg())).toBeNull();
+    });
+
+    it("an UpdateChannel for an awaiting chat is confirmed through membership, rate-limited like invite checks", async () => {
+        const s = routerSetup([
+            chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n }),
+            chatRow({ id: "c2", state: "AWAITING_APPROVAL", inviteLink: "https://t.me/+hash2" }),
+        ]);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "update");
+        // Загальна межа: раз на хвилину на всі перевірки (і членства, і запрошень).
+        await s.router.onChatSeen(-1005n, "update");
+        expect(s.reader.checkMembership).toHaveBeenCalledTimes(1);
+        expect(s.reader.checkInvite).not.toHaveBeenCalled();
+        s.advance(MIN);
+        await s.router.onChatSeen(-1001n, "update");
+        expect(s.reader.checkMembership).toHaveBeenCalledTimes(1); // той самий рядок — не частіше раз на 5 хв
+        s.advance(5 * MIN);
+        s.reader.checkMembership.mockResolvedValueOnce({ tgChatId: -1001n, title: "Схвалили", username: null });
+        await s.router.onChatSeen(-1001n, "update");
+        expect(s.reader.checkMembership).toHaveBeenCalledTimes(2);
+        expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", title: "Схвалили" });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+    });
+
+    it("a flood wait from the membership check is shared with joins", async () => {
+        const s = routerSetup([chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n })]);
+        await s.router.refresh();
+        s.reader.checkMembership.mockRejectedValueOnce(new ReaderFloodWait(600));
+        await s.router.onChatSeen(-1001n, "update");
+        expect(await s.pacing.floodUntil()).toBe(T0 + 602_000);
+        expect(s.repo.rows[0]!.state).toBe("AWAITING_APPROVAL");
+        s.advance(6 * MIN);
+        await s.router.onChatSeen(-1001n, "update");
+        expect(s.reader.checkMembership).toHaveBeenCalledTimes(1);
+        // Повідомлення з чату — доказ і без запиту.
+        await s.router.onChatSeen(-1001n, "message");
+        expect(s.repo.rows[0]!.state).toBe("JOINED");
     });
 
     it("an approved invite chat is found through the invite, at most once per five minutes", async () => {
