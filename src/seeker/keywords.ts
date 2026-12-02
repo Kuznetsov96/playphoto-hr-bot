@@ -3,10 +3,21 @@
 // Хибнонегативних бути не повинно.
 
 /** Слова першої особи: «шукаю/шукаєм/ищу/потрібна/нужна». */
-const SEEKER_STEMS: readonly string[] = ["шукаю", "шукаем", "ищу", "потрібна", "потрібен", "нужна", "нужен"];
+const SEEKER_WORDS: readonly string[] = [
+  "шукаю", "шукаем", "шукаєм", "шукала", "шукав", "ищу", "ищем", "искала", "искал",
+  "потрібна", "потрібен", "нужна", "нужен",
+  // «готова працювати» / «готов работать»
+  "готова", "готовий", "готов",
+];
+
+/** Префікси: «пошук роботи», «пошукаю», «в поиске работы». «шукаємо» сюди не входить навмисно. */
+const SEEKER_PREFIXES: readonly string[] = ["пошук", "поиск"];
 
 /** Корені слів про роботу. */
-const WORK_STEMS: readonly string[] = ["робот", "підробіт", "работ", "подработ", "вакансі"];
+const WORK_STEMS: readonly string[] = [
+  "робот", "підроб", "работ", "подработ", "вакансі", "вакансию",
+  "заробіт", "заработ", "прац", "зайнят", "занят",
+];
 
 /** Максимум слів між ключовим словом і словом про роботу. */
 const MAX_WORDS_BETWEEN = 3;
@@ -37,7 +48,7 @@ function tokenize(normalized: string): string[] {
 
 export function matchesSeekerKeywords(text: string): boolean {
   const words = tokenize(normalizeSeekerText(text));
-  const isSeeker = words.map((w) => SEEKER_STEMS.some((s) => w === s));
+  const isSeeker = words.map((w) => SEEKER_WORDS.includes(w) || SEEKER_PREFIXES.some((s) => w.startsWith(s)));
   const isWork = words.map((w) => WORK_STEMS.some((s) => w.startsWith(s)));
   for (let i = 0; i < words.length; i++) {
     if (!isSeeker[i]) continue;
