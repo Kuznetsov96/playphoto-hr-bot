@@ -17,7 +17,7 @@ function chatRow(over: Record<string, unknown> = {}) {
 
 const clock = { t: Date.now() };
 
-function setup(opts: { member?: boolean; chats?: any[]; cityRows?: any[]; addState?: string; failOn?: string } = {}) {
+function setup(opts: { existing?: (key: any) => any; member?: boolean; chats?: any[]; cityRows?: any[]; addState?: string; failOn?: string } = {}) {
     const chats = opts.chats ?? [chatRow()];
     const cityRows = opts.cityRows ?? [];
     const repo = {
@@ -36,13 +36,15 @@ function setup(opts: { member?: boolean; chats?: any[]; cityRows?: any[]; addSta
         chatStats: vi.fn(async () => ({ hits: 4, lastHitAt: null })),
         getChat: vi.fn(async (id: string) => chats.find((c) => c.id === id) ?? null),
         contactedCount: vi.fn(async () => 2),
+        findExistingChat: vi.fn(async (key: any) => (opts.existing ? opts.existing(key) : null)),
     };
     const deps: SeekerHandlerDeps = {
         repo: repo as any, cities: async () => CITIES, sleep: vi.fn(async () => {}),
         enabled: () => true, chatId: () => GROUP, isMember: vi.fn(async () => opts.member ?? true),
         now: () => clock.t, later: () => {},
     };
-    const mw = createSeekerHandlers(deps).middleware();
+    const composer = createSeekerHandlers(deps);
+    const mw = composer.middleware();
     const session: any = { step: "idle" };
     const api = {
         editMessageText: vi.fn().mockResolvedValue(true), deleteMessage: vi.fn().mockResolvedValue(true),
@@ -71,7 +73,7 @@ function setup(opts: { member?: boolean; chats?: any[]; cityRows?: any[]; addSta
         await mw(ctx, next);
         return { ctx, next };
     };
-    return { press, send, repo, deps, session, api, chats, cityRows };
+    return { press, send, repo, deps, session, api, chats, cityRows, composer };
 }
 
 describe("seeker settings", () => {
@@ -80,9 +82,9 @@ describe("seeker settings", () => {
         const { last, ctx } = await s.press("sk:home");
         const [, , text, extra] = last();
         const kb = JSON.stringify(extra.reply_markup);
-        expect(text).toContain("Пошук людей");
-        expect(kb).toContain("Хмельницький · шукаємо");
-        expect(kb).toContain("Самбір · на паузі · додайте чат");
+        expect(text).toContain("Talent Radar");
+        expect(kb).toContain("Khmelnytskyi · Searching");
+        expect(kb).toContain("Sambir · Paused · Add a chat");
         expect(kb).toContain("sk:add");
         expect(ctx.answerCallbackQuery).toHaveBeenCalledTimes(1);
     });
@@ -93,14 +95,14 @@ describe("seeker settings", () => {
         expect(s.repo.setCityActive).toHaveBeenLastCalledWith("Khmelnytskyi", false, BigInt(10));
         const r = await s.press("sk:ct:Khmelnytskyi");
         expect(s.repo.setCityActive).toHaveBeenLastCalledWith("Khmelnytskyi", true, BigInt(10));
-        expect(r.last()[2]).toContain("Шукаємо");
+        expect(r.last()[2]).toContain("Searching");
     });
 
     it("chat screen shows stats and chat toggles", async () => {
         const s = setup();
         const r = await s.press("sk:chat:c1");
-        expect(r.last()[2]).toContain("За 7 днів: 4");
-        expect(r.last()[2]).toContain("— 2");
+        expect(r.last()[2]).toContain("Last 7 days: 4");
+        expect(r.last()[2]).toContain('"Contacted": 2');
         await s.press("sk:cht:c1");
         expect(s.repo.setChatActive).toHaveBeenCalledWith("c1", false);
     });
@@ -112,9 +114,9 @@ describe("seeker settings", () => {
         const { next } = await s.send("привіт");
         expect(next).not.toHaveBeenCalled();
         expect(s.session.seekerAwaitingLink).toBe(true);
-        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("не схоже на посилання на чат");
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("not a chat link");
         await s.send("t.me/some_bot");
-        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("це бот");
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("this is a bot");
         expect(s.repo.addChat).not.toHaveBeenCalled();
     });
 
@@ -123,14 +125,14 @@ describe("seeker settings", () => {
         await s.press("sk:add");
         await s.send("https://t.me/rabota_khm");
         expect(s.session.seekerAwaitingLink).toBeUndefined();
-        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("У якому місті");
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Which city is this chat in?");
         await s.press("sk:addc:Sambir");
         expect(s.repo.addChat).toHaveBeenCalledWith(expect.objectContaining({
             city: "Sambir", username: "rabota_khm", addedBy: BigInt(10), requestChatId: BigInt(10), requestMessageId: 99,
         }));
-        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toBe("Вступаємо…");
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toBe("Joining…");
         const edits = s.api.editMessageText.mock.calls.length;
-        Object.assign(s.chats.find((c) => c.id === "new"), { state: "FAILED", stateDetail: "посилання застаріло" });
+        Object.assign(s.chats.find((c) => c.id === "new"), { state: "FAILED", stateDetail: "the link has expired" });
         await vi.waitFor(() => expect(s.repo.getChat).toHaveBeenCalled());
         await new Promise((r) => setTimeout(r, 20));
         // Підсумок пише лише читач: обробник перестає опитувати і нічого не дописує.
@@ -146,7 +148,7 @@ describe("seeker settings", () => {
         s.chats.find((c) => c.id === "new").state = "JOINED";
         await new Promise((r) => setTimeout(r, 20));
         const texts = s.api.editMessageText.mock.calls.map((c: unknown[]) => String(c[2]));
-        expect(texts.some((t: string) => /Вступили|Чат закритий|Не вдалося|Не вийшло/.test(t))).toBe(false);
+        expect(texts.some((t: string) => /Joined|The chat is closed|Failed/.test(t))).toBe(false);
     });
 
     it("gives up polling after a minute with a hint", async () => {
@@ -154,15 +156,15 @@ describe("seeker settings", () => {
         await s.press("sk:add");
         await s.send("t.me/+abcdef");
         await s.press("sk:addc:Sambir");
-        await vi.waitFor(() => expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Ще вступаємо"));
+        await vi.waitFor(() => expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Still joining"));
         expect(s.deps.sleep).toHaveBeenCalledTimes(20);
     });
 
     it("delete asks once then requests leave", async () => {
         const s = setup();
         const ask = await s.press("sk:del:c1");
-        expect(ask.last()[2]).toContain("Видалити чат");
-        expect(ask.last()[2]).toContain("Читач вийде з нього");
+        expect(ask.last()[2]).toContain("Delete chat");
+        expect(ask.last()[2]).toContain("The reader will leave it");
         expect(s.repo.requestLeave).not.toHaveBeenCalled();
         await s.press("sk:delok:c1");
         expect(s.repo.requestLeave).toHaveBeenCalledWith("c1");
@@ -174,16 +176,16 @@ describe("seeker settings", () => {
         expect(JSON.stringify(pick.last()[3].reply_markup)).toContain("sk:mvto:c1:Sambir");
         const r = await s.press("sk:mvto:c1:Sambir");
         expect(s.repo.moveChat).toHaveBeenCalledWith("c1", "Sambir");
-        expect(r.last()[2]).toContain("Самбір");
+        expect(r.last()[2]).toContain("Sambir");
     });
 
     it("non-member is refused", async () => {
         const s = setup({ member: false });
         const r = await s.press("sk:ct:Khmelnytskyi");
         expect(s.repo.setCityActive).not.toHaveBeenCalled();
-        expect(r.ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Налаштування доступні учасникам групи Talent Radar", show_alert: true });
+        expect(r.ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Settings are available to Talent Radar group members", show_alert: true });
         const m = await s.send("/radar");
-        expect(m.ctx.reply).toHaveBeenCalledWith("Налаштування доступні учасникам групи Talent Radar");
+        expect(m.ctx.reply).toHaveBeenCalledWith("Settings are available to Talent Radar group members");
     });
 
     it("answers exactly once on failure", async () => {
@@ -208,7 +210,7 @@ describe("seeker settings", () => {
     it("/radar in private opens settings; in the group posts and pins a settings button", async () => {
         const s = setup();
         const p = await s.send("/radar");
-        expect(p.ctx.reply.mock.calls[0]![0]).toContain("Пошук людей");
+        expect(p.ctx.reply.mock.calls[0]![0]).toContain("Talent Radar");
         const g = await s.send("/radar", { id: Number(GROUP), type: "supergroup" });
         const [text, extra] = g.ctx.reply.mock.calls[0]!;
         expect(text).toContain("<code>https://t.me/pp_bot?start=source_radar</code>");
@@ -222,7 +224,7 @@ describe("seeker settings", () => {
     it("/start radar_settings opens settings; /start source_radar passes through to the candidate funnel", async () => {
         const s = setup();
         const a = await s.send("/start radar_settings");
-        expect(a.ctx.reply.mock.calls[0]![0]).toContain("Пошук людей");
+        expect(a.ctx.reply.mock.calls[0]![0]).toContain("Talent Radar");
         expect(a.next).not.toHaveBeenCalled();
         const b = await s.send("/start source_radar");
         expect(b.next).toHaveBeenCalled();
@@ -243,13 +245,13 @@ describe("awaiting link guards", () => {
         expect(s.api.deleteMessage).not.toHaveBeenCalled();
     });
 
-    it("flag older than 10 min -> next() and flag cleared", async () => {
+    it("flag older than 10 min -> flag cleared, the link is treated as a bare link", async () => {
         const s = setup();
         await s.press("sk:add");
         clock.t += 10 * 60 * 1000 + 1;
         const r = await s.send("t.me/rabota_khm");
         clock.t = Date.now();
-        expect(r.next).toHaveBeenCalled();
+        expect(r.ctx.reply.mock.calls[0]![0]).toContain("Add this chat? Pick a city");
         expect(s.session.seekerAwaitingLink).toBeUndefined();
     });
 
@@ -267,7 +269,7 @@ describe("awaiting link guards", () => {
         await s.press("sk:add");
         await s.send("привіт");
         expect(s.api.deleteMessage).not.toHaveBeenCalled();
-        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("не схоже на посилання на чат");
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("not a chat link");
         expect(s.session.seekerAwaitingLink).toBe(true);
     });
 
@@ -286,5 +288,190 @@ describe("stale callback shield and sk:", () => {
         expect(isKnownCallback("sk:city:Sambir")).toBe(true);
         expect(shouldShieldStaleCallback("sk:home", "private")).toBe(false);
         expect(shouldShieldStaleCallback("zzz_unknown", "private")).toBe(true);
+    });
+});
+
+describe("city screen add and forgiving input", () => {
+    it("city screen has add as the first row and callback fits 64 bytes", async () => {
+        const s = setup();
+        const r = await s.press("sk:city:Khmelnytskyi");
+        const rows = r.last()[3].reply_markup.inline_keyboard;
+        expect(rows[0][0]).toEqual({ text: "+ Add chat", callback_data: "sk:addin:Khmelnytskyi" });
+        expect(rows[1][0].callback_data).toBe("sk:ct:Khmelnytskyi");
+        expect(Buffer.byteLength("sk:addin:Khmelnytskyi")).toBeLessThanOrEqual(64);
+    });
+
+    it("empty city: short text and the add button", async () => {
+        const s = setup({ chats: [] });
+        const r = await s.press("sk:city:Sambir");
+        expect(r.last()[2]).toContain("No chats yet.");
+        expect(r.last()[2]).not.toContain("Add a chat");
+        expect(JSON.stringify(r.last()[3].reply_markup)).toContain("sk:addin:Sambir");
+    });
+
+    it("add from city screen: prompt names the city, link creates the chat with no picker", async () => {
+        const s = setup();
+        const p = await s.press("sk:addin:Sambir");
+        expect(p.last()[2]).toBe("Send the chat link for Sambir");
+        expect(s.session.seekerPendingCity).toBe("Sambir");
+        await s.send("https://t.me/rabota_khm");
+        expect(s.api.deleteMessage).toHaveBeenCalled();
+        expect(s.repo.addChat).toHaveBeenCalledWith(expect.objectContaining({
+            city: "Sambir", username: "rabota_khm", addedBy: BigInt(10), requestChatId: BigInt(10), requestMessageId: 99,
+        }));
+        expect(s.api.editMessageText.mock.calls.some((c: unknown[]) => String(c[2]).includes("Which city is this chat in?"))).toBe(false);
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toBe("Joining…");
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
+        expect(s.session.seekerPendingCity).toBeUndefined();
+    });
+
+    it("invalid link on city add keeps waiting and goes back to the city", async () => {
+        const s = setup();
+        await s.press("sk:addin:Sambir");
+        await s.send("привіт");
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        expect(JSON.stringify(s.api.editMessageText.mock.calls.at(-1)![3].reply_markup)).toContain("sk:city:Sambir");
+        expect(s.session.seekerPendingCity).toBe("Sambir");
+    });
+
+    it("bare link from a member opens the city picker and keeps the link pending", async () => {
+        const s = setup();
+        const r = await s.send("https://t.me/rabota_khm");
+        expect(r.next).not.toHaveBeenCalled();
+        const [text, extra] = r.ctx.reply.mock.calls[0]!;
+        expect(text).toContain("Add this chat? Pick a city");
+        expect(JSON.stringify(extra.reply_markup)).toContain("sk:addc:Sambir");
+        expect(s.session.seekerPendingLink).toBe("https://t.me/rabota_khm");
+        await s.press("sk:addc:Sambir");
+        expect(s.repo.addChat).toHaveBeenCalledWith(expect.objectContaining({ city: "Sambir", username: "rabota_khm" }));
+    });
+
+    it("pending bare link expires after 10 minutes", async () => {
+        const s = setup();
+        await s.send("t.me/+abcdef");
+        clock.t += 10 * 60 * 1000 + 1;
+        const r = await s.press("sk:addc:Sambir");
+        clock.t = Date.now();
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        expect(r.ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Send the link again", show_alert: true });
+    });
+
+    it("bare link passes through for non-member, other flow, plain text, @username, commands", async () => {
+        const nm = setup({ member: false });
+        expect((await nm.send("https://t.me/rabota_khm")).next).toHaveBeenCalled();
+        const fl = setup();
+        fl.session.step = "create_ticket";
+        expect((await fl.send("https://t.me/rabota_khm")).next).toHaveBeenCalled();
+        const s = setup();
+        for (const t of ["привіт", "@rabota_khm", "/radar_x https://t.me/rabota_khm", "see https://t.me/rabota_khm"]) {
+            const r = await s.send(t);
+            expect(r.next).toHaveBeenCalled();
+        }
+        expect(s.session.seekerPendingLink).toBeUndefined();
+        expect(s.api.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it("bare invalid link gives a short reason and no state", async () => {
+        const s = setup();
+        const r = await s.send("t.me/some_bot");
+        expect(r.next).not.toHaveBeenCalled();
+        expect(r.ctx.reply.mock.calls[0]![0]).toContain("This is a bot");
+        expect(s.session.seekerPendingLink).toBeUndefined();
+    });
+
+    it("home from admin shows the back button; /radar drops it", async () => {
+        const s = setup();
+        s.session.seekerFromAdmin = true;
+        const h = await s.press("sk:home");
+        expect(JSON.stringify(h.last()[3].reply_markup)).toContain("admin_main_menu");
+        await s.send("/radar");
+        expect(s.session.seekerFromAdmin).toBeUndefined();
+    });
+});
+
+describe("duplicates and city list", () => {
+    const existing = chatRow({ id: "old", username: "Bukovel_Robota", title: "Bukovel Robota", city: "Sambir", state: "AWAITING_APPROVAL", active: true });
+
+    it("bare link to an already added chat: no new row, existing chat shown with an open button", async () => {
+        const s = setup({ existing: (k) => (k.username?.toLowerCase() === "bukovel_robota" ? existing : null) });
+        const r = await s.send("https://t.me/bukovel_robota");
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        const [text, extra] = r.ctx.reply.mock.calls[0]!;
+        expect(text).toContain("Already added: <b>Bukovel Robota</b> · Sambir · waiting for admin approval");
+        expect(JSON.stringify(extra.reply_markup)).toContain("sk:chat:old");
+        expect(s.session.seekerPendingLink).toBeUndefined();
+        expect(s.repo.findExistingChat).toHaveBeenCalledWith({ username: "bukovel_robota" });
+    });
+
+    it("invite hash match from the home add flow: no new row", async () => {
+        const s = setup({ existing: (k) => (k.inviteHash === "abcdef" ? existing : null) });
+        await s.press("sk:add");
+        await s.send("t.me/+abcdef");
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Already added");
+        expect(s.session.seekerAwaitingLink).toBeUndefined();
+    });
+
+    it("city add flow: duplicate is caught before any row is created", async () => {
+        const s = setup({ existing: () => existing });
+        await s.press("sk:addin:Sambir");
+        await s.send("https://t.me/Bukovel_Robota");
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Already added");
+    });
+
+    it("a link whose only match is gone (lookup returns null) is added normally", async () => {
+        const s = setup();
+        await s.press("sk:addin:Sambir");
+        await s.send("https://t.me/Bukovel_Robota");
+        expect(s.repo.addChat).toHaveBeenCalled();
+    });
+
+    it("city list marks chats that are not being read and hides duplicate failures", async () => {
+        const s = setup({
+            chats: [
+                chatRow({ id: "a", title: "Ok" }),
+                chatRow({ id: "b", title: "Wait", state: "AWAITING_APPROVAL" }),
+                chatRow({ id: "c", title: "Broken", state: "FAILED", stateDetail: "the link has expired" }),
+                chatRow({ id: "d", title: "Dup", state: "FAILED", stateDetail: "Already added" }),
+                chatRow({ id: "e", title: "Old dup", state: "FAILED", stateDetail: "Цей чат уже читаємо" }),
+                chatRow({ id: "f", title: "New", state: "PENDING_JOIN" }),
+                chatRow({ id: "g", title: "Stopped", active: false }),
+            ],
+        });
+        const r = await s.press("sk:city:Khmelnytskyi");
+        const kb = JSON.stringify(r.last()[3].reply_markup);
+        expect(kb).toContain('"Ok"');
+        expect(kb).toContain("Wait · awaiting approval");
+        expect(kb).toContain("Broken · failed");
+        expect(kb).toContain("New · joining…");
+        expect(kb).toContain("Stopped · paused");
+        expect(kb).not.toContain("Dup");
+        expect(r.last()[2]).toContain("5 chats");
+    });
+});
+
+describe("admin entry", () => {
+    const adminCtx = (s: ReturnType<typeof setup>) =>
+        ({ from: { id: 10 }, api: s.api, session: s.session, editMessageText: vi.fn().mockResolvedValue(true) }) as any;
+
+    it("opens the same home screen in place, with a way back to the admin menu", async () => {
+        const s = setup();
+        const ctx = adminCtx(s);
+        await s.composer.openFromAdmin(ctx);
+        const [text, extra] = ctx.editMessageText.mock.calls[0]!;
+        expect(text).toContain("Talent Radar");
+        const kb = JSON.stringify(extra.reply_markup);
+        expect(kb).toContain("Khmelnytskyi · Searching");
+        expect(kb).toContain("← Admin");
+        expect(kb).toContain("admin_main_menu");
+        expect(s.session.seekerFromAdmin).toBe(true);
+    });
+
+    it("does nothing for a non-member", async () => {
+        const s = setup({ member: false });
+        const ctx = adminCtx(s);
+        await s.composer.openFromAdmin(ctx);
+        expect(ctx.editMessageText).not.toHaveBeenCalled();
     });
 });

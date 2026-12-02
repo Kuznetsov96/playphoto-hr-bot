@@ -6,6 +6,7 @@ import { LogLevel } from "telegram/extensions/Logger.js";
 import { UpdateConnectionState } from "telegram/network/index.js";
 import logger from "../core/logger.js";
 import type { ParsedChatLink } from "./links.js";
+import { DUPLICATE_CHAT_DETAIL } from "./views.js";
 import type { IncomingChatMessage } from "./pipeline.js";
 
 /**
@@ -23,7 +24,7 @@ export const FATAL_SESSION_CODES = [
     "AUTH_KEY_DUPLICATED",
 ] as const;
 
-export const DUPLICATE_CHAT_DETAIL = "Цей чат уже читаємо";
+export { DUPLICATE_CHAT_DETAIL };
 
 export class ReaderFatalError extends Error {
     readonly code: string;
@@ -237,20 +238,20 @@ export function createHealthTracker(limit = HEALTH_FAILS_FATAL): { ok(): void; f
 }
 
 const JOIN_FAILURE_UK: Record<string, string> = {
-    INVITE_HASH_EXPIRED: "посилання застаріло",
-    INVITE_HASH_INVALID: "посилання недійсне",
-    INVITE_HASH_EMPTY: "посилання недійсне",
-    USERNAME_NOT_OCCUPIED: "чату з таким ніком немає",
-    USERNAME_INVALID: "чату з таким ніком немає",
-    CHANNEL_PRIVATE: "чат закритий для акаунта читача",
-    CHANNEL_INVALID: "чат недоступний",
-    CHANNELS_TOO_MUCH: "акаунт читача вже в забагато чатах",
-    USERS_TOO_MUCH: "у чаті забагато учасників",
-    USER_BANNED_IN_CHANNEL: "акаунт читача заблокований у цьому чаті",
+    INVITE_HASH_EXPIRED: "the link has expired",
+    INVITE_HASH_INVALID: "the link is invalid",
+    INVITE_HASH_EMPTY: "the link is invalid",
+    USERNAME_NOT_OCCUPIED: "no chat with this username",
+    USERNAME_INVALID: "no chat with this username",
+    CHANNEL_PRIVATE: "the chat is closed to the reader account",
+    CHANNEL_INVALID: "the chat is unavailable",
+    CHANNELS_TOO_MUCH: "the reader account is in too many chats",
+    USERS_TOO_MUCH: "the chat has too many members",
+    USER_BANNED_IN_CHANNEL: "the reader account is banned in this chat",
 };
 
 export function joinFailureUk(code: string): string {
-    return JOIN_FAILURE_UK[code] ?? `Telegram відповів ${code}`;
+    return JOIN_FAILURE_UK[code] ?? `Telegram replied ${code}`;
 }
 
 /** Уже не в чаті — вихід вважаємо виконаним. */
@@ -319,11 +320,11 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
 
     async function joinPublic(username: string, guard?: (id: bigint) => Promise<boolean>): Promise<JoinResult> {
         const res = await invoke<Api.contacts.ResolvedPeer>(new Api.contacts.ResolveUsername({ username }));
-        if (!(res.peer instanceof Api.PeerChannel)) return failed("це не груповий чат");
+        if (!(res.peer instanceof Api.PeerChannel)) return failed("this is not a group chat");
         const peerId = res.peer.channelId.toString();
         const chat = res.chats.find((c) => c instanceof Api.Channel && c.id.toString() === peerId);
-        if (!(chat instanceof Api.Channel)) return failed("не вдалося прочитати чат");
-        if (chat.broadcast && !chat.megagroup) return failed("це канал, а не чат");
+        if (!(chat instanceof Api.Channel)) return failed("could not read the chat");
+        if (chat.broadcast && !chat.megagroup) return failed("this is a channel, not a chat");
         const info = chatInfo(chat)!;
         if (guard && (await guard(info.tgChatId))) return failed(DUPLICATE_CHAT_DETAIL, info.tgChatId);
         if (!chat.left) return withInfo("JOINED", info);
@@ -344,9 +345,9 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
         if (invite instanceof Api.ChatInviteAlready || invite instanceof Api.ChatInvitePeek) {
             known = chatInfo(invite.chat);
             if (known && guard && (await guard(known.tgChatId))) return failed(DUPLICATE_CHAT_DETAIL, known.tgChatId);
-            if (invite instanceof Api.ChatInviteAlready) return known ? withInfo("JOINED", known) : failed("не вдалося прочитати чат");
+            if (invite instanceof Api.ChatInviteAlready) return known ? withInfo("JOINED", known) : failed("could not read the chat");
         }
-        if (invite instanceof Api.ChatInvite && invite.broadcast && !invite.megagroup) return failed("це канал, а не чат");
+        if (invite instanceof Api.ChatInvite && invite.broadcast && !invite.megagroup) return failed("this is a channel, not a chat");
         const title = invite instanceof Api.ChatInvite ? invite.title : undefined;
         let updates: Api.TypeUpdates;
         try {
@@ -357,7 +358,7 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
         }
         const chats = "chats" in updates ? updates.chats : [];
         const joined = chats.map(chatInfo).find((c): c is ChatInfo => c !== null) ?? known;
-        return joined ? withInfo("JOINED", joined, title) : failed("не вдалося прочитати чат");
+        return joined ? withInfo("JOINED", joined, title) : failed("could not read the chat");
     }
 
     return {

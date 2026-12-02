@@ -118,6 +118,21 @@ function floodEnd(now: () => Date, err: ReaderFloodWait): number {
     return now().getTime() + err.seconds * 1000 + FLOOD_MARGIN_MS;
 }
 
+/** Новим повідомленням: старе «Joining…» зазвичай далеко вгорі. Збій лише в журнал, стан уже записано. */
+async function safeSend(send: Edit | undefined, chatId: string, text: string): Promise<void> {
+    if (!send) return;
+    try {
+        await send(chatId, text);
+    } catch (err) {
+        logger.warn({ event: "seeker.chat.send_failed", chatId, error: err instanceof Error ? err.message : String(err) }, "seeker chat notice failed");
+    }
+}
+
+function chatNoticeLabel(chat: SeekerChat, title?: string | null): string {
+    const name = title ?? chat.title ?? (chat.username ? `@${chat.username}` : "chat");
+    return `${name} · ${chat.city}`;
+}
+
 async function safeEdit(edit: Edit, chatId: string, text: string): Promise<void> {
     try {
         await edit(chatId, text);
@@ -157,7 +172,7 @@ async function recordJoinResult(repo: ChatRepo, chat: SeekerChat, result: JoinRe
         r = { state: "FAILED", detail: DUPLICATE_CHAT_DETAIL };
     }
     if (r.state === "FAILED") {
-        const reason = r.detail ?? "невідома причина";
+        const reason = r.detail ?? "unknown reason";
         await repo.setChatState(chat.id, "FAILED", { stateDetail: reason });
         await safeEdit(edit, chat.id, SEEKER_CHAT_TEXTS.failed(reason));
         return;
@@ -197,7 +212,7 @@ export async function processChatActions(
                 if (err instanceof ReaderFatalError) throw err;
                 // Невідома помилка: не повторюємо кожні 5 с — рядок закриваємо, читати чат ми вже не будемо.
                 logger.warn({ event: "seeker.chat.leave_failed", chatId: leaving.id, error: err instanceof Error ? err.message : String(err) }, "seeker leave failed");
-                await repo.setChatState(leaving.id, "LEFT", { stateDetail: "не вдалося вийти з чату" });
+                await repo.setChatState(leaving.id, "LEFT", { stateDetail: "could not leave the chat" });
                 return;
             }
         }
@@ -287,7 +302,7 @@ export interface ChatRouter {
 export function createChatRouter(
     repo: ChatRepo & Pick<SeekerRepository, "chatsInStates">,
     reader: Pick<ReaderPort, "checkInvite" | "checkMembership">,
-    opts: { now: () => Date; edit: Edit; pacing: JoinPacing },
+    opts: { now: () => Date; edit: Edit; send?: Edit; pacing: JoinPacing },
 ): ChatRouter {
     let joined = new Map<string, string | null>();
     let awaiting = new Map<string, SeekerChat>();
@@ -307,6 +322,7 @@ export function createChatRouter(
         await repo.setChatState(chat.id, "JOINED", infoPatch(info));
         if (chat.active) joined.set(String(info.tgChatId), info.title ?? chat.title);
         await safeEdit(opts.edit, chat.id, SEEKER_CHAT_TEXTS.joined);
+        await safeSend(opts.send, chat.id, `Approved: ${chatNoticeLabel(chat, info.title)} — reading from now on`);
         logger.info({ event: "seeker.chat.approved", chatId: chat.id }, "seeker join approved");
     }
 
@@ -352,6 +368,7 @@ export function createChatRouter(
                 if (nowMs - row.updatedAt.getTime() > APPROVAL_WAIT_MS) {
                     await repo.setChatState(row.id, "FAILED", { stateDetail: SEEKER_CHAT_TEXTS.approvalExpired });
                     await safeEdit(opts.edit, row.id, SEEKER_CHAT_TEXTS.failed(SEEKER_CHAT_TEXTS.approvalExpired));
+                    await safeSend(opts.send, row.id, `Not approved in 14 days: ${chatNoticeLabel(row)}`);
                     logger.info({ event: "seeker.chat.approval_expired", chatId: row.id }, "seeker join request expired");
                     continue;
                 }

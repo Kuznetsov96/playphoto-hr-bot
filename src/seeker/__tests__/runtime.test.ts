@@ -110,28 +110,28 @@ describe("processChatActions", () => {
         await s.run();
         expect(s.reader.join).toHaveBeenCalledWith({ kind: "public", username: "lviv_chat" }, expect.any(Function));
         expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1001n, title: "Львів чат", username: "lviv_chat", stateDetail: null });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Joined, reading from now on");
     });
 
     it("records AWAITING_APPROVAL and tells the person", async () => {
         const s = setup([chatRow({ id: "c1" })], async () => ({ state: "AWAITING_APPROVAL", tgChatId: -1002n, title: "Закритий" }));
         await s.run();
         expect(s.repo.rows[0]).toMatchObject({ state: "AWAITING_APPROVAL", tgChatId: -1002n });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Чат закритий, чекаємо схвалення адміна");
+        expect(s.edit).toHaveBeenCalledWith("c1", "The chat is closed, waiting for admin approval");
     });
 
     it("records FAILED with the reason", async () => {
-        const s = setup([chatRow({ id: "c1", inviteLink: "https://t.me/+abc" })], async () => ({ state: "FAILED", detail: "посилання застаріло" }));
+        const s = setup([chatRow({ id: "c1", inviteLink: "https://t.me/+abc" })], async () => ({ state: "FAILED", detail: "the link has expired" }));
         await s.run();
-        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "посилання застаріло" });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Не вийшло: посилання застаріло");
+        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "the link has expired" });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Failed: the link has expired");
     });
 
     it("an unparsable stored link fails without touching Telegram or the daily count", async () => {
         const s = setup([chatRow({ id: "c1", inviteLink: "nonsense" })]);
         await s.run();
         expect(s.reader.join).not.toHaveBeenCalled();
-        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "не схоже на посилання на чат" });
+        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "not a chat link" });
         expect(await createJoinPacing(s.redis).joinsSince(T0 - DAY)).toEqual([]);
     });
 
@@ -220,7 +220,7 @@ describe("processChatActions", () => {
         await s.run();
         expect(s.reader.leave).toHaveBeenCalledWith(-1001n);
         expect(s.repo.rows[0]!.state).toBe("LEFT");
-        expect(s.edit).toHaveBeenCalledWith("c1", "Вийшли з чату");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Left the chat");
     });
 
     it("a chat we never entered is marked LEFT without calling Telegram", async () => {
@@ -235,19 +235,19 @@ describe("processChatActions", () => {
         const s = setup(rows, async (_link, guard) => {
             expect(await guard!(-1001n)).toBe(true);
             expect(await guard!(-1005n)).toBe(false);
-            return { state: "FAILED", tgChatId: -1001n, detail: "Цей чат уже читаємо" };
+            return { state: "FAILED", tgChatId: -1001n, detail: "Already added" };
         });
         await s.run();
-        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Цей чат уже читаємо", tgChatId: null });
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Already added", tgChatId: null });
         expect(rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1001n });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Не вийшло: Цей чат уже читаємо");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Failed: Already added");
     });
 
     it("a join that lands in a chat another row reads (invite link) is FAILED without a unique crash", async () => {
         const rows = [chatRow({ id: "old", state: "JOINED", tgChatId: -1001n }), chatRow({ id: "c1", inviteLink: "https://t.me/+hash" })];
         const s = setup(rows, async () => ({ state: "JOINED", tgChatId: -1001n, title: "Львів" }));
         await s.run();
-        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Цей чат уже читаємо", tgChatId: null });
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Already added", tgChatId: null });
     });
 
     it("a chat deleted earlier can be added again", async () => {
@@ -346,11 +346,12 @@ describe("createChatRouter", () => {
         const repo = makeRepo(rows);
         const reader = makeReader(async () => ({ state: "FAILED", detail: "x" }));
         const edit = vi.fn(async () => {});
+        const send = vi.fn(async (_chatId: string, _text: string) => {});
         let now = T0;
         const redis = new FakeRedis();
         const pacing = createJoinPacing(redis);
-        const router = createChatRouter(repo as never, reader, { now: () => new Date(now), edit, pacing });
-        return { repo, reader, edit, router, redis, pacing, advance: (ms: number) => { now += ms; } };
+        const router = createChatRouter(repo as never, reader, { now: () => new Date(now), edit, send, pacing });
+        return { repo, reader, edit, send, router, redis, pacing, advance: (ms: number) => { now += ms; } };
     }
 
     it("passes only messages from active joined chats, with the stored title", async () => {
@@ -371,7 +372,7 @@ describe("createChatRouter", () => {
         await s.router.refresh();
         await s.router.onChatSeen(-1001n, "message");
         expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", stateDetail: null });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Joined, reading from now on");
         expect(s.router.accept(msg())).not.toBeNull();
         await s.router.onChatSeen(-1001n, "message");
         expect(s.edit).toHaveBeenCalledTimes(1);
@@ -406,7 +407,7 @@ describe("createChatRouter", () => {
         await s.router.onChatSeen(-1001n, "update");
         expect(s.reader.checkMembership).toHaveBeenCalledTimes(2);
         expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", title: "Схвалили" });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Joined, reading from now on");
     });
 
     it("a flood wait from the membership check is shared with joins", async () => {
@@ -439,7 +440,7 @@ describe("createChatRouter", () => {
         await s.router.onChatSeen(-1005n, "update");
         expect(s.reader.checkInvite).toHaveBeenCalledWith("hash1");
         expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1005n, title: "Закритий" });
-        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Joined, reading from now on");
     });
 
     it("a flood wait from the invite check is shared with joins and survives a restart", async () => {
@@ -480,12 +481,30 @@ describe("createChatRouter", () => {
         ];
         const s = routerSetup(rows);
         await s.router.refresh();
-        expect(rows[0]).toMatchObject({ state: "FAILED", stateDetail: "Адмін не схвалив за 14 днів" });
-        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Адмін не схвалив за 14 днів" });
+        expect(rows[0]).toMatchObject({ state: "FAILED", stateDetail: "Admin did not approve within 14 days" });
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Admin did not approve within 14 days" });
         expect(rows[2]!.state).toBe("AWAITING_APPROVAL");
-        expect(s.edit).toHaveBeenCalledWith("old", "Не вийшло: Адмін не схвалив за 14 днів");
-        expect(s.edit).toHaveBeenCalledWith("pub", "Не вийшло: Адмін не схвалив за 14 днів");
+        expect(s.edit).toHaveBeenCalledWith("old", "Failed: Admin did not approve within 14 days");
+        expect(s.edit).toHaveBeenCalledWith("pub", "Failed: Admin did not approve within 14 days");
         await s.router.onChatSeen(-1005n, "update");
         expect(s.reader.checkInvite.mock.calls.map((c) => c[0])).toEqual(["hashNew"]);
+    });
+
+    it("a new message tells the person about approval, and a failed send never blocks the state", async () => {
+        const rows = [chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n, city: "Sambir", title: "Bukovel Robota" })];
+        const s = routerSetup(rows);
+        s.send.mockRejectedValueOnce(new Error("blocked"));
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "message");
+        expect(s.repo.rows[0]!.state).toBe("JOINED");
+        expect(s.send).toHaveBeenCalledWith("c1", "Approved: Bukovel Robota · Sambir — reading from now on");
+    });
+
+    it("a new message tells the person the request expired", async () => {
+        const rows = [chatRow({ id: "old", state: "AWAITING_APPROVAL", city: "Sambir", title: "Bukovel Robota", inviteLink: "https://t.me/+h", updatedAt: new Date(T0 - 15 * DAY) })];
+        const s = routerSetup(rows);
+        await s.router.refresh();
+        expect(rows[0]!.state).toBe("FAILED");
+        expect(s.send).toHaveBeenCalledWith("old", "Not approved in 14 days: Bukovel Robota · Sambir");
     });
 });

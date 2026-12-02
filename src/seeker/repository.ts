@@ -1,7 +1,6 @@
 import { Prisma } from "@prisma/client";
 import type { SeekerChat, SeekerCity, SeekerHit, SeekerChatState, SeekerAuthorStatus, SeekerVerdict } from "@prisma/client";
 import prisma from "../db/core.js";
-import { formatCityUk } from "../utils/location-label.js";
 
 /** Знахідка + дані, потрібні для повідомлення в групі. */
 export type SeekerHitView = SeekerHit & { chatTitle: string | null; chatUsername: string | null; chatTgId: bigint | null; cityUk: string };
@@ -56,6 +55,8 @@ export interface SeekerRepository {
     moveChat(chatId: string, city: string): Promise<void>;
     requestLeave(chatId: string): Promise<void>;
     addChat(data: NewChat): Promise<SeekerChat>;
+    /** Уже доданий (не LEFT) чат з тим самим публічним ніком (без урахування регістру) або хешем запрошення. */
+    findExistingChat(key: { username: string } | { inviteHash: string }): Promise<SeekerChat | null>;
     pendingChatActions(): Promise<SeekerChat[]>;
     chatsInStates(states: SeekerChatState[]): Promise<SeekerChat[]>;
     setChatState(chatId: string, state: SeekerChatState, patch?: ChatStatePatch): Promise<void>;
@@ -66,11 +67,8 @@ export interface SeekerRepository {
 }
 
 async function toView(hit: SeekerHit): Promise<SeekerHitView> {
-    const [chat, loc] = await Promise.all([
-        prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true, tgChatId: true } }),
-        prisma.location.findFirst({ where: { city: hit.city, cityUk: { not: null } }, select: { cityUk: true } }),
-    ]);
-    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, chatTgId: chat?.tgChatId ?? null, cityUk: formatCityUk(hit.city, loc?.cityUk) };
+    const chat = await prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true, tgChatId: true } });
+    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, chatTgId: chat?.tgChatId ?? null, cityUk: hit.city };
 }
 
 export const seekerRepository: SeekerRepository = {
@@ -164,6 +162,17 @@ export const seekerRepository: SeekerRepository = {
     },
 
     addChat: (data) => prisma.seekerChat.create({ data }),
+
+    findExistingChat: (key) =>
+        prisma.seekerChat.findFirst({
+            where: {
+                state: { not: "LEFT" },
+                ...("username" in key
+                    ? { OR: [{ username: { equals: key.username, mode: "insensitive" } }, { inviteLink: { equals: `https://t.me/${key.username}`, mode: "insensitive" } }] }
+                    : { inviteLink: { contains: key.inviteHash } }),
+            },
+            orderBy: { createdAt: "asc" },
+        }),
 
     pendingChatActions: () =>
         prisma.seekerChat.findMany({ where: { state: { in: ["PENDING_JOIN", "PENDING_LEAVE"] } }, orderBy: { createdAt: "asc" } }),

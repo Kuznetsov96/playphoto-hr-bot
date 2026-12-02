@@ -40,7 +40,7 @@ function hit(over: Partial<SeekerHitView> = {}): SeekerHitView {
         chatTitle: "Робота Хмельницький",
         chatUsername: "rabota_khm",
         chatTgId: -1001234567890n,
-        cityUk: "Хмельницький",
+        cityUk: "Khmelnytskyi",
         ...over,
     } as SeekerHitView;
 }
@@ -54,28 +54,28 @@ const texts = (kb: InlineKeyboard) => buttons(kb).map((b) => b.text);
 describe("renderHitCard", () => {
     it("з ніком: шапка, ім'я, текст, кнопки", () => {
         const c = renderHitCard(hit());
-        expect(c.text).toContain("🔎 Хмельницький · «Робота Хмельницький»");
+        expect(c.text).toContain("🔎 Khmelnytskyi · «Робота Хмельницький»");
         expect(c.text).toContain("Олена (@olena_k)");
         expect(c.text).toContain("Шукаю роботу на вихідні");
-        expect(texts(c.reply_markup)).toEqual(expect.arrayContaining(["Профіль", "Повідомлення", "Написала", "Не підходить"]));
+        expect(texts(c.reply_markup)).toEqual(expect.arrayContaining(["Profile", "Message", "Contacted", "Not a fit"]));
         expect(cbs(c.reply_markup)).toEqual(expect.arrayContaining([`sk:c:${cuid}`, `sk:r:${cuid}`]));
         expect(cbs(c.reply_markup).some((d) => d.startsWith("sk:t:"))).toBe(false);
-        const profile = buttons(c.reply_markup).find((b) => b.text === "Профіль");
+        const profile = buttons(c.reply_markup).find((b) => b.text === "Profile");
         expect(profile).toMatchObject({ url: "https://t.me/olena_k" });
     });
 
     it("без ніка: підказка і кнопка «Чат» замість «Профіль»", () => {
         const c = renderHitCard(hit({ authorUsername: null }));
-        expect(c.text).toContain("без ніка — написати можна через чат");
-        expect(texts(c.reply_markup)).not.toContain("Профіль");
-        expect(texts(c.reply_markup)).toContain("Чат");
+        expect(c.text).toContain("no username · message them via the chat");
+        expect(texts(c.reply_markup)).not.toContain("Profile");
+        expect(texts(c.reply_markup)).toContain("Chat");
     });
 
     it("позначки автора", () => {
-        expect(renderHitCard(hit({ verdict: "UNCHECKED" })).text).toContain("не перевірено");
-        expect(renderHitCard(hit({ authorStatus: "CANDIDATE" })).text).toContain("вже є в анкетах");
-        const f = renderHitCard(hit({ authorStatus: "FORMER_STAFF", formerStaffNote: "Працювала у нас · Хмельницький · до березня 2026" }));
-        expect(f.text).toContain("Працювала у нас · Хмельницький · до березня 2026");
+        expect(renderHitCard(hit({ verdict: "UNCHECKED" })).text).toContain("unchecked");
+        expect(renderHitCard(hit({ authorStatus: "CANDIDATE" })).text).toContain("already a candidate");
+        const f = renderHitCard(hit({ authorStatus: "FORMER_STAFF", formerStaffNote: "Worked with us · Khmelnytskyi · until March 2026" }));
+        expect(f.text).toContain("Worked with us · Khmelnytskyi · until March 2026");
         expect(f.text).not.toMatch(/⚠|🚨|❗|🔴/);
     });
 
@@ -112,7 +112,7 @@ describe("renderHitCard", () => {
         const titles = Array.from({ length: 30 }, (_, i) => `${i}`.padEnd(300, "ч"));
         const c = renderHitCard(hit({ repeatChatTitles: titles, chatTitle: "Т".repeat(3000), authorName: "І".repeat(3000), text: "а".repeat(5000) }));
         expect(c.text.length).toBeLessThanOrEqual(4096);
-        expect(c.text).toContain("та ще 27");
+        expect(c.text).toContain("and 27 more");
     });
 
     it("повтори в інших чатах", () => {
@@ -125,46 +125,46 @@ describe("renderHitCollapsed", () => {
     const handled = { handledByName: "Марія", handledAt: new Date("2026-12-02T12:20:00Z") };
     it("написала, час Києва", () => {
         const c = renderHitCollapsed(hit({ ...handled, status: "CONTACTED" }), true);
-        expect(c.text).toBe("✓ Олена · написала Марія, 14:20");
+        expect(c.text).toBe("✓ Олена · contacted by Марія, 14:20");
         expect(cbs(c.reply_markup)).toEqual([`sk:u:${cuid}`]);
     });
     it("не підходить, без скасування", () => {
         const c = renderHitCollapsed(hit({ ...handled, status: "REJECTED" }), false);
-        expect(c.text).toBe("✕ Олена · не підходить · Марія, 14:20");
+        expect(c.text).toBe("✕ Олена · not a fit · Марія, 14:20");
         expect(buttons(c.reply_markup)).toHaveLength(0);
     });
     it("SEEKER_UNDO_MS", () => expect(SEEKER_UNDO_MS).toBe(8000));
 });
 
-const city = (over: Partial<CityRow> = {}): CityRow => ({ key: "Khmelnytskyi", uk: "Хмельницький", active: true, chatCount: 3, ...over });
+const city = (over: Partial<CityRow> = {}): CityRow => ({ key: "Khmelnytskyi", active: true, chatCount: 3, ...over });
 const chat = (over: Partial<ChatRow> = {}): ChatRow => ({
-    id: cuid, title: "Робота Хмельницький", username: "rabota_khm", city: "Khmelnytskyi", cityUk: "Хмельницький",
+    id: cuid, title: "Робота Хмельницький", username: "rabota_khm", city: "Khmelnytskyi", cityUk: "Khmelnytskyi",
     active: true, state: "JOINED", stateDetail: null, ...over,
 });
 
 describe("налаштування", () => {
     it("домашній екран", () => {
-        const c = renderSettingsHome([city(), city({ key: "Kyiv", uk: "Київ", active: false, chatCount: 0 })]);
-        expect(c.text).toContain("Пошук людей");
-        expect(texts(c.reply_markup)).toEqual(expect.arrayContaining(["Хмельницький · шукаємо", "+ Додати чат"]));
-        expect(texts(c.reply_markup).some((t) => t.startsWith("Київ · на паузі"))).toBe(true);
+        const c = renderSettingsHome([city(), city({ key: "Kyiv", active: false, chatCount: 0 })]);
+        expect(c.text).toContain("Talent Radar");
+        expect(texts(c.reply_markup)).toEqual(expect.arrayContaining(["Khmelnytskyi · Searching", "+ Add chat"]));
+        expect(texts(c.reply_markup).some((t) => t.startsWith("Kyiv · Paused"))).toBe(true);
         expect(cbs(c.reply_markup)).toEqual(expect.arrayContaining(["sk:city:Khmelnytskyi", "sk:add"]));
     });
 
     it("місто без чатів: підказка", () => {
         const c = renderSettingsHome([city({ chatCount: 0 })]);
-        expect(texts(c.reply_markup).join()).toContain("додайте чат");
+        expect(texts(c.reply_markup).join()).toContain("Add a chat");
     });
 
     it("екран міста: Призупинити / Відновити", () => {
         const on = renderCityScreen(city(), [chat(), chat({ id: "x", title: "Підробіток Хм", active: false })]);
-        expect(on.text).toContain("Шукаємо · 3 чати");
-        expect(texts(on.reply_markup)).toContain("Призупинити");
-        expect(texts(on.reply_markup).some((t) => t.includes("Підробіток Хм") && t.includes("пауза"))).toBe(true);
+        expect(on.text).toContain("Searching · 3 chats");
+        expect(texts(on.reply_markup)).toContain("Pause");
+        expect(texts(on.reply_markup).some((t) => t.includes("Підробіток Хм") && t.includes("paused"))).toBe(true);
         expect(cbs(on.reply_markup)).toEqual(expect.arrayContaining(["sk:ct:Khmelnytskyi", "sk:home", `sk:chat:${cuid}`]));
         const off = renderCityScreen(city({ active: false }), []);
-        expect(off.text).toContain("На паузі");
-        expect(texts(off.reply_markup)).toContain("Відновити");
+        expect(off.text).toContain("Paused");
+        expect(texts(off.reply_markup)).toContain("Resume");
     });
 
     it("екран чату", () => {
@@ -174,14 +174,14 @@ describe("налаштування", () => {
         expect(cbs(c.reply_markup)).toEqual(
             expect.arrayContaining([`sk:cht:${cuid}`, `sk:mv:${cuid}`, `sk:del:${cuid}`, "sk:city:Khmelnytskyi"]),
         );
-        expect(texts(renderChatScreen(chat({ active: false }), { hits7d: 0, contacted7d: 0 }).reply_markup)).toContain("Відновити");
+        expect(texts(renderChatScreen(chat({ active: false }), { hits7d: 0, contacted7d: 0 }).reply_markup)).toContain("Resume");
     });
 
     it("стани чату словами, причина екранується", () => {
         const c = renderChatScreen(chat({ state: "FAILED", stateDetail: "<x>" }), { hits7d: 0, contacted7d: 0 });
-        expect(c.text).toContain("Стан: Не вийшло: &lt;x&gt;");
-        expect(c.text).not.toContain("не вдалося");
-        expect(renderChatScreen(chat({ state: "FAILED", stateDetail: null }), { hits7d: 0, contacted7d: 0 }).text).toContain("Стан: Не вийшло");
+        expect(c.text).toContain("Status: Failed: &lt;x&gt;");
+        expect(c.text).not.toContain("could not");
+        expect(renderChatScreen(chat({ state: "FAILED", stateDetail: null }), { hits7d: 0, contacted7d: 0 }).text).toContain("Status: Failed");
     });
 
     it("вибір міста", () => {

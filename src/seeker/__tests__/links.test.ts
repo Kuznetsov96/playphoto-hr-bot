@@ -15,7 +15,7 @@ describe("parseChatLink", () => {
     });
 
     it("бот — не чат", () => {
-        expect(parseChatLink("t.me/some_bot")).toEqual({ kind: "invalid", reasonUk: "це бот, а не чат" });
+        expect(parseChatLink("t.me/some_bot")).toEqual({ kind: "invalid", reasonUk: "this is a bot, not a chat" });
     });
 
     it("чат із «bot» у назві — не бот", () => {
@@ -23,7 +23,7 @@ describe("parseChatLink", () => {
     });
 
     it("сміття — не схоже на посилання", () => {
-        expect(parseChatLink("hello")).toEqual({ kind: "invalid", reasonUk: "не схоже на посилання на чат" });
+        expect(parseChatLink("hello")).toEqual({ kind: "invalid", reasonUk: "not a chat link" });
         expect(parseChatLink("")).toMatchObject({ kind: "invalid" });
     });
 });

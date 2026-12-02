@@ -9,6 +9,8 @@ import {
     renderCityPicker,
     renderCityScreen,
     renderDeleteConfirm,
+    renderDuplicateChat,
+    isDuplicateFailure,
     renderGroupPin,
     renderHitCard,
     renderHitCollapsed,
@@ -22,7 +24,6 @@ import {
 import { loadOurCities } from "../seeker/cities.js";
 import { parseChatLink } from "../seeker/links.js";
 import type { OurCity } from "../seeker/classifier.js";
-import { formatCityUk } from "../utils/location-label.js";
 import type { MyContext } from "../types/context.js";
 
 const MEMBER_TTL_MS = 5 * 60 * 1000;
@@ -50,7 +51,7 @@ export interface SeekerHandlerDeps {
     repo: Pick<
         SeekerRepository,
         | "getHitView" | "markHit" | "undoHit"
-        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat"
+        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChat"
         | "chatStats" | "getChat" | "contactedCount"
     >;
     cities: () => Promise<OurCity[]>;
@@ -75,7 +76,7 @@ const defaultDeps: SeekerHandlerDeps = {
     },
 };
 
-export const SEEKER_NOT_MEMBER = "Налаштування доступні учасникам групи Talent Radar";
+export const SEEKER_NOT_MEMBER = "Settings are available to Talent Radar group members";
 export const SEEKER_SETTINGS_PAYLOAD = "radar_settings";
 const JOIN_POLL_MS = 3000;
 const JOIN_POLL_MAX_MS = 60_000;
@@ -106,13 +107,13 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             await handle();
         } catch (err) {
             logger.error({ event: "seeker.button.failed", action, hitId, err }, "Seeker button failed");
-            if (!answered) await ctx.answerCallbackQuery({ text: "Не вийшло, спробуйте ще раз", show_alert: true }).catch(() => {});
+            if (!answered) await ctx.answerCallbackQuery({ text: "Something went wrong, try again", show_alert: true }).catch(() => {});
         }
 
         async function handle() {
 
         if (!(await deps.isMember(ctx.api, from.id))) {
-            await answer("Ця кнопка для рекрутерів.", true);
+            await answer("This button is for recruiters.", true);
             return;
         }
 
@@ -130,7 +131,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         const hit = await deps.repo.getHitView(hitId);
         // Кнопка має належати саме картці цієї знахідки: чужа чи підроблена картка нічого не відмічає.
         if (!hit || (hit.groupMessageId !== null && hit.groupMessageId !== msg.message_id)) {
-            await answer("Сповіщення не знайдено.", true);
+            await answer("Alert not found.", true);
             return;
         }
 
@@ -139,7 +140,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             const won = await deps.repo.markHit(hitId, action === "c" ? "CONTACTED" : "REJECTED", BigInt(from.id), byName);
             const fresh = (await deps.repo.getHitView(hitId)) ?? hit;
             if (!won) {
-                await answer(`Вже відмітила ${fresh.handledByName ?? "колега"}`);
+                await answer(`Already handled by ${fresh.handledByName ?? "a colleague"}`);
                 if (fresh.status !== "NEW") await render(renderHitCollapsed(fresh, inWindow(fresh)));
                 return;
             }
@@ -156,52 +157,52 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
 
         // action === "u"
         if (hit.status === "NEW") {
-            await answer("Вже скасовано.");
+            await answer("Already undone.");
             await render(renderHitCard(hit));
             return;
         }
         if (hit.handledBy !== BigInt(from.id)) {
-            await answer("Скасувати може лише та, хто відмітила.", true);
+            await answer("Only the person who marked it can undo.", true);
             return;
         }
         if (!inWindow(hit)) {
-            await answer("Час на скасування минув.", true);
+            await answer("The undo window has passed.", true);
             await render(renderHitCollapsed(hit, false));
             return;
         }
         if (!(await deps.repo.undoHit(hitId, BigInt(from.id)))) {
-            await answer("Не вдалося скасувати.", true);
+            await answer("Could not undo.", true);
             return;
         }
-        await answer("Скасовано");
+        await answer("Undone");
         await render(renderHitCard((await deps.repo.getHitView(hitId)) ?? { ...hit, status: "NEW" }));
         }
     });
 
     // ---- Налаштування пошуку в особистому чаті ----
 
-    const NOT_FOUND = "Не знайшла. Відкрийте налаштування знову.";
+    const NOT_FOUND = "Not found. Open settings again.";
 
-    async function loadHome(): Promise<{ cities: OurCity[]; view: CardView }> {
+    async function loadHome(fromAdmin = false): Promise<{ cities: OurCity[]; view: CardView }> {
         const [cities, stored] = await Promise.all([deps.cities(), deps.repo.listCities()]);
         const activeBy = new Map(stored.map((c) => [c.city, c.active]));
         const rows: CityRow[] = await Promise.all(
             cities.map(async (c) => ({
                 key: c.key,
-                uk: c.uk,
                 active: activeBy.get(c.key) ?? true,
-                chatCount: (await deps.repo.listChats(c.key)).length,
+                chatCount: (await deps.repo.listChats(c.key)).filter((ch) => !isDuplicateFailure(ch)).length,
             })),
         );
-        return { cities, view: renderSettingsHome(rows) };
+        return { cities, view: renderSettingsHome(rows, { fromAdmin }) };
     }
 
     async function cityView(cities: OurCity[], key: string): Promise<CardView | null> {
         const city = cities.find((c) => c.key === key);
         if (!city) return null;
-        const [stored, chats] = await Promise.all([deps.repo.listCities(), deps.repo.listChats(key)]);
+        const [stored, allChats] = await Promise.all([deps.repo.listCities(), deps.repo.listChats(key)]);
+        const chats = allChats.filter((ch) => !isDuplicateFailure(ch));
         const active = stored.find((c) => c.city === key)?.active ?? true;
-        return renderCityScreen({ key, uk: city.uk, active, chatCount: chats.length }, chats.map((c) => toChatRow(c, cities)));
+        return renderCityScreen({ key, active, chatCount: chats.length }, chats.map((c) => toChatRow(c, cities)));
     }
 
     function toChatRow(chat: SeekerChat, cities: OurCity[]): ChatRow {
@@ -210,7 +211,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             title: chat.title,
             username: chat.username,
             city: chat.city,
-            cityUk: cities.find((c) => c.key === chat.city)?.uk ?? formatCityUk(chat.city),
+            cityUk: chat.city,
             active: chat.active,
             state: chat.state,
             stateDetail: chat.stateDetail,
@@ -224,8 +225,15 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
     }
 
     async function openHome(ctx: MyContext) {
+        if (ctx.session) delete ctx.session.seekerFromAdmin;
         const { view } = await loadHome();
         await ctx.reply(view.text, { parse_mode: "HTML", reply_markup: view.reply_markup });
+    }
+
+    /** Чат із цим ніком чи запрошенням уже доданий: нічого не створюємо, показуємо наявний. */
+    async function duplicateView(parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>): Promise<CardView | null> {
+        const existing = await deps.repo.findExistingChat(parsed.kind === "public" ? { username: parsed.username } : { inviteHash: parsed.hash });
+        return existing ? renderDuplicateChat(toChatRow(existing, [])) : null;
     }
 
     const clearAwaiting = (ctx: MyContext) => {
@@ -234,7 +242,38 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         delete ctx.session.seekerAwaitingSince;
         delete ctx.session.seekerPendingLink;
         delete ctx.session.seekerPromptMessageId;
+        delete ctx.session.seekerPendingCity;
     };
+
+    /** Один шлях додавання чату для кнопки міста і для вибору міста після посилання. */
+    async function startJoin(opts: {
+        link: string;
+        parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>;
+        city: string;
+        addedBy: number;
+        chatId: number;
+        messageId: number;
+        render: (v: CardView) => Promise<void>;
+    }) {
+        const { parsed, link } = opts;
+        const dup = await duplicateView(parsed);
+        if (dup) {
+            await opts.render(dup);
+            return;
+        }
+        const chat = await deps.repo.addChat({
+            inviteLink: parsed.kind === "public" ? `https://t.me/${parsed.username}` : link,
+            username: parsed.kind === "public" ? parsed.username : null,
+            city: opts.city,
+            addedBy: BigInt(opts.addedBy),
+            requestChatId: BigInt(opts.chatId),
+            requestMessageId: opts.messageId,
+        });
+        await opts.render({ text: SEEKER_CHAT_TEXTS.joining, reply_markup: new InlineKeyboard() });
+        void watchJoin(chat.id, opts.render);
+    }
+
+    const LINK_LOOKING = /^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i;
 
     // Текст особистого чату, поки чекаємо посилання. Лише для учасниць групи; команди скасовують очікування.
     composer.on("message:text", async (ctx, next) => {
@@ -248,6 +287,8 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
 
         const promptId = ctx.session.seekerPromptMessageId;
         const parsed = parseChatLink(ctx.message.text);
+        const presetCity = ctx.session.seekerPendingCity;
+        const back = presetCity ? `sk:city:${presetCity}` : "sk:home";
         const show = async (text: string, kb: InlineKeyboard) => {
             if (promptId) {
                 await ctx.api
@@ -258,15 +299,66 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             }
         };
         if (parsed.kind === "invalid") {
-            await show(`Надішліть посилання на чат\n\n${esc(parsed.reasonUk)}. Спробуйте ще раз.`, new InlineKeyboard().text("← Назад", "sk:home"));
+            await show(`Send the chat link\n\n${esc(parsed.reasonUk)}. Try again.`, new InlineKeyboard().text("← Back", back));
             return;
         }
         await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
-        ctx.session.seekerPendingLink = ctx.message.text.trim();
+        const link = ctx.message.text.trim();
+        const dup = await duplicateView(parsed);
+        if (dup) {
+            clearAwaiting(ctx);
+            await show(dup.text, dup.reply_markup);
+            return;
+        }
+        if (presetCity) {
+            const cities = await deps.cities();
+            if (cities.some((c) => c.key === presetCity)) {
+                clearAwaiting(ctx);
+                let target = promptId;
+                if (!target) target = (await ctx.reply(SEEKER_CHAT_TEXTS.joining)).message_id;
+                const messageId = target;
+                await startJoin({
+                    link, parsed, city: presetCity, addedBy: ctx.from.id, chatId: ctx.chat.id, messageId,
+                    render: async (v) => {
+                        await ctx.api
+                            .editMessageText(ctx.chat.id, messageId, v.text, { parse_mode: "HTML", reply_markup: v.reply_markup, link_preview_options: { is_disabled: true } })
+                            .catch((err) => logger.debug({ err }, "Seeker settings edit skipped"));
+                    },
+                });
+                return;
+            }
+            delete ctx.session.seekerPendingCity;
+        }
+        ctx.session.seekerPendingLink = link;
         delete ctx.session.seekerAwaitingLink;
-        delete ctx.session.seekerAwaitingSince;
+        ctx.session.seekerAwaitingSince = deps.now();
         const picker = renderCityPicker(await deps.cities(), "add");
         await show(picker.text, picker.reply_markup);
+    });
+
+    // Посилання на чат без «+ Додати чат»: людина просто вставила його. Пропонуємо вибрати місто.
+    composer.on("message:text", async (ctx, next) => {
+        if (ctx.chat.type !== "private" || !ctx.from || ctx.session?.seekerAwaitingLink) return next();
+        const text = ctx.message.text.trim();
+        if (text.startsWith("/") || !LINK_LOOKING.test(text)) return next();
+        if (ctx.session.step && ctx.session.step !== "idle") return next();
+        if (!deps.enabled() || !(await deps.isMember(ctx.api, ctx.from.id))) return next();
+        const parsed = parseChatLink(text);
+        if (parsed.kind === "invalid") {
+            await ctx.reply(`${esc(parsed.reasonUk)}. Send a chat link.`.replace(/^./, (c) => c.toUpperCase()), { parse_mode: "HTML" });
+            return;
+        }
+        await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
+        const dup = await duplicateView(parsed);
+        if (dup) {
+            await ctx.reply(dup.text, { parse_mode: "HTML", reply_markup: dup.reply_markup });
+            return;
+        }
+        ctx.session.seekerPendingLink = text;
+        ctx.session.seekerAwaitingSince = deps.now();
+        delete ctx.session.seekerPendingCity;
+        const picker = renderCityPicker(await deps.cities(), "add", "Add this chat? Pick a city");
+        await ctx.reply(picker.text, { parse_mode: "HTML", reply_markup: picker.reply_markup });
     });
 
     composer.command("radar", async (ctx, next) => {
@@ -283,7 +375,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         const groupId = deps.chatId();
         if (!groupId || String(ctx.chat.id) !== groupId) return next();
         if (!(await deps.isMember(ctx.api, ctx.from.id))) return;
-        const kb = new InlineKeyboard().url("Налаштування", `https://t.me/${ctx.me.username}?start=${SEEKER_SETTINGS_PAYLOAD}`);
+        const kb = new InlineKeyboard().url("Settings", `https://t.me/${ctx.me.username}?start=${SEEKER_SETTINGS_PAYLOAD}`);
         const sent = await ctx.reply(renderGroupPin(ctx.me.username), {
             parse_mode: "HTML",
             reply_markup: kb,
@@ -312,7 +404,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         return next();
     });
 
-    composer.callbackQuery(/^sk:(home|city|ct|chat|cht|mv|mvto|del|delok|add|addc)(?::(.+))?$/, async (ctx, next) => {
+    composer.callbackQuery(/^sk:(home|city|ct|chat|cht|mv|mvto|del|delok|add|addin|addc)(?::(.+))?$/, async (ctx, next) => {
         const maybeMsg = ctx.callbackQuery.message;
         if (!deps.enabled() || !maybeMsg || maybeMsg.chat.type !== "private") return next();
         const msg = maybeMsg;
@@ -337,7 +429,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             await handle();
         } catch (err) {
             logger.error({ event: "seeker.settings.failed", action, err }, "Seeker settings button failed");
-            if (!answered) await ctx.answerCallbackQuery({ text: "Не вийшло, спробуйте ще раз", show_alert: true }).catch(() => {});
+            if (!answered) await ctx.answerCallbackQuery({ text: "Something went wrong, try again", show_alert: true }).catch(() => {});
         }
 
         async function handle() {
@@ -345,7 +437,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                 await answer(SEEKER_NOT_MEMBER, true);
                 return;
             }
-            if (action !== "add" && action !== "addc") clearAwaiting(ctx);
+            if (action !== "add" && action !== "addc" && action !== "addin") clearAwaiting(ctx);
             const cities = await deps.cities();
 
             const showChat = async (chat: SeekerChat) => render(await chatView(cities, chat));
@@ -360,7 +452,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
             switch (action) {
                 case "home": {
                     await answer();
-                    await render((await loadHome()).view);
+                    await render((await loadHome(!!ctx.session.seekerFromAdmin)).view);
                     return;
                 }
                 case "city": {
@@ -375,7 +467,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     const stored = await deps.repo.listCities();
                     const active = stored.find((c) => c.city === arg)?.active ?? true;
                     await deps.repo.setCityActive(arg, !active, BigInt(from.id));
-                    await answer(active ? "Призупинено" : "Відновлено");
+                    await answer(active ? "Paused" : "Resumed");
                     await render((await cityView(cities, arg))!);
                     return;
                 }
@@ -390,7 +482,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     const chat = await loadChat(arg);
                     if (!chat) return gone();
                     await deps.repo.setChatActive(chat.id, !chat.active);
-                    await answer(chat.active ? "Призупинено" : "Відновлено");
+                    await answer(chat.active ? "Paused" : "Resumed");
                     await showChat({ ...chat, active: !chat.active });
                     return;
                 }
@@ -407,7 +499,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     const city = sep > 0 ? arg.slice(sep + 1) : "";
                     if (!chat || !cities.some((c) => c.key === city)) return gone();
                     await deps.repo.moveChat(chat.id, city);
-                    await answer("Перенесено");
+                    await answer("Moved");
                     await showChat({ ...chat, city });
                     return;
                 }
@@ -422,7 +514,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     const chat = await loadChat(arg);
                     if (!chat) return gone();
                     await deps.repo.requestLeave(chat.id);
-                    await answer("Читач виходить з чату");
+                    await answer("The reader is leaving the chat");
                     const view = await cityView(cities, chat.city);
                     await render(view ?? (await loadHome()).view);
                     return;
@@ -432,30 +524,40 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                     ctx.session.seekerAwaitingSince = deps.now();
                     ctx.session.seekerPromptMessageId = msg.message_id;
                     delete ctx.session.seekerPendingLink;
+                    delete ctx.session.seekerPendingCity;
                     await answer();
-                    await render({ text: "Надішліть посилання на чат", reply_markup: new InlineKeyboard().text("← Назад", "sk:home") });
+                    await render({ text: "Send the chat link", reply_markup: new InlineKeyboard().text("← Back", "sk:home") });
+                    return;
+                }
+                case "addin": {
+                    const city = cities.find((c) => c.key === arg);
+                    if (!city) return gone();
+                    ctx.session.seekerAwaitingLink = true;
+                    ctx.session.seekerAwaitingSince = deps.now();
+                    ctx.session.seekerPromptMessageId = msg.message_id;
+                    ctx.session.seekerPendingCity = city.key;
+                    delete ctx.session.seekerPendingLink;
+                    await answer();
+                    await render({
+                        text: `Send the chat link for ${esc(city.key)}`,
+                        reply_markup: new InlineKeyboard().text("← Back", `sk:city:${city.key}`),
+                    });
                     return;
                 }
                 case "addc": {
                     const link = ctx.session.seekerPendingLink;
                     const parsed = link ? parseChatLink(link) : null;
-                    if (!parsed || parsed.kind === "invalid" || !cities.some((c) => c.key === arg)) {
-                        await answer("Надішліть посилання ще раз", true);
-                        await render((await loadHome()).view);
+                    const since = ctx.session.seekerAwaitingSince;
+                    const expired = since !== undefined && deps.now() - since > AWAITING_TTL_MS;
+                    if (!link || !parsed || parsed.kind === "invalid" || expired || !cities.some((c) => c.key === arg)) {
+                        clearAwaiting(ctx);
+                        await answer("Send the link again", true);
+                        await render((await loadHome(!!ctx.session.seekerFromAdmin)).view);
                         return;
                     }
-                    delete ctx.session.seekerPendingLink;
-                    const chat = await deps.repo.addChat({
-                        inviteLink: parsed.kind === "public" ? `https://t.me/${parsed.username}` : link!,
-                        username: parsed.kind === "public" ? parsed.username : null,
-                        city: arg,
-                        addedBy: BigInt(from.id),
-                        requestChatId: BigInt(msg.chat.id),
-                        requestMessageId: msg.message_id,
-                    });
+                    clearAwaiting(ctx);
                     await answer();
-                    await render({ text: SEEKER_CHAT_TEXTS.joining, reply_markup: new InlineKeyboard() });
-                    void watchJoin(chat.id, render);
+                    await startJoin({ link, parsed, city: arg, addedBy: from.id, chatId: msg.chat.id, messageId: msg.message_id, render });
                     return;
                 }
             }
@@ -473,13 +575,29 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                 const chat = await deps.repo.getChat(chatId);
                 if (!chat || chat.state !== "PENDING_JOIN") return;
             }
-            await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("До налаштувань", "sk:home") });
+            await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
         } catch (err) {
             logger.warn({ err, chatId }, "Seeker join watch failed");
         }
     }
 
-    return composer;
+    /** Вхід з адмінки: той самий екран налаштувань, з кнопкою «← Адмінка». Редагує повідомлення з меню. */
+    async function openFromAdmin(ctx: MyContext) {
+        if (!ctx.from || !deps.enabled() || !(await deps.isMember(ctx.api, ctx.from.id))) return;
+        clearAwaiting(ctx);
+        ctx.session.seekerFromAdmin = true;
+        const { view } = await loadHome(true);
+        await ctx.editMessageText(view.text, { parse_mode: "HTML", reply_markup: view.reply_markup, link_preview_options: { is_disabled: true } });
+    }
+
+    return Object.assign(composer, { openFromAdmin });
 }
 
 export const seekerHandlers = createSeekerHandlers();
+
+/** Чи показувати кнопку «Пошук людей» в адмінці: функція увімкнена і людина в групі Talent Radar. */
+export async function canOpenRadarFromAdmin(ctx: MyContext): Promise<boolean> {
+    return SEEKER_ENABLED && !!ctx.from && (await isSeekerMember(ctx.api, ctx.from.id));
+}
+
+export const openRadarFromAdmin = (ctx: MyContext) => seekerHandlers.openFromAdmin(ctx);

@@ -15,6 +15,12 @@ vi.mock("../../../repositories/user-repository.js", async (importOriginal) => {
     return { ...actual, userRepository: { ...actual.userRepository, findByTelegramId, update } };
 });
 
+const radar = vi.hoisted(() => ({ canOpen: vi.fn(async () => false), open: vi.fn(async () => {}) }));
+vi.mock("../../seeker.js", async (importOriginal) => {
+    const actual: any = await importOriginal();
+    return { ...actual, canOpenRadarFromAdmin: radar.canOpen, openRadarFromAdmin: radar.open };
+});
+
 type Role = "SUPER_ADMIN" | "CO_FOUNDER" | "SUPPORT";
 
 let bot: Bot<any>;
@@ -48,7 +54,7 @@ async function labelsOf(menuId: string, role: Role, userId = 900_000_001): Promi
     return (markup?.inline_keyboard ?? []).map((row: any[]) => row.map((btn) => btn.text));
 }
 
-beforeEach(() => { findByTelegramId.mockReset(); update.mockReset(); });
+beforeEach(() => { findByTelegramId.mockReset(); update.mockReset(); radar.canOpen.mockReset().mockResolvedValue(false); });
 
 describe("admin menu tree", () => {
     it("SUPPORT main menu: Team, System and Logistics once, no Finance", async () => {
@@ -81,5 +87,12 @@ describe("admin menu tree", () => {
         }
         expect((await labelsOf("admin-team-ops", "SUPPORT")).flat()).toEqual(["Schedule", "Locations", "Staff Search", "Back"]);
         expect((await labelsOf("admin-team-ops", "SUPER_ADMIN")).flat()).toEqual(["Schedule", "Locations", "Staff Search", "Birthdays", "Back"]);
+    });
+
+    it("Talent Radar is shown only to Talent Radar members", async () => {
+        expect((await labelsOf("admin-main", "SUPER_ADMIN")).flat()).not.toContain("Talent Radar");
+        radar.canOpen.mockResolvedValue(true);
+        expect((await labelsOf("admin-main", "SUPER_ADMIN")).flat()).toEqual(["Team", "Finance", "System", "Talent Radar"]);
+        expect((await labelsOf("admin-main", "SUPPORT")).flat()).toContain("Talent Radar");
     });
 });

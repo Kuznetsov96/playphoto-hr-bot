@@ -77,7 +77,7 @@ async function main(): Promise<void> {
     const api = new Api(BOT_TOKEN);
     api.config.use(autoRetry());
     const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
-    const home = new InlineKeyboard().text("До налаштувань", "sk:home");
+    const home = new InlineKeyboard().text("To settings", "sk:home");
 
     /** Редагує особисте повідомлення «Вступаємо…» того, хто додав чат. Лише Bot API. */
     const edit = async (chatId: string, text: string) => {
@@ -86,6 +86,13 @@ async function main(): Promise<void> {
         await api.editMessageText(Number(chat.requestChatId), chat.requestMessageId, text, { reply_markup: home }).catch((err) => {
             if (!errText(err).includes("message is not modified")) throw err;
         });
+    };
+
+    /** Новим повідомленням тому, хто додав чат: підсумок очікування схвалення. Лише Bot API. */
+    const send = async (chatId: string, text: string) => {
+        const chat = await seekerRepository.getChat(chatId);
+        if (!chat?.requestChatId) return;
+        await api.sendMessage(Number(chat.requestChatId), text, { reply_markup: home });
     };
 
     const classify = createClassifier(new AnthropicBedrock({ awsRegion: SEEKER_CONFIG.bedrockRegion, maxRetries: 6 }), SEEKER_CONFIG.bedrockModel);
@@ -123,7 +130,7 @@ async function main(): Promise<void> {
         stopSignal,
         createReader: () => createGramJsReader({ apiId, apiHash, session }),
         async startReader(reader, hooks) {
-            const r = createChatRouter(seekerRepository, reader, { now: () => new Date(), edit, pacing });
+            const r = createChatRouter(seekerRepository, reader, { now: () => new Date(), edit, send, pacing });
             router = r;
             await r.refresh();
             await reader.start(

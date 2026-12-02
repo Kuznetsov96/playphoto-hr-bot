@@ -9,15 +9,15 @@ import type { SeekerRedis } from "./runtime.js";
  * Завжди не більше одного підключення: новий читач створюється лише після stop() попереднього.
  */
 
-export const LOCK_LOST_NOTICE = "Читач зупинився: втрачено блокування, пробую знову";
-export const CONNECTION_LOST_NOTICE = "Читач втратив зв'язок, пробую перепідключитись";
+export const LOCK_LOST_NOTICE = "Reader stopped: lost the lock, retrying";
+export const CONNECTION_LOST_NOTICE = "Reader lost connection, trying to reconnect";
 
 /**
  * Лише ці коди означають мертву сесію і ставлять постійний ключ зупинки.
  * Решта (напр. HEALTH_CHECK_FAILED — довгий збій мережі) — перепідключення з паузою.
  */
 export const HALT_CODES: ReadonlySet<string> = new Set([...FATAL_SESSION_CODES, "AUTH_KEY_BROKEN"]);
-export const fatalNotice = (code: string) => `Читач відключився, пошук зупинено. Причина: ${code}`;
+export const fatalNotice = (code: string) => `Reader disconnected, search stopped. Reason: ${code}`;
 
 export interface SupervisorTimings {
     lockRetryMs: number;

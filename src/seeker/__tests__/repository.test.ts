@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { updateMany, deleteMany, findFirst } = vi.hoisted(() => ({ updateMany: vi.fn(), deleteMany: vi.fn(), findFirst: vi.fn() }));
-vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany, deleteMany, findFirst } } }));
+const { updateMany, deleteMany, findFirst, chatFindFirst } = vi.hoisted(() => ({ updateMany: vi.fn(), deleteMany: vi.fn(), findFirst: vi.fn(), chatFindFirst: vi.fn() }));
+vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany, deleteMany, findFirst }, seekerChat: { findFirst: chatFindFirst } } }));
 
 const { seekerRepository } = await import("../repository.js");
 
@@ -36,5 +36,19 @@ describe("seekerRepository", () => {
             where: { authorTgId: 42n, createdAt: { gte: since }, groupMessageId: { not: null } },
             orderBy: { createdAt: "desc" },
         });
+    });
+
+    it("findExistingChat skips LEFT rows and matches the username case-insensitively", async () => {
+        chatFindFirst.mockResolvedValue(null);
+        await seekerRepository.findExistingChat({ username: "Bukovel_Robota" });
+        const where = chatFindFirst.mock.calls.at(-1)![0].where;
+        expect(where.state).toEqual({ not: "LEFT" });
+        expect(where.OR[0]).toEqual({ username: { equals: "Bukovel_Robota", mode: "insensitive" } });
+    });
+
+    it("findExistingChat matches an invite by its hash, again ignoring LEFT rows", async () => {
+        await seekerRepository.findExistingChat({ inviteHash: "abc123" });
+        const where = chatFindFirst.mock.calls.at(-1)![0].where;
+        expect(where).toEqual({ state: { not: "LEFT" }, inviteLink: { contains: "abc123" } });
     });
 });
