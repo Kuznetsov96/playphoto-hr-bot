@@ -13,7 +13,8 @@ function makeDeps() {
     const repo = {
         chatByTgId: vi.fn(async () => ({ id: "ch1", tgChatId: 1n, active: state.chatActive, state: state.chatState, city: state.chatCity, title: "Львів чат", username: "lviv_chat" })),
         isCityActive: vi.fn(async () => state.cityActive),
-        recentHitByAuthor: vi.fn(async (tg: bigint, since: Date) => hits.filter((h) => h.authorTgId === tg && h.createdAt >= since).at(-1) ?? null),
+        // Як у базі: лише знахідки з карткою в групі.
+        recentHitByAuthor: vi.fn(async (tg: bigint, since: Date) => hits.filter((h) => h.authorTgId === tg && h.createdAt >= since && h.groupMessageId != null).at(-1) ?? null),
         addRepeat: vi.fn(async () => {}),
         insertHit: vi.fn(async (data: any) => {
             if (hits.some((h) => h.chatId === data.chatId && h.tgMessageId === data.tgMessageId)) return null;
@@ -173,6 +174,15 @@ describe("handleIncoming", () => {
         await expect(handleIncoming(msg(), h.deps)).rejects.toThrow("tg down");
         expect(await handleIncoming(msg({ messageId: 11, chatTitle: "Інший чат" }), h.deps)).toBe("notified");
         expect(h.deps.notifier.appendRepeat).not.toHaveBeenCalled();
+    });
+
+    it("older hit with a card + newer hit without one: repeat against the older card, no new send", async () => {
+        h.hits.push({ id: "carded", authorTgId: 42n, chatId: "ch1", tgMessageId: 3, groupMessageId: 500, status: "NEW", repeatChatTitles: [], chatTitle: "Львів чат", createdAt: new Date(NOW.getTime() - 3 * DAY) });
+        h.hits.push({ id: "stale", authorTgId: 42n, chatId: "ch1", tgMessageId: 5, groupMessageId: null, repeatChatTitles: [], chatTitle: "Львів чат", createdAt: new Date(NOW.getTime() - DAY) });
+        expect(await handleIncoming(msg({ messageId: 11, chatTitle: "Інший чат" }), h.deps)).toBe("repeat");
+        expect(h.repo.addRepeat).toHaveBeenCalledWith("carded", "Інший чат");
+        expect(h.deps.notifier.appendRepeat).toHaveBeenCalledWith(expect.objectContaining({ id: "carded", groupMessageId: 500 }));
+        expect(h.deps.notifier.send).not.toHaveBeenCalled();
     });
 
     it("earlier hit without a group card counts as absent in the repeat check", async () => {

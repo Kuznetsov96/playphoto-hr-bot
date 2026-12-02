@@ -55,8 +55,8 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
     if (!(await listening(m.tgChatId, d.repo))) return "ignored";
 
     const earlier = await d.repo.recentHitByAuthor(m.authorTgId, new Date(d.now().getTime() - REPEAT_WINDOW_MS));
-    // Знахідка без картки в групі (картку так і не надіслано) — повтором не рахуємо, інакше людина загубиться.
-    if (earlier && earlier.groupMessageId !== null) {
+    // recentHitByAuthor повертає лише знахідки з карткою: рядок без картки повтором не рахується.
+    if (earlier) {
         // Те саме повідомлення доставлено вдруге — нічого не пишемо й не сповіщаємо.
         if (earlier.chatId === chat.id && earlier.tgMessageId === m.messageId) return "duplicate";
         const known = earlier.chatTitle === m.chatTitle || earlier.repeatChatTitles.includes(m.chatTitle);
@@ -87,7 +87,7 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
     } catch (err) {
         // Картку не надіслано — прибираємо рядок, щоб повторна доставка чи наступний допис надіслали її знову.
         await d.repo.deleteHit(hit.id).catch((delErr) =>
-            logger.error({ event: "seeker.hit.delete_failed", hitId: hit.id, error: errText(delErr) }, "seeker hit delete after failed send failed"),
+            logger.error({ event: "seeker.hit.delete_failed", hitId: hit.id, error: errText(delErr) }, "seeker hit delete after failed send failed; row without card is ignored by repeat check and purged in 90 days"),
         );
         logger.error({ event: "seeker.hit.send_failed", hitId: hit.id, error: errText(err) }, "seeker hit card not sent, hit removed");
         throw err;

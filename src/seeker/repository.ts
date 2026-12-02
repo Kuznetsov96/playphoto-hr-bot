@@ -41,6 +41,7 @@ export interface SeekerRepository {
     chatByTgId(tgChatId: bigint): Promise<SeekerChat | null>;
     isCityActive(city: string): Promise<boolean>;
     insertHit(data: NewHit): Promise<SeekerHitView | null>;
+    /** Найновіша знахідка автора з карткою в групі (groupMessageId не null) з моменту since. */
     recentHitByAuthor(tgId: bigint, since: Date): Promise<SeekerHitView | null>;
     addRepeat(hitId: string, chatTitle: string): Promise<void>;
     setGroupMessageId(hitId: string, messageId: number): Promise<void>;
@@ -92,7 +93,8 @@ export const seekerRepository: SeekerRepository = {
 
     async recentHitByAuthor(tgId, since) {
         const hit = await prisma.seekerHit.findFirst({
-            where: { authorTgId: tgId, createdAt: { gte: since } },
+            // Знахідка без картки в групі (картку не надіслано) — не повтор: інакше людина загубиться.
+            where: { authorTgId: tgId, createdAt: { gte: since }, groupMessageId: { not: null } },
             orderBy: { createdAt: "desc" },
         });
         return hit ? toView(hit) : null;
