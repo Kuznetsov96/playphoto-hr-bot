@@ -33,12 +33,16 @@ export interface ChatRow {
  * Тексти повідомлення «Вступаємо…» в особистому чаті. Підсумок (вступили / чекаємо / не вийшло / вийшли)
  * пише лише читач (seeker-main); обробник налаштувань — тільки «Ще вступаємо…» по тайм-ауту.
  */
+const SEEKER_FAILED = "Не вийшло";
+
+/** Єдині тексти стану вступу: і в повідомленні того, хто додав чат, і на екрані чату. */
 export const SEEKER_CHAT_TEXTS = {
     joining: "Вступаємо…",
     stillJoining: "Ще вступаємо, результат прийде сюди",
     joined: "Вступили, читаємо з цієї хвилини",
     awaiting: "Чат закритий, чекаємо схвалення адміна",
-    failed: (reason: string) => `Не вийшло: ${reason}`,
+    failedShort: SEEKER_FAILED,
+    failed: (reason: string) => `${SEEKER_FAILED}: ${reason}`,
     left: "Вийшли з чату",
     approvalExpired: "Адмін не схвалив за 14 днів",
 } as const;
@@ -170,7 +174,7 @@ function stateWords(chat: ChatRow): string {
         case "AWAITING_APPROVAL":
             return `чекаємо схвалення адміна${detail}`;
         case "FAILED":
-            return `не вдалося вступити${detail}`;
+            return chat.stateDetail ? SEEKER_CHAT_TEXTS.failed(esc(chat.stateDetail)) : SEEKER_CHAT_TEXTS.failedShort;
         case "PENDING_LEAVE":
             return "виходимо з чату…";
         case "LEFT":

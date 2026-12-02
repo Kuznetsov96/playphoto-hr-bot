@@ -178,7 +178,9 @@ describe("налаштування", () => {
 
     it("стани чату словами, причина екранується", () => {
         const c = renderChatScreen(chat({ state: "FAILED", stateDetail: "<x>" }), { hits7d: 0, contacted7d: 0 });
-        expect(c.text).toContain("&lt;x&gt;");
+        expect(c.text).toContain("Стан: Не вийшло: &lt;x&gt;");
+        expect(c.text).not.toContain("не вдалося");
+        expect(renderChatScreen(chat({ state: "FAILED", stateDetail: null }), { hits7d: 0, contacted7d: 0 }).text).toContain("Стан: Не вийшло");
     });
 
     it("вибір міста", () => {
