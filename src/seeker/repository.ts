@@ -55,6 +55,7 @@ export interface SeekerRepository {
     requestLeave(chatId: string): Promise<void>;
     addChat(data: NewChat): Promise<SeekerChat>;
     pendingChatActions(): Promise<SeekerChat[]>;
+    chatsInStates(states: SeekerChatState[]): Promise<SeekerChat[]>;
     setChatState(chatId: string, state: SeekerChatState, patch?: ChatStatePatch): Promise<void>;
     purgeOlderThan(date: Date): Promise<number>;
     chatStats(chatId: string, since: Date): Promise<ChatStats>;
@@ -158,6 +159,8 @@ export const seekerRepository: SeekerRepository = {
 
     pendingChatActions: () =>
         prisma.seekerChat.findMany({ where: { state: { in: ["PENDING_JOIN", "PENDING_LEAVE"] } }, orderBy: { createdAt: "asc" } }),
+
+    chatsInStates: (states) => prisma.seekerChat.findMany({ where: { state: { in: states } } }),
 
     async setChatState(chatId, state, patch = {}) {
         await prisma.seekerChat.update({ where: { id: chatId }, data: { state, ...patch } });

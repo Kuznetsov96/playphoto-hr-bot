@@ -61,7 +61,8 @@ const envSchema = z.object({
     // падати через читача, перевірка — у seeker-main при читанні SEEKER_CONFIG.
     AWS_SEEKER_ENABLED: z.preprocess(emptyToUndefined, z.enum(["true", "false"]).default("false")),
     SEEKER_CHAT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
-    SEEKER_TG_API_ID: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().optional()),
+    // Рядок: число перевіряє seeker-main (parseApiId), хибне значення не валить основного бота.
+    SEEKER_TG_API_ID: z.preprocess(emptyToUndefined, z.string().optional()),
     SEEKER_TG_API_HASH: z.preprocess(emptyToUndefined, z.string().optional()),
     SEEKER_TG_SESSION: z.preprocess(emptyToUndefined, z.string().optional()),
     SEEKER_BEDROCK_REGION: z.preprocess(emptyToUndefined, z.string().default("eu-north-1")),

@@ -1,0 +1,348 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ParsedChatLink } from "../links.js";
+import type { IncomingChatMessage } from "../pipeline.js";
+import type { JoinResult, ReaderPort } from "../reader.js";
+
+vi.mock("../../db/core.js", () => ({ default: {} }));
+
+const { ReaderFatalError, ReaderFloodWait } = await import("../reader.js");
+const {
+    acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld,
+    createChatRouter, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT,
+} = await import("../runtime.js");
+
+const T0 = new Date("2026-12-02T10:00:00Z").getTime();
+const MIN = 60_000;
+const DAY = 86_400_000;
+
+/** Redis у пам'яті: лише те, що використовує рантайм. */
+class FakeRedis {
+    store = new Map<string, string>();
+    async get(key: string) { return this.store.get(key) ?? null; }
+    async set(key: string, value: string, ...args: (string | number)[]) {
+        if (args.includes("NX") && this.store.has(key)) return null;
+        this.store.set(key, value);
+        return "OK";
+    }
+    async del(key: string) { return this.store.delete(key) ? 1 : 0; }
+    async exists(key: string) { return this.store.has(key) ? 1 : 0; }
+    async eval(script: string, _n: number, key: string, holder: string) {
+        if (this.store.get(key) !== holder) return 0;
+        if (script === RENEW_LOCK_SCRIPT) return 1;
+        if (script === RELEASE_LOCK_SCRIPT) { this.store.delete(key); return 1; }
+        throw new Error("unknown script");
+    }
+}
+
+type Row = {
+    id: string; tgChatId: bigint | null; username: string | null; title: string | null; inviteLink: string; city: string;
+    active: boolean; state: string; stateDetail: string | null; createdAt: Date;
+};
+
+function chatRow(over: Partial<Row> & { id: string }): Row {
+    return {
+        tgChatId: null, username: null, title: null, inviteLink: `https://t.me/chat_${over.id}`, city: "Lviv",
+        active: true, state: "PENDING_JOIN", stateDetail: null, createdAt: new Date(T0), ...over,
+    };
+}
+
+function makeRepo(rows: Row[]) {
+    const repo = {
+        rows,
+        pendingChatActions: vi.fn(async () => rows.filter((r) => r.state === "PENDING_JOIN" || r.state === "PENDING_LEAVE")),
+        chatsInStates: vi.fn(async (states: string[]) => rows.filter((r) => states.includes(r.state))),
+        chatByTgId: vi.fn(async (tg: bigint) => rows.find((r) => r.tgChatId === tg) ?? null),
+        getChat: vi.fn(async (id: string) => rows.find((r) => r.id === id) ?? null),
+        setChatState: vi.fn(async (id: string, state: string, patch: Partial<Row> = {}) => {
+            const r = rows.find((x) => x.id === id)!;
+            if (patch.tgChatId != null && rows.some((x) => x.id !== id && x.tgChatId === patch.tgChatId)) throw new Error("P2002 unique tgChatId");
+            Object.assign(r, { state }, patch);
+        }),
+        purgeOlderThan: vi.fn(async () => 0),
+    };
+    return repo;
+}
+
+function makeReader(join: (link: ParsedChatLink, guard?: (id: bigint) => Promise<boolean>) => Promise<JoinResult>) {
+    return {
+        start: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+        join: vi.fn(join),
+        leave: vi.fn(async () => {}),
+        checkInvite: vi.fn(async () => null),
+    } satisfies ReaderPort;
+}
+
+function setup(rows: Row[], join: Parameters<typeof makeReader>[0] = async () => ({ state: "JOINED", tgChatId: -1001n, title: "Львів чат", username: "lviv_chat" })) {
+    const redis = new FakeRedis();
+    const repo = makeRepo(rows);
+    const reader = makeReader(join);
+    const edit = vi.fn(async (_chatId: string, _text: string) => {});
+    let now = T0;
+    const run = () => processChatActions(repo as never, reader, { maxJoinsPerDay: 5, now: () => new Date(now), edit, pacing: createJoinPacing(redis) });
+    return { redis, repo, reader, edit, run, advance: (ms: number) => { now += ms; }, setNow: (ms: number) => { now = ms; } };
+}
+
+describe("lock", () => {
+    it("second lock holder is refused", async () => {
+        const redis = new FakeRedis();
+        expect(await acquireLock(redis, "a")).toBe(true);
+        expect(await acquireLock(redis, "b")).toBe(false);
+        expect(redis.store.get("seeker:lock")).toBe("a");
+    });
+
+    it("renews and releases only for the holder", async () => {
+        const redis = new FakeRedis();
+        await acquireLock(redis, "a");
+        expect(await renewLock(redis, "b")).toBe(false);
+        expect(await renewLock(redis, "a")).toBe(true);
+        expect(await releaseLock(redis, "b")).toBe(false);
+        expect(redis.store.get("seeker:lock")).toBe("a");
+        expect(await releaseLock(redis, "a")).toBe(true);
+        expect(redis.store.has("seeker:lock")).toBe(false);
+    });
+});
+
+describe("processChatActions", () => {
+    it("joins pending chat and records JOINED", async () => {
+        const s = setup([chatRow({ id: "c1", inviteLink: "https://t.me/lviv_chat" })]);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledWith({ kind: "public", username: "lviv_chat" }, expect.any(Function));
+        expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1001n, title: "Львів чат", username: "lviv_chat", stateDetail: null });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+    });
+
+    it("records AWAITING_APPROVAL and tells the person", async () => {
+        const s = setup([chatRow({ id: "c1" })], async () => ({ state: "AWAITING_APPROVAL", tgChatId: -1002n, title: "Закритий" }));
+        await s.run();
+        expect(s.repo.rows[0]).toMatchObject({ state: "AWAITING_APPROVAL", tgChatId: -1002n });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Чат закритий, чекаємо схвалення адміна");
+    });
+
+    it("records FAILED with the reason", async () => {
+        const s = setup([chatRow({ id: "c1", inviteLink: "https://t.me/+abc" })], async () => ({ state: "FAILED", detail: "посилання застаріло" }));
+        await s.run();
+        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "посилання застаріло" });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Не вийшло: посилання застаріло");
+    });
+
+    it("an unparsable stored link fails without touching Telegram or the daily count", async () => {
+        const s = setup([chatRow({ id: "c1", inviteLink: "nonsense" })]);
+        await s.run();
+        expect(s.reader.join).not.toHaveBeenCalled();
+        expect(s.repo.rows[0]).toMatchObject({ state: "FAILED", stateDetail: "не схоже на посилання на чат" });
+        expect(await createJoinPacing(s.redis).joinsSince(T0 - DAY)).toEqual([]);
+    });
+
+    it("sixth join in a day waits for tomorrow", async () => {
+        const rows = Array.from({ length: 6 }, (_, i) => chatRow({ id: `c${i}`, createdAt: new Date(T0 + i) }));
+        let n = 0;
+        const s = setup(rows, async () => ({ state: "JOINED", tgChatId: BigInt(-1000 - ++n), title: `Чат ${n}` }));
+        for (let i = 0; i < 10; i++) {
+            await s.run();
+            s.advance(2 * MIN);
+        }
+        expect(s.reader.join).toHaveBeenCalledTimes(5);
+        expect(rows[5]!.state).toBe("PENDING_JOIN");
+
+        // Перезапуск процесу лічильник не скидає: він у Redis.
+        s.setNow(T0 + DAY - MIN);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(5);
+
+        s.setNow(T0 + DAY + 1);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(6);
+        expect(rows[5]!.state).toBe("JOINED");
+    });
+
+    it("keeps at least a minute between two joins", async () => {
+        const s = setup([chatRow({ id: "c1" }), chatRow({ id: "c2", createdAt: new Date(T0 + 1) })], async () => ({
+            state: "FAILED", detail: "x",
+        }));
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(1);
+        s.advance(30_000);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(1);
+        s.advance(30_000);
+        await s.run();
+        expect(s.reader.join).toHaveBeenCalledTimes(2);
+    });
+
+    it("flood wait postpones without retry before seconds", async () => {
+        let flood = true;
+        const s = setup([chatRow({ id: "c1" }), chatRow({ id: "c2", state: "PENDING_LEAVE", tgChatId: -1009n })], async () => {
+            if (flood) throw new ReaderFloodWait(300);
+            return { state: "JOINED", tgChatId: -1001n, title: "Львів" };
+        });
+        s.reader.leave.mockImplementationOnce(async () => { throw new ReaderFloodWait(300); });
+        await s.run();
+        expect(s.repo.rows[0]!.state).toBe("PENDING_JOIN");
+        expect(s.edit).not.toHaveBeenCalled();
+        const calls = () => s.reader.join.mock.calls.length + s.reader.leave.mock.calls.length;
+        const before = calls();
+
+        flood = false;
+        s.advance(299_000);
+        await s.run();
+        expect(calls()).toBe(before);
+
+        s.advance(1_000);
+        await s.run();
+        expect(s.reader.leave).toHaveBeenCalledTimes(2);
+        expect(s.repo.rows[1]!.state).toBe("LEFT");
+        expect(s.repo.rows[0]!.state).toBe("JOINED");
+    });
+
+    it("leave request leaves and marks LEFT", async () => {
+        const s = setup([chatRow({ id: "c1", state: "PENDING_LEAVE", tgChatId: -1001n })]);
+        await s.run();
+        expect(s.reader.leave).toHaveBeenCalledWith(-1001n);
+        expect(s.repo.rows[0]!.state).toBe("LEFT");
+        expect(s.edit).toHaveBeenCalledWith("c1", "Вийшли з чату");
+    });
+
+    it("a chat we never entered is marked LEFT without calling Telegram", async () => {
+        const s = setup([chatRow({ id: "c1", state: "PENDING_LEAVE", tgChatId: null })]);
+        await s.run();
+        expect(s.reader.leave).not.toHaveBeenCalled();
+        expect(s.repo.rows[0]!.state).toBe("LEFT");
+    });
+
+    it("a chat another row already reads is FAILED, not joined twice", async () => {
+        const rows = [chatRow({ id: "old", state: "JOINED", tgChatId: -1001n }), chatRow({ id: "c1", inviteLink: "https://t.me/lviv_chat" })];
+        const s = setup(rows, async (_link, guard) => {
+            expect(await guard!(-1001n)).toBe(true);
+            expect(await guard!(-1005n)).toBe(false);
+            return { state: "FAILED", tgChatId: -1001n, detail: "Цей чат уже читаємо" };
+        });
+        await s.run();
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Цей чат уже читаємо", tgChatId: null });
+        expect(rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1001n });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Не вийшло: Цей чат уже читаємо");
+    });
+
+    it("a join that lands in a chat another row reads (invite link) is FAILED without a unique crash", async () => {
+        const rows = [chatRow({ id: "old", state: "JOINED", tgChatId: -1001n }), chatRow({ id: "c1", inviteLink: "https://t.me/+hash" })];
+        const s = setup(rows, async () => ({ state: "JOINED", tgChatId: -1001n, title: "Львів" }));
+        await s.run();
+        expect(rows[1]).toMatchObject({ state: "FAILED", stateDetail: "Цей чат уже читаємо", tgChatId: null });
+    });
+
+    it("a chat deleted earlier can be added again", async () => {
+        const rows = [chatRow({ id: "old", state: "LEFT", tgChatId: -1001n }), chatRow({ id: "c1" })];
+        const s = setup(rows);
+        await s.run();
+        expect(rows[0]).toMatchObject({ state: "LEFT", tgChatId: null });
+        expect(rows[1]).toMatchObject({ state: "JOINED", tgChatId: -1001n });
+    });
+
+    it("a fatal session error propagates and leaves the row untouched", async () => {
+        const s = setup([chatRow({ id: "c1" })], async () => { throw new ReaderFatalError("AUTH_KEY_UNREGISTERED"); });
+        await expect(s.run()).rejects.toBeInstanceOf(ReaderFatalError);
+        expect(s.repo.rows[0]!.state).toBe("PENDING_JOIN");
+    });
+
+    it("a failed edit does not lose the state", async () => {
+        const s = setup([chatRow({ id: "c1" })]);
+        s.edit.mockRejectedValueOnce(new Error("message to edit not found"));
+        await s.run();
+        expect(s.repo.rows[0]!.state).toBe("JOINED");
+    });
+});
+
+describe("purgeOld", () => {
+    it("purge nulls text and author older than 90 days and keeps the row", async () => {
+        const hits = [
+            { id: "old", createdAt: new Date(T0 - 91 * DAY), text: "Шукаю роботу", authorTgId: 1n, authorName: "Оля", authorUsername: "olya" },
+            { id: "new", createdAt: new Date(T0 - 89 * DAY), text: "Шукаю роботу", authorTgId: 2n, authorName: "Іра", authorUsername: "ira" },
+        ];
+        const repo = {
+            purgeOlderThan: vi.fn(async (cutoff: Date) => {
+                const old = hits.filter((h) => h.createdAt < cutoff);
+                for (const h of old) Object.assign(h, { text: null, authorTgId: null, authorName: null, authorUsername: null });
+                return old.length;
+            }),
+        };
+        expect(await purgeOld(repo as never, new Date(T0))).toBe(1);
+        expect(repo.purgeOlderThan).toHaveBeenCalledWith(new Date(T0 - 90 * DAY));
+        expect(hits).toHaveLength(2);
+        expect(hits[0]).toMatchObject({ text: null, authorTgId: null, authorName: null, authorUsername: null });
+        expect(hits[1]).toMatchObject({ text: "Шукаю роботу", authorTgId: 2n });
+    });
+});
+
+describe("haltKey and config", () => {
+    it("haltKey differs per session", () => {
+        const a = haltKey("session-a");
+        expect(a).toMatch(/^seeker:halted:[0-9a-f]{16}$/);
+        expect(haltKey("session-b")).not.toBe(a);
+        expect(haltKey("session-a")).toBe(a);
+        expect(a).not.toContain("session-a");
+    });
+
+    it("parseApiId accepts only a positive integer", () => {
+        expect(parseApiId("123456")).toBe(123456);
+        expect(parseApiId(" 42 ")).toBe(42);
+        for (const bad of [undefined, "", "abc", "0", "-5", "1.5", "12abc"]) expect(parseApiId(bad)).toBeNull();
+    });
+});
+
+describe("createChatRouter", () => {
+    const msg = (over: Partial<IncomingChatMessage> = {}): IncomingChatMessage => ({
+        tgChatId: -1001n, messageId: 1, authorTgId: 5n, authorIsBot: false, authorName: "Оля", authorUsername: null,
+        text: "Шукаю роботу", chatTitle: "назва з Telegram", ...over,
+    });
+
+    function routerSetup(rows: Row[]) {
+        const repo = makeRepo(rows);
+        const reader = makeReader(async () => ({ state: "FAILED", detail: "x" }));
+        const edit = vi.fn(async () => {});
+        let now = T0;
+        const router = createChatRouter(repo as never, reader, { now: () => new Date(now), edit });
+        return { repo, reader, edit, router, advance: (ms: number) => { now += ms; } };
+    }
+
+    it("passes only messages from active joined chats, with the stored title", async () => {
+        const s = routerSetup([
+            chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, title: "Львів робота" }),
+            chatRow({ id: "c2", state: "JOINED", tgChatId: -1002n, active: false }),
+            chatRow({ id: "c3", state: "FAILED", tgChatId: -1003n }),
+        ]);
+        await s.router.refresh();
+        expect(s.router.accept(msg())).toMatchObject({ chatTitle: "Львів робота" });
+        expect(s.router.accept(msg({ tgChatId: -1002n }))).toBeNull();
+        expect(s.router.accept(msg({ tgChatId: -1003n }))).toBeNull();
+        expect(s.router.accept(msg({ tgChatId: -1777n }))).toBeNull();
+    });
+
+    it("an awaiting chat that shows up becomes JOINED and the person is told", async () => {
+        const s = routerSetup([chatRow({ id: "c1", state: "AWAITING_APPROVAL", tgChatId: -1001n })]);
+        await s.router.refresh();
+        await s.router.onChatSeen(-1001n, "message");
+        expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", stateDetail: null });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+        expect(s.router.accept(msg())).not.toBeNull();
+        await s.router.onChatSeen(-1001n, "message");
+        expect(s.edit).toHaveBeenCalledTimes(1);
+    });
+
+    it("an approved invite chat is found through the invite, at most once per five minutes", async () => {
+        const s = routerSetup([chatRow({ id: "c1", state: "AWAITING_APPROVAL", inviteLink: "https://t.me/+hash1" })]);
+        await s.router.refresh();
+        s.reader.checkInvite.mockResolvedValueOnce(null as never);
+        await s.router.onChatSeen(-1005n, "update");
+        await s.router.onChatSeen(-1005n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(1);
+        await s.router.onChatSeen(-1005n, "message");
+        expect(s.reader.checkInvite).toHaveBeenCalledTimes(1);
+
+        s.advance(5 * MIN);
+        s.reader.checkInvite.mockResolvedValueOnce({ tgChatId: -1005n, title: "Закритий", username: null } as never);
+        await s.router.onChatSeen(-1005n, "update");
+        expect(s.reader.checkInvite).toHaveBeenCalledWith("hash1");
+        expect(s.repo.rows[0]).toMatchObject({ state: "JOINED", tgChatId: -1005n, title: "Закритий" });
+        expect(s.edit).toHaveBeenCalledWith("c1", "Вступили, читаємо з цієї хвилини");
+    });
+});

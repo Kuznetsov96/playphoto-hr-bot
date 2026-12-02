@@ -14,6 +14,7 @@
     "start:live": "npx prisma migrate deploy && node dist/main.js",
     "start:standby": "npx prisma migrate deploy && node dist/standby-main.js",
     "start:shadow": "node dist/shadow-main.js",
+    "start:seeker": "node dist/seeker-main.js",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "check-cycles": "node scripts/check-cycles.mjs",

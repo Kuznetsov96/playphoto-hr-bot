@@ -177,4 +177,9 @@ describe('seeker (Talent Radar) flag', () => {
     expect(config.SEEKER_CONFIG.bedrockModel).toBe('anthropic.claude-haiku-5-5');
     expect(config.SEEKER_CONFIG.bedrockRegion).toBe('eu-north-1');
   });
+
+  it('does not throw on a malformed SEEKER_TG_API_ID (checked in seeker-main)', async () => {
+    const config = await load({ AWS_SEEKER_ENABLED: 'true', SEEKER_TG_API_ID: 'abc' });
+    expect(config.SEEKER_CONFIG.tgApiId).toBe('abc');
+  });
 });
