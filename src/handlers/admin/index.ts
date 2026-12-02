@@ -179,6 +179,18 @@ protectedAdminCallbacks.callbackQuery("admin_main_back", async (ctx: MyContext) 
     await ctx.answerCallbackQuery().catch(() => { });
 });
 
+/** «← Admin» з екрана Talent Radar: те саме повідомлення повертається в головне меню адмінки. */
+export async function radarBackToAdmin(ctx: MyContext) {
+    // Стек міг лишитися від підменю адмінки: з радара вертаємось саме в головне меню.
+    ctx.session.navStack = [];
+    delete ctx.session.seekerFromAdmin;
+    const userRole = await getCtxAdminRole(ctx);
+    const text = await staffService.getAdminHeader(userRole as any);
+    await ScreenManager.goBack(ctx, text, "admin-main");
+    await ctx.answerCallbackQuery().catch(() => { });
+}
+protectedAdminCallbacks.callbackQuery("admin_radar_back", radarBackToAdmin);
+
 protectedAdminCallbacks.callbackQuery("admin_main_menu", async (ctx: MyContext) => {
     // Clear flow-specific data
     ctx.session.step = "idle";

@@ -36,6 +36,7 @@ function setup(opts: { existing?: (key: any) => any; member?: boolean; chats?: a
         chatStats: vi.fn(async () => ({ hits: 4, lastHitAt: null })),
         getChat: vi.fn(async (id: string) => chats.find((c) => c.id === id) ?? null),
         contactedCount: vi.fn(async () => 2),
+        retryChat: vi.fn(async (id: string, data: any) => { const c = chats.find((x) => x.id === id); Object.assign(c, { city: data.city, state: "PENDING_JOIN", stateDetail: null }); return c; }),
         findExistingChat: vi.fn(async (key: any) => (opts.existing ? opts.existing(key) : null)),
     };
     const deps: SeekerHandlerDeps = {
@@ -383,7 +384,7 @@ describe("city screen add and forgiving input", () => {
         const s = setup();
         s.session.seekerFromAdmin = true;
         const h = await s.press("sk:home");
-        expect(JSON.stringify(h.last()[3].reply_markup)).toContain("admin_main_menu");
+        expect(JSON.stringify(h.last()[3].reply_markup)).toContain("admin_radar_back");
         await s.send("/radar");
         expect(s.session.seekerFromAdmin).toBeUndefined();
     });
@@ -464,7 +465,7 @@ describe("admin entry", () => {
         const kb = JSON.stringify(extra.reply_markup);
         expect(kb).toContain("Khmelnytskyi · Searching");
         expect(kb).toContain("← Admin");
-        expect(kb).toContain("admin_main_menu");
+        expect(kb).toContain("admin_radar_back");
         expect(s.session.seekerFromAdmin).toBe(true);
     });
 
@@ -473,5 +474,48 @@ describe("admin entry", () => {
         const ctx = adminCtx(s);
         await s.composer.openFromAdmin(ctx);
         expect(ctx.editMessageText).not.toHaveBeenCalled();
+    });
+
+    it("a FAILED row with the same link is retried in place: new city, state reset, no second row", async () => {
+        const failed = chatRow({ id: "bad", username: "Bukovel_Robota", city: "Khmelnytskyi", state: "FAILED", stateDetail: "the link has expired" });
+        const s = setup({ chats: [failed], existing: () => failed });
+        await s.press("sk:addin:Sambir");
+        await s.send("https://t.me/bukovel_robota");
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+        expect(s.repo.retryChat).toHaveBeenCalledWith("bad", { city: "Sambir", addedBy: BigInt(10), requestChatId: BigInt(10), requestMessageId: 99 });
+        expect(failed).toMatchObject({ state: "PENDING_JOIN", stateDetail: null, city: "Sambir" });
+        expect(s.api.editMessageText.mock.calls.at(-1)![2]).toBe("Joining…");
+    });
+
+    it("bare link to a FAILED row goes through the city picker, then retries", async () => {
+        const failed = chatRow({ id: "bad", username: "rabota_khm", state: "FAILED", stateDetail: "x" });
+        const s = setup({ chats: [failed], existing: () => failed });
+        const r = await s.send("https://t.me/rabota_khm");
+        expect(r.ctx.reply.mock.calls[0]![0]).toContain("Add this chat? Pick a city");
+        await s.press("sk:addc:Sambir");
+        expect(s.repo.retryChat).toHaveBeenCalledWith("bad", expect.objectContaining({ city: "Sambir" }));
+        expect(s.repo.addChat).not.toHaveBeenCalled();
+    });
+
+    it("PENDING_JOIN and paused JOINED rows still count as already added", async () => {
+        for (const row of [chatRow({ id: "p", state: "PENDING_JOIN" }), chatRow({ id: "q", active: false })]) {
+            const s = setup({ chats: [row], existing: () => row });
+            const r = await s.send("https://t.me/rabota");
+            expect(r.ctx.reply.mock.calls[0]![0]).toContain("Already added");
+            expect(s.repo.retryChat).not.toHaveBeenCalled();
+        }
+    });
+
+    it("queued rows are marked in the city list, and the still-joining timeout names the queue", async () => {
+        const until = Date.now() + 5 * 3600_000;
+        const queued = chatRow({ id: "q1", title: "Waiting", state: "PENDING_JOIN", stateDetail: `queued:${until}` });
+        const s = setup({ chats: [queued] });
+        const r = await s.press("sk:city:Khmelnytskyi");
+        expect(JSON.stringify(r.last()[3].reply_markup)).toContain("Waiting · queued until ~");
+        await s.press("sk:add");
+        await s.send("t.me/+abcdef");
+        await s.press("sk:addc:Khmelnytskyi");
+        s.chats.find((c) => c.id === "new").stateDetail = `queued:${clock.t + 3600_000}`;
+        await vi.waitFor(() => expect(s.api.editMessageText.mock.calls.at(-1)![2]).toContain("Queued — will join at about"));
     });
 });

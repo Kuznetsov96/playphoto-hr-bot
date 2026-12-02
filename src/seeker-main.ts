@@ -14,7 +14,7 @@ import { handleIncoming } from "./seeker/pipeline.js";
 import type { PipelineDeps } from "./seeker/pipeline.js";
 import { createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
-import { createChatRouter, createJoinPacing, parseApiId, processChatActions, purgeOld, schedulePurge } from "./seeker/runtime.js";
+import { createChatRouter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge } from "./seeker/runtime.js";
 import type { ChatRouter } from "./seeker/runtime.js";
 import { superviseSeeker } from "./seeker/supervisor.js";
 import { renderHitCard } from "./seeker/views.js";
@@ -24,7 +24,6 @@ import { renderHitCard } from "./seeker/views.js";
  * Цикл (замок, підключення, черга) — у seeker/supervisor.ts; очищення 90 днів — свій таймер тут, за будь-якого стану.
  */
 
-const SEEKER_MAX_JOINS_PER_DAY = 5;
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -73,6 +72,9 @@ async function main(): Promise<void> {
         return shutdown(0);
     }
 
+    const joinLimit = parseMaxJoinsPerDay(SEEKER_CONFIG.maxJoinsPerDay);
+    if (joinLimit.invalid) logger.warn({ event: "seeker.config_join_limit_invalid", value: SEEKER_CONFIG.maxJoinsPerDay }, "SEEKER_MAX_JOINS_PER_DAY is invalid, using the default");
+    const maxJoinsPerDay = joinLimit.value;
     const holder = `${hostname()}:${process.pid}:${randomUUID()}`;
     const api = new Api(BOT_TOKEN);
     api.config.use(autoRetry());
@@ -144,7 +146,7 @@ async function main(): Promise<void> {
             );
         },
         async actionsPass(reader) {
-            await processChatActions(seekerRepository, reader, { maxJoinsPerDay: SEEKER_MAX_JOINS_PER_DAY, now: () => new Date(), edit, pacing });
+            await processChatActions(seekerRepository, reader, { maxJoinsPerDay, now: () => new Date(), edit, pacing });
             await router?.refresh();
         },
         async notifyGroup(text) {

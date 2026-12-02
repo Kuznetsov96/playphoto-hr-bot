@@ -56,6 +56,8 @@ export interface SeekerRepository {
     requestLeave(chatId: string): Promise<void>;
     addChat(data: NewChat): Promise<SeekerChat>;
     /** Уже доданий (не LEFT) чат з тим самим публічним ніком (без урахування регістру) або хешем запрошення. */
+    /** Повторна спроба для чату, що провалився: той самий рядок, нове місто й нове повідомлення-запит. */
+    retryChat(chatId: string, data: { city: string; addedBy: bigint; requestChatId: bigint; requestMessageId: number }): Promise<SeekerChat>;
     findExistingChat(key: { username: string } | { inviteHash: string }): Promise<SeekerChat | null>;
     pendingChatActions(): Promise<SeekerChat[]>;
     chatsInStates(states: SeekerChatState[]): Promise<SeekerChat[]>;
@@ -162,6 +164,9 @@ export const seekerRepository: SeekerRepository = {
     },
 
     addChat: (data) => prisma.seekerChat.create({ data }),
+
+    retryChat: (chatId, data) =>
+        prisma.seekerChat.update({ where: { id: chatId }, data: { ...data, state: "PENDING_JOIN", stateDetail: null, active: true } }),
 
     findExistingChat: (key) =>
         prisma.seekerChat.findFirst({

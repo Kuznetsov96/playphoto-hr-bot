@@ -8,7 +8,7 @@ vi.mock("../../db/core.js", () => ({ default: {} }));
 const { ReaderFatalError, ReaderFloodWait } = await import("../reader.js");
 const {
     acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
-    createChatRouter, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT,
+    createChatRouter, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, estimateJoinTimes, parseMaxJoinsPerDay,
 } = await import("../runtime.js");
 
 const T0 = new Date("2026-12-02T10:00:00Z").getTime();
@@ -506,5 +506,79 @@ describe("createChatRouter", () => {
         await s.router.refresh();
         expect(rows[0]!.state).toBe("FAILED");
         expect(s.send).toHaveBeenCalledWith("old", "Not approved in 14 days: Bukovel Robota · Sambir");
+    });
+});
+
+describe("queued joins", () => {
+    const queuedEdits = (s: { edit: { mock: { calls: unknown[][] } } }) => s.edit.mock.calls.filter((c) => String(c[1]).startsWith("Queued"));
+
+    it("estimateJoinTimes: the N-th queued row takes the N-th freed slot", () => {
+        const recent = [T0, T0 + 2 * MIN, T0 + 4 * MIN, T0 + 6 * MIN, T0 + 8 * MIN];
+        const now = T0 + 10 * MIN;
+        expect(estimateJoinTimes(3, recent, null, now, 5)).toEqual([T0 + DAY, T0 + 2 * MIN + DAY, T0 + 4 * MIN + DAY]);
+        expect(estimateJoinTimes(1, [], null, now, 5)).toEqual([now]);
+        expect(estimateJoinTimes(1, [T0], T0 + 20 * MIN, now, 5)).toEqual([T0 + 20 * MIN]);
+    });
+
+    it("daily limit: the waiting row is told once with the expected time, not every pass", async () => {
+        const rows = Array.from({ length: 6 }, (_, i) => chatRow({ id: `d${i}`, createdAt: new Date(T0 + i) }));
+        let n = 0;
+        const s = setup(rows, async () => ({ state: "JOINED", tgChatId: BigInt(-2000 - ++n), title: `Chat ${n}` }));
+        for (let i = 0; i < 12; i++) {
+            await s.run();
+            s.advance(2 * MIN);
+        }
+        const q = queuedEdits(s);
+        expect(q).toHaveLength(1);
+        expect(q[0]).toEqual(["d5", "Queued — daily join limit reached (5 per day). Will join at about 12:00 tomorrow (Kyiv time)."]);
+        expect(rows[5]!.stateDetail).toBe(`queued:${T0 + DAY}`);
+        // Once a slot frees up the row joins and the marker is cleared.
+        s.setNow(T0 + DAY + 1);
+        await s.run();
+        expect(rows[5]).toMatchObject({ state: "JOINED", stateDetail: null });
+    });
+
+    it("flood wait: queued rows get the wait-based message once", async () => {
+        const s = setup([chatRow({ id: "f1" })], async () => { throw new ReaderFloodWait(300); });
+        await s.run();
+        expect(queuedEdits(s)).toHaveLength(0);
+        s.advance(2 * MIN);
+        await s.run();
+        s.advance(MIN);
+        await s.run();
+        const q = queuedEdits(s);
+        expect(q).toHaveLength(1);
+        expect(q[0]![1]).toBe("Queued — Telegram asked us to wait. Will try at about 12:05 (Kyiv time).");
+    });
+
+    it("re-edits only when the estimate moves a lot", async () => {
+        const rows = [chatRow({ id: "g1", stateDetail: `queued:${T0 + 5 * MIN}` })];
+        const s = setup(rows, async () => ({ state: "FAILED", detail: "x" }));
+        await s.redis.set("seeker:joins", JSON.stringify([T0 - 1000, T0 - 2000, T0 - 3000, T0 - 4000, T0 + 4 * MIN]));
+        await s.run();
+        expect(queuedEdits(s)).toHaveLength(1);
+        expect(rows[0]!.stateDetail).toBe(`queued:${T0 - 4000 + DAY}`);
+        s.advance(2 * MIN);
+        await s.run();
+        expect(queuedEdits(s)).toHaveLength(1);
+    });
+});
+
+describe("parseMaxJoinsPerDay", () => {
+    it("defaults to 10 when unset, clamps to 1..20, and flags garbage without throwing", () => {
+        expect(parseMaxJoinsPerDay(undefined)).toEqual({ value: 10, invalid: false });
+        expect(parseMaxJoinsPerDay("  ")).toEqual({ value: 10, invalid: false });
+        expect(parseMaxJoinsPerDay("7")).toEqual({ value: 7, invalid: false });
+        expect(parseMaxJoinsPerDay("0")).toEqual({ value: 1, invalid: false });
+        expect(parseMaxJoinsPerDay("-3")).toEqual({ value: 1, invalid: false });
+        expect(parseMaxJoinsPerDay("50")).toEqual({ value: 20, invalid: false });
+        expect(parseMaxJoinsPerDay("abc")).toEqual({ value: 10, invalid: true });
+        expect(parseMaxJoinsPerDay("2.5")).toEqual({ value: 10, invalid: true });
+    });
+
+    it("the queue estimate follows the configured limit", () => {
+        const recent = Array.from({ length: 10 }, (_, i) => T0 + i * 2 * MIN);
+        expect(estimateJoinTimes(1, recent, null, T0 + 30 * MIN, 10)).toEqual([T0 + DAY]);
+        expect(estimateJoinTimes(1, recent.slice(0, 5), null, T0 + 30 * MIN, 10)).toEqual([T0 + 30 * MIN]);
     });
 });

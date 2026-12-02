@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { updateMany, deleteMany, findFirst, chatFindFirst } = vi.hoisted(() => ({ updateMany: vi.fn(), deleteMany: vi.fn(), findFirst: vi.fn(), chatFindFirst: vi.fn() }));
-vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany, deleteMany, findFirst }, seekerChat: { findFirst: chatFindFirst } } }));
+const { updateMany, deleteMany, findFirst, chatFindFirst, chatUpdate } = vi.hoisted(() => ({ updateMany: vi.fn(), deleteMany: vi.fn(), findFirst: vi.fn(), chatFindFirst: vi.fn(), chatUpdate: vi.fn() }));
+vi.mock("../../db/core.js", () => ({ default: { seekerHit: { updateMany, deleteMany, findFirst }, seekerChat: { findFirst: chatFindFirst, update: chatUpdate } } }));
 
 const { seekerRepository } = await import("../repository.js");
 
@@ -50,5 +50,13 @@ describe("seekerRepository", () => {
         await seekerRepository.findExistingChat({ inviteHash: "abc123" });
         const where = chatFindFirst.mock.calls.at(-1)![0].where;
         expect(where).toEqual({ state: { not: "LEFT" }, inviteLink: { contains: "abc123" } });
+    });
+
+    it("retryChat resets the same row to PENDING_JOIN with the new city and request message", async () => {
+        await seekerRepository.retryChat("c1", { city: "Sambir", addedBy: 10n, requestChatId: 10n, requestMessageId: 7 });
+        expect(chatUpdate).toHaveBeenCalledWith({
+            where: { id: "c1" },
+            data: { city: "Sambir", addedBy: 10n, requestChatId: 10n, requestMessageId: 7, state: "PENDING_JOIN", stateDetail: null, active: true },
+        });
     });
 });

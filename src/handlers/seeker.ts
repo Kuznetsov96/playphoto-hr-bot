@@ -16,6 +16,8 @@ import {
     renderHitCollapsed,
     renderSettingsHome,
     SEEKER_CHAT_TEXTS,
+    queuedText,
+    queuedUntil,
     SEEKER_UNDO_MS,
     type CardView,
     type ChatRow,
@@ -51,7 +53,7 @@ export interface SeekerHandlerDeps {
     repo: Pick<
         SeekerRepository,
         | "getHitView" | "markHit" | "undoHit"
-        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChat"
+        | "listCities" | "setCityActive" | "listChats" | "setChatActive" | "moveChat" | "requestLeave" | "addChat" | "findExistingChat" | "retryChat"
         | "chatStats" | "getChat" | "contactedCount"
     >;
     cities: () => Promise<OurCity[]>;
@@ -230,10 +232,14 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         await ctx.reply(view.text, { parse_mode: "HTML", reply_markup: view.reply_markup });
     }
 
+    const findExisting = (parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>) =>
+        deps.repo.findExistingChat(parsed.kind === "public" ? { username: parsed.username } : { inviteHash: parsed.hash });
+
     /** Чат із цим ніком чи запрошенням уже доданий: нічого не створюємо, показуємо наявний. */
     async function duplicateView(parsed: Exclude<ReturnType<typeof parseChatLink>, { kind: "invalid" }>): Promise<CardView | null> {
-        const existing = await deps.repo.findExistingChat(parsed.kind === "public" ? { username: parsed.username } : { inviteHash: parsed.hash });
-        return existing ? renderDuplicateChat(toChatRow(existing, [])) : null;
+        const existing = await findExisting(parsed);
+        // Провалений чат не «вже доданий»: повторне додавання просто пробує ще раз.
+        return existing && existing.state !== "FAILED" ? renderDuplicateChat(toChatRow(existing, [])) : null;
     }
 
     const clearAwaiting = (ctx: MyContext) => {
@@ -256,9 +262,15 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         render: (v: CardView) => Promise<void>;
     }) {
         const { parsed, link } = opts;
-        const dup = await duplicateView(parsed);
-        if (dup) {
-            await opts.render(dup);
+        const existing = await findExisting(parsed);
+        if (existing && existing.state !== "FAILED") {
+            await opts.render(renderDuplicateChat(toChatRow(existing, [])));
+            return;
+        }
+        if (existing) {
+            await deps.repo.retryChat(existing.id, { city: opts.city, addedBy: BigInt(opts.addedBy), requestChatId: BigInt(opts.chatId), requestMessageId: opts.messageId });
+            await opts.render({ text: SEEKER_CHAT_TEXTS.joining, reply_markup: new InlineKeyboard() });
+            void watchJoin(existing.id, opts.render);
             return;
         }
         const chat = await deps.repo.addChat({
@@ -575,7 +587,10 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
                 const chat = await deps.repo.getChat(chatId);
                 if (!chat || chat.state !== "PENDING_JOIN") return;
             }
-            await render({ text: SEEKER_CHAT_TEXTS.stillJoining, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
+            const last = await deps.repo.getChat(chatId);
+            const queued = last?.state === "PENDING_JOIN" ? queuedUntil(last.stateDetail) : null;
+            const text = queued !== null ? queuedText.generic(queued, deps.now()) : SEEKER_CHAT_TEXTS.stillJoining;
+            await render({ text, reply_markup: new InlineKeyboard().text("To settings", "sk:home") });
         } catch (err) {
             logger.warn({ err, chatId }, "Seeker join watch failed");
         }

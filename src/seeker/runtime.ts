@@ -6,7 +6,7 @@ import type { IncomingChatMessage } from "./pipeline.js";
 import { DUPLICATE_CHAT_DETAIL, ReaderFatalError, ReaderFloodWait } from "./reader.js";
 import type { ChatInfo, JoinResult, ReaderPort } from "./reader.js";
 import type { ChatStatePatch, SeekerRepository } from "./repository.js";
-import { SEEKER_CHAT_TEXTS } from "./views.js";
+import { SEEKER_CHAT_TEXTS, queuedDetail, queuedText, queuedUntil } from "./views.js";
 
 const DAY_MS = 86_400_000;
 
@@ -53,6 +53,17 @@ export async function releaseLock(redis: SeekerRedis, holder: string): Promise<b
 /** Ключ зупинки прив'язаний до сесії: нова сесія — новий ключ, читач стартує знову. */
 export function haltKey(session: string): string {
     return "seeker:halted:" + createHash("sha256").update(session).digest("hex").slice(0, 16);
+}
+
+export const DEFAULT_MAX_JOINS_PER_DAY = 10;
+const MAX_JOINS_LIMIT = 20;
+
+/** SEEKER_MAX_JOINS_PER_DAY: ціле, обрізається до 1..20; відсутнє чи хибне — 10 (invalid: true лише для хибного). */
+export function parseMaxJoinsPerDay(raw: string | undefined): { value: number; invalid: boolean } {
+    const s = raw?.trim() ?? "";
+    if (!s) return { value: DEFAULT_MAX_JOINS_PER_DAY, invalid: false };
+    if (!/^-?\d+$/.test(s)) return { value: DEFAULT_MAX_JOINS_PER_DAY, invalid: true };
+    return { value: Math.min(MAX_JOINS_LIMIT, Math.max(1, Number(s))), invalid: false };
 }
 
 /** SEEKER_TG_API_ID — додатне ціле; інакше null (seeker-main зупиняється з логом). */
@@ -187,6 +198,50 @@ async function recordJoinResult(repo: ChatRepo, chat: SeekerChat, result: JoinRe
  * Вступ — не частіше раз на хвилину і не більше maxJoinsPerDay за ковзну добу; після FLOOD_WAIT — нічого до його кінця.
  * AWAITING_APPROVAL не чіпаємо: схвалення помічає createChatRouter.
  */
+/** Estimate changes smaller than this do not re-edit the message. */
+const QUEUE_REEDIT_MS = 10 * 60_000;
+
+/**
+ * When each queued join (in queue order) can first be attempted: not before FLOOD_WAIT ends, the 60 s gap,
+ * and a free slot in the rolling 24 h window (the N-th queued row takes the N-th freed slot).
+ */
+export function estimateJoinTimes(count: number, recent: number[], floodUntil: number | null, nowMs: number, max: number): number[] {
+    const times = [...recent].sort((a, b) => a - b);
+    const out: number[] = [];
+    for (let i = 0; i < count; i++) {
+        let t = Math.max(nowMs, floodUntil ?? 0, times.length ? times[times.length - 1]! + MIN_JOIN_GAP_MS : 0);
+        for (;;) {
+            const window = times.filter((s) => s > t - DAY_MS);
+            if (window.length < max) break;
+            t = window[window.length - max]! + DAY_MS;
+        }
+        out.push(t);
+        times.push(t);
+    }
+    return out;
+}
+
+/** Tells each queued person once (and again only if the estimate moves a lot) why the join is waiting. */
+async function announceQueue(
+    repo: ActionsRepo,
+    pending: SeekerChat[],
+    recent: number[],
+    floodUntil: number | null,
+    opts: { maxJoinsPerDay: number; now: () => Date; edit: Edit },
+): Promise<void> {
+    const nowMs = opts.now().getTime();
+    const rows = pending.filter((c) => c.state === "PENDING_JOIN");
+    const estimates = estimateJoinTimes(rows.length, recent, floodUntil, nowMs, opts.maxJoinsPerDay);
+    for (const [i, row] of rows.entries()) {
+        const until = estimates[i]!;
+        const known = queuedUntil(row.stateDetail);
+        if (known !== null && Math.abs(until - known) < QUEUE_REEDIT_MS) continue;
+        const flooded = floodUntil !== null && floodUntil > nowMs && recent.length < opts.maxJoinsPerDay;
+        await repo.setChatState(row.id, "PENDING_JOIN", { stateDetail: queuedDetail(until) });
+        await safeEdit(opts.edit, row.id, flooded ? queuedText.flood(until, nowMs) : queuedText.limit(opts.maxJoinsPerDay, until, nowMs));
+    }
+}
+
 export async function processChatActions(
     repo: ActionsRepo,
     reader: ReaderPort,
@@ -194,7 +249,11 @@ export async function processChatActions(
 ): Promise<void> {
     const nowMs = opts.now().getTime();
     const floodUntil = await opts.pacing.floodUntil();
-    if (floodUntil !== null && nowMs < floodUntil) return;
+    if (floodUntil !== null && nowMs < floodUntil) {
+        const waiting = await repo.pendingChatActions();
+        await announceQueue(repo, waiting, await opts.pacing.joinsSince(nowMs - DAY_MS), floodUntil, opts);
+        return;
+    }
 
     const pending = await repo.pendingChatActions();
 
@@ -231,7 +290,10 @@ export async function processChatActions(
     }
 
     const recent = await opts.pacing.joinsSince(nowMs - DAY_MS);
-    if (recent.length >= opts.maxJoinsPerDay) return;
+    if (recent.length >= opts.maxJoinsPerDay) {
+        await announceQueue(repo, pending, recent, floodUntil, opts);
+        return;
+    }
     if (recent.length && nowMs - Math.max(...recent) < MIN_JOIN_GAP_MS) return;
 
     // Рахуємо кожну спробу, навіть невдалу: для Telegram це все одно запит на вступ.

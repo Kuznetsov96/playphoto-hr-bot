@@ -53,6 +53,37 @@ const LEGACY_DUPLICATE_DETAIL = "Цей чат уже читаємо";
 export const isDuplicateFailure = (chat: { state: SeekerChatState; stateDetail: string | null }) =>
     chat.state === "FAILED" && (chat.stateDetail === DUPLICATE_CHAT_DETAIL || chat.stateDetail === LEGACY_DUPLICATE_DETAIL);
 
+/** Marker kept in stateDetail of a PENDING_JOIN row that cannot be attempted yet: `queued:<epoch ms>`. */
+const QUEUED_PREFIX = "queued:";
+export const queuedDetail = (untilMs: number) => `${QUEUED_PREFIX}${untilMs}`;
+export function queuedUntil(detail: string | null): number | null {
+    if (!detail?.startsWith(QUEUED_PREFIX)) return null;
+    const n = Number(detail.slice(QUEUED_PREFIX.length));
+    return Number.isFinite(n) ? n : null;
+}
+
+const kyivParts = (ms: number) => {
+    const p = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(new Date(ms));
+    const get = (t: string) => p.find((x) => x.type === t)!.value;
+    return { hm: `${get("hour") === "24" ? "00" : get("hour")}:${get("minute")}`, day: Date.UTC(Number(get("year")), Number(get("month")) - 1, Number(get("day"))), dm: `${get("day")}.${get("month")}` };
+};
+
+/** "17:21", "17:21 tomorrow" or "17:21 on 05.12" in Kyiv time, relative to now. */
+export function formatQueueTime(ms: number, nowMs: number): string {
+    const t = kyivParts(ms);
+    const days = Math.round((t.day - kyivParts(nowMs).day) / 86_400_000);
+    if (days <= 0) return t.hm;
+    return days === 1 ? `${t.hm} tomorrow` : `${t.hm} on ${t.dm}`;
+}
+
+export const queuedText = {
+    limit: (max: number, untilMs: number, nowMs: number) =>
+        `Queued — daily join limit reached (${max} per day). Will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    flood: (untilMs: number, nowMs: number) =>
+        `Queued — Telegram asked us to wait. Will try at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    generic: (untilMs: number, nowMs: number) => `Queued — will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+};
+
 /** Скільки секунд-вікно «Скасувати» живе після відмітки (мс). */
 export const SEEKER_UNDO_MS = 8000;
 
@@ -152,7 +183,7 @@ export function renderSettingsHome(cities: CityRow[], opts: { fromAdmin?: boolea
         kb.text(`${c.key} · ${state}${hint}`, `sk:city:${c.key}`).row();
     }
     kb.text("+ Add chat", "sk:add");
-    if (opts.fromAdmin) kb.row().text("← Admin", "admin_main_menu");
+    if (opts.fromAdmin) kb.row().text("← Admin", "admin_radar_back");
     const text = cities.length ? "<b>Talent Radar</b>" : "<b>Talent Radar</b>\n\nNo cities yet.";
     return { text, reply_markup: kb };
 }
@@ -166,8 +197,10 @@ function listSuffix(chat: ChatRow): string {
             return " · awaiting approval";
         case "FAILED":
             return " · failed";
-        case "PENDING_JOIN":
-            return " · joining…";
+        case "PENDING_JOIN": {
+            const q = queuedUntil(chat.stateDetail);
+            return q === null ? " · joining…" : ` · queued until ~${formatQueueTime(q, Date.now())}`;
+        }
         case "PENDING_LEAVE":
             return " · leaving…";
         case "LEFT":
@@ -194,8 +227,10 @@ function stateWords(chat: ChatRow): string {
     switch (chat.state) {
         case "JOINED":
             return chat.active ? "reading" : "paused";
-        case "PENDING_JOIN":
-            return "joining…";
+        case "PENDING_JOIN": {
+            const q = queuedUntil(chat.stateDetail);
+            return q === null ? "joining…" : `queued until ~${formatQueueTime(q, Date.now())}`;
+        }
         case "AWAITING_APPROVAL":
             return `waiting for admin approval${detail}`;
         case "FAILED":
