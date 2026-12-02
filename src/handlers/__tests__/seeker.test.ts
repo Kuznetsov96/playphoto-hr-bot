@@ -137,4 +137,19 @@ describe("seeker group buttons", () => {
         expect(next).toHaveBeenCalled();
         expect(ctx.answerCallbackQuery).not.toHaveBeenCalled();
     });
+
+    it("markHit throwing answers once with an alert", async () => {
+        const s = setup();
+        s.repo.markHit.mockRejectedValue(new Error("db down"));
+        const { ctx } = await s.press("sk:c:h1");
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledTimes(1);
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Не вийшло, спробуйте ще раз", show_alert: true });
+    });
+
+    it("getHitView throwing answers once", async () => {
+        const s = setup();
+        s.repo.getHitView.mockRejectedValue(new Error("db down"));
+        const { ctx } = await s.press("sk:u:h1");
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledTimes(1);
+    });
 });

@@ -55,13 +55,26 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
     composer.callbackQuery(/^sk:([crut]):([^:]+)$/, async (ctx, next) => {
         if (!deps.enabled()) return next();
         const chatId = deps.chatId();
-        const msg = ctx.callbackQuery.message;
-        if (!chatId || !msg || String(msg.chat.id) !== chatId) return next();
+        const maybeMsg = ctx.callbackQuery.message;
+        if (!chatId || !maybeMsg || String(maybeMsg.chat.id) !== chatId) return next();
+        const msg = maybeMsg;
 
         const action = ctx.match[1]!;
         const hitId = ctx.match[2]!;
         const from = ctx.callbackQuery.from;
-        const answer = (text?: string, alert = false) => ctx.answerCallbackQuery(text ? { text, show_alert: alert } : undefined);
+        let answered = false;
+        const answer = (text?: string, alert = false) => {
+            answered = true;
+            return ctx.answerCallbackQuery(text ? { text, show_alert: alert } : undefined);
+        };
+        try {
+            await handle();
+        } catch (err) {
+            logger.error({ event: "seeker.button.failed", action, hitId, err }, "Seeker button failed");
+            if (!answered) await ctx.answerCallbackQuery({ text: "Не вийшло, спробуйте ще раз", show_alert: true }).catch(() => {});
+        }
+
+        async function handle() {
 
         if (!(await deps.isMember(ctx.api, from.id))) {
             await answer("Ця кнопка для рекрутерів.", true);
@@ -140,6 +153,7 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         }
         await answer("Скасовано");
         await render(renderHitCard((await deps.repo.getHitView(hitId)) ?? { ...hit, status: "NEW" }));
+        }
     });
 
     return composer;
