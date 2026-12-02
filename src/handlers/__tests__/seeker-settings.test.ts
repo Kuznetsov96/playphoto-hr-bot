@@ -211,7 +211,8 @@ describe("seeker settings", () => {
         expect(p.ctx.reply.mock.calls[0]![0]).toContain("Пошук людей");
         const g = await s.send("/radar", { id: Number(GROUP), type: "supergroup" });
         const [text, extra] = g.ctx.reply.mock.calls[0]!;
-        expect(text).toBe("Налаштування пошуку");
+        expect(text).toContain("<code>https://t.me/pp_bot?start=source_radar</code>");
+        expect(extra.parse_mode).toBe("HTML");
         expect(JSON.stringify(extra.reply_markup)).toContain("https://t.me/pp_bot?start=radar_settings");
         expect(s.api.pinChatMessage).toHaveBeenCalledWith(Number(GROUP), 77, { disable_notification: true });
         s.api.pinChatMessage.mockRejectedValueOnce(new Error("no rights"));

@@ -58,7 +58,8 @@ describe("renderHitCard", () => {
         expect(c.text).toContain("Олена (@olena_k)");
         expect(c.text).toContain("Шукаю роботу на вихідні");
         expect(texts(c.reply_markup)).toEqual(expect.arrayContaining(["Профіль", "Повідомлення", "Написала", "Не підходить"]));
-        expect(cbs(c.reply_markup)).toEqual(expect.arrayContaining([`sk:c:${cuid}`, `sk:r:${cuid}`, `sk:t:${cuid}`]));
+        expect(cbs(c.reply_markup)).toEqual(expect.arrayContaining([`sk:c:${cuid}`, `sk:r:${cuid}`]));
+        expect(cbs(c.reply_markup).some((d) => d.startsWith("sk:t:"))).toBe(false);
         const profile = buttons(c.reply_markup).find((b) => b.text === "Профіль");
         expect(profile).toMatchObject({ url: "https://t.me/olena_k" });
     });

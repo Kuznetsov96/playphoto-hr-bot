@@ -119,8 +119,7 @@ export function renderHitCard(hit: SeekerHitView): CardView {
     else if (link) kb.url("Чат", link);
     if (profile && link) kb.url("Повідомлення", link);
     if (profile || link) kb.row();
-    kb.text("Написала", `sk:c:${hit.id}`).text("Не підходить", `sk:r:${hit.id}`).row();
-    kb.text("Посилання на анкету", `sk:t:${hit.id}`);
+    kb.text("Написала", `sk:c:${hit.id}`).text("Не підходить", `sk:r:${hit.id}`);
     return { text, reply_markup: kb };
 }
 
@@ -219,4 +218,14 @@ export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatI
 /** Посилання на анкету для людини: рекрутер пише своїми словами, переходи рахуються як джерело Radar. */
 export function renderCandidateLink(botUsername: string): string {
     return `https://t.me/${botUsername}?start=source_radar`;
+}
+
+/** Закріплене повідомлення групи: вхід у налаштування і одне посилання на анкету, яке копіюється дотиком. */
+export function renderGroupPin(botUsername: string): string {
+    return [
+        "<b>Пошук людей</b>",
+        "",
+        "Посилання на анкету — торкніться, щоб скопіювати, і вставте у своє повідомлення:",
+        `<code>${esc(renderCandidateLink(botUsername))}</code>`,
+    ].join("\n");
 }

@@ -9,7 +9,7 @@ import {
     renderCityPicker,
     renderCityScreen,
     renderDeleteConfirm,
-    renderCandidateLink,
+    renderGroupPin,
     renderHitCard,
     renderHitCollapsed,
     renderSettingsHome,
@@ -87,7 +87,7 @@ const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
     const composer = new Composer<MyContext>();
 
-    composer.callbackQuery(/^sk:([crut]):([^:]+)$/, async (ctx, next) => {
+    composer.callbackQuery(/^sk:([cru]):([^:]+)$/, async (ctx, next) => {
         if (!deps.enabled()) return next();
         const chatId = deps.chatId();
         const maybeMsg = ctx.callbackQuery.message;
@@ -131,20 +131,6 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         // Кнопка має належати саме картці цієї знахідки: чужа чи підроблена картка нічого не відмічає.
         if (!hit || (hit.groupMessageId !== null && hit.groupMessageId !== msg.message_id)) {
             await answer("Сповіщення не знайдено.", true);
-            return;
-        }
-
-        if (action === "t") {
-            const link = `<code>${esc(renderCandidateLink(ctx.me.username))}</code>`;
-            try {
-                await ctx.api.sendMessage(from.id, `Посилання на анкету (переходи рахуються як Talent Radar):\n\n${link}`, {
-                    parse_mode: "HTML",
-                    link_preview_options: { is_disabled: true },
-                });
-                await answer();
-            } catch {
-                await answer("Відкрийте бота в особистих, щоб отримати посилання", true);
-            }
             return;
         }
 
@@ -298,7 +284,11 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         if (!groupId || String(ctx.chat.id) !== groupId) return next();
         if (!(await deps.isMember(ctx.api, ctx.from.id))) return;
         const kb = new InlineKeyboard().url("Налаштування", `https://t.me/${ctx.me.username}?start=${SEEKER_SETTINGS_PAYLOAD}`);
-        const sent = await ctx.reply("Налаштування пошуку", { reply_markup: kb });
+        const sent = await ctx.reply(renderGroupPin(ctx.me.username), {
+            parse_mode: "HTML",
+            reply_markup: kb,
+            link_preview_options: { is_disabled: true },
+        });
         await ctx.api
             .pinChatMessage(ctx.chat.id, sent.message_id, { disable_notification: true })
             .catch((err) => logger.warn({ err, chatId: ctx.chat.id }, "Seeker settings pin failed"));
