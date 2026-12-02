@@ -134,3 +134,52 @@ describe('TRAINING_MINIAPP_BASE_URL', () => {
     }
   });
 });
+
+describe('seeker (Talent Radar) flag', () => {
+  const load = async (env: Record<string, string | undefined>) => {
+    const previous = { ...process.env };
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    vi.resetModules();
+    try {
+      return await import('../config.js');
+    } finally {
+      process.env = previous;
+      vi.resetModules();
+    }
+  };
+
+  it('is off by default', async () => {
+    const config = await load({ AWS_SEEKER_ENABLED: undefined });
+    expect(config.SEEKER_ENABLED).toBe(false);
+  });
+
+  it('treats an empty string as false', async () => {
+    const config = await load({ AWS_SEEKER_ENABLED: '' });
+    expect(config.SEEKER_ENABLED).toBe(false);
+  });
+
+  it('reads AWS_SEEKER_ENABLED=true', async () => {
+    const config = await load({ AWS_SEEKER_ENABLED: 'true' });
+    expect(config.SEEKER_ENABLED).toBe(true);
+  });
+
+  it('does not throw on load without the reader session', async () => {
+    const config = await load({
+      AWS_SEEKER_ENABLED: 'true',
+      SEEKER_TG_SESSION: undefined,
+      SEEKER_TG_API_ID: '',
+      SEEKER_CHAT_ID: '',
+    });
+    expect(config.SEEKER_CONFIG.tgSession).toBeUndefined();
+    expect(config.SEEKER_CONFIG.bedrockModel).toBe('eu.anthropic.claude-haiku-4-5-20251001-v1:0');
+    expect(config.SEEKER_CONFIG.bedrockRegion).toBe('eu-north-1');
+  });
+
+  it('does not throw on a malformed SEEKER_TG_API_ID (checked in seeker-main)', async () => {
+    const config = await load({ AWS_SEEKER_ENABLED: 'true', SEEKER_TG_API_ID: 'abc' });
+    expect(config.SEEKER_CONFIG.tgApiId).toBe('abc');
+  });
+});

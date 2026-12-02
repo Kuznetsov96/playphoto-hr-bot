@@ -52,6 +52,8 @@ const requirements = [
         content.deploy,
         "set_env AWS_PARCELS_CANONICAL_READ_ENABLED"
     ],
+    ["mode script removes seeker on standby", content.mode, '"${live[@]}" rm -f seeker'],
+    ["mode script asserts no seeker remains", content.mode, 'if ! remaining="$("${live[@]}" ps -q seeker)"'],
     ["validate checks live command", content.validate, 'expected_command="start:live"'],
     ["validate checks the shadow flag", content.validate, "actual_shadow_flag"],
     ["validate checks the canonical flag", content.validate, "actual_canonical_flag"],
@@ -61,6 +63,20 @@ const requirements = [
 for (const [description, value, expected] of requirements) {
     if (!value.includes(expected)) {
         throw new Error(`Production deploy contract failed: ${description}`);
+    }
+}
+
+// Standby and rollback free the shared Telegram session before the standby bot starts.
+{
+    const standbyUp = '"${base[@]}" up -d --no-deps --force-recreate bot';
+    const standbyBranch = content.mode.slice(content.mode.indexOf('if [[ "$MODE" == "standby" ]]'));
+    const rollbackBody = content.mode.slice(content.mode.indexOf("rollback() {"));
+    for (const [where, body] of [["standby", standbyBranch], ["rollback", rollbackBody]]) {
+        const removeAt = body.indexOf("remove_seeker");
+        const upAt = body.indexOf(standbyUp);
+        if (removeAt < 0 || upAt < 0 || removeAt > upAt) {
+            throw new Error(`Production deploy contract failed: ${where} removes seeker before starting the standby bot`);
+        }
     }
 }
 
