@@ -4,7 +4,7 @@ import prisma from "../db/core.js";
 import { formatCityUk } from "../utils/location-label.js";
 
 /** Знахідка + дані, потрібні для повідомлення в групі. */
-export type SeekerHitView = SeekerHit & { chatTitle: string | null; chatUsername: string | null; cityUk: string };
+export type SeekerHitView = SeekerHit & { chatTitle: string | null; chatUsername: string | null; chatTgId: bigint | null; cityUk: string };
 
 export interface NewHit {
     chatId: string;
@@ -61,10 +61,10 @@ export interface SeekerRepository {
 
 async function toView(hit: SeekerHit): Promise<SeekerHitView> {
     const [chat, loc] = await Promise.all([
-        prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true } }),
+        prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true, tgChatId: true } }),
         prisma.location.findFirst({ where: { city: hit.city, cityUk: { not: null } }, select: { cityUk: true } }),
     ]);
-    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, cityUk: formatCityUk(hit.city, loc?.cityUk) };
+    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, chatTgId: chat?.tgChatId ?? null, cityUk: formatCityUk(hit.city, loc?.cityUk) };
 }
 
 export const seekerRepository: SeekerRepository = {

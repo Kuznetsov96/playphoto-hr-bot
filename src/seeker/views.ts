@@ -1,0 +1,191 @@
+import { InlineKeyboard } from "grammy";
+import type { SeekerChatState } from "@prisma/client";
+import { TELEGRAM_MESSAGE_LIMIT } from "../constants/telegram-limits.js";
+import { ukPlural } from "../utils/uk-plural.js";
+import type { OurCity } from "./classifier.js";
+import { messageUrl, profileUrl } from "./links.js";
+import type { SeekerHitView } from "./repository.js";
+
+export interface CardView {
+    text: string;
+    reply_markup: InlineKeyboard;
+}
+
+export interface CityRow {
+    key: string;
+    uk: string;
+    active: boolean;
+    chatCount: number;
+}
+
+export interface ChatRow {
+    id: string;
+    title: string | null;
+    username: string | null;
+    city: string;
+    cityUk: string;
+    active: boolean;
+    state: SeekerChatState;
+    stateDetail: string | null;
+}
+
+/** Скільки секунд-вікно «Скасувати» живе після відмітки (мс). */
+export const SEEKER_UNDO_MS = 8000;
+
+const ELLIPSIS = "…";
+
+function esc(text: string): string {
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function chatLabel(chat: { title: string | null; username: string | null }): string {
+    return chat.title ?? (chat.username ? `@${chat.username}` : "Чат без назви");
+}
+
+function authorName(hit: SeekerHitView): string {
+    return hit.authorName?.trim() || "Без імені";
+}
+
+function kyivTime(date: Date | null): string {
+    if (!date) return "";
+    return new Intl.DateTimeFormat("uk-UA", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Europe/Kyiv" }).format(date);
+}
+
+/** Текст цілком; якщо не влазить у ліміт Telegram — обрізається разом із шапкою. */
+function fitMessage(head: string, quoted: string | null): string {
+    const build = (body: string | null, cut = false) => head + (body === null ? "" : `\n«${esc(body)}${cut ? "" : "»"}`);
+    if (quoted === null) return build(null);
+    let full = build(quoted);
+    if (full.length <= TELEGRAM_MESSAGE_LIMIT) return full;
+    let lo = 0;
+    let hi = quoted.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (build(quoted.slice(0, mid).trimEnd() + ELLIPSIS, true).length <= TELEGRAM_MESSAGE_LIMIT) lo = mid;
+        else hi = mid - 1;
+    }
+    return build(quoted.slice(0, lo).trimEnd() + ELLIPSIS, true);
+}
+
+export function renderHitCard(hit: SeekerHitView): CardView {
+    const nick = hit.authorUsername;
+    const lines = [`🔎 ${esc(hit.cityUk)} · «${esc(chatLabel({ title: hit.chatTitle, username: hit.chatUsername }))}»`];
+    lines.push(nick ? `${esc(authorName(hit))} (@${esc(nick)})` : `${esc(authorName(hit))} · без ніка — написати можна через чат`);
+
+    const marks: string[] = [];
+    if (hit.verdict === "UNCHECKED") marks.push("не перевірено");
+    if (hit.authorStatus === "CANDIDATE") marks.push("вже є в анкетах");
+    if (hit.authorStatus === "FORMER_STAFF" && hit.formerStaffNote) marks.push(esc(hit.formerStaffNote));
+    if (marks.length) lines.push(marks.join(" · "));
+
+    if (hit.repeatChatTitles.length) lines.push(`Також писала в: ${hit.repeatChatTitles.map(esc).join(", ")}`);
+    const text = fitMessage(lines.join("\n"), hit.text);
+
+    const kb = new InlineKeyboard();
+    const link = hit.chatTgId !== null ? messageUrl(hit.chatUsername, hit.chatTgId, hit.tgMessageId) : null;
+    const profile = profileUrl(nick);
+    if (profile) kb.url("Профіль", profile);
+    else if (link) kb.url("Чат", link);
+    if (profile && link) kb.url("Повідомлення", link);
+    if (profile || link) kb.row();
+    kb.text("Написала", `sk:c:${hit.id}`).text("Не підходить", `sk:r:${hit.id}`).row();
+    kb.text("Текст для неї", `sk:t:${hit.id}`);
+    return { text, reply_markup: kb };
+}
+
+export function renderHitCollapsed(hit: SeekerHitView, withUndo: boolean): CardView {
+    const who = esc(hit.handledByName ?? "");
+    const time = kyivTime(hit.handledAt);
+    const name = esc(authorName(hit));
+    const text =
+        hit.status === "REJECTED"
+            ? `✕ ${name} · не підходить · ${who}, ${time}`
+            : `✓ ${name} · написала ${who}, ${time}`;
+    const kb = new InlineKeyboard();
+    if (withUndo) kb.text("Скасувати", `sk:u:${hit.id}`);
+    return { text, reply_markup: kb };
+}
+
+const chatsWord = (n: number) => `${n} ${ukPlural(n, { one: "чат", few: "чати", many: "чатів" })}`;
+
+export function renderSettingsHome(cities: CityRow[]): CardView {
+    const kb = new InlineKeyboard();
+    for (const c of cities) {
+        const state = c.active ? "шукаємо" : "на паузі";
+        const hint = c.chatCount === 0 ? " · додайте чат" : "";
+        kb.text(`${c.uk} · ${state}${hint}`, `sk:city:${c.key}`).row();
+    }
+    kb.text("+ Додати чат", "sk:add");
+    const text = cities.length ? "<b>Пошук людей</b>" : "<b>Пошук людей</b>\n\nМіст поки немає.";
+    return { text, reply_markup: kb };
+}
+
+export function renderCityScreen(city: CityRow, chats: ChatRow[]): CardView {
+    const state = city.active ? "Шукаємо" : "На паузі";
+    const lines = [`<b>${esc(city.uk)}</b>`, `${state} · ${chatsWord(city.chatCount)}`];
+    if (city.chatCount === 0) lines.push("", "Додайте чат, щоб почати шукати.");
+    const kb = new InlineKeyboard();
+    kb.text(city.active ? "Призупинити" : "Відновити", `sk:ct:${city.key}`).row();
+    for (const ch of chats) {
+        kb.text(`${chatLabel(ch)}${ch.active ? "" : " · пауза"}`, `sk:chat:${ch.id}`).row();
+    }
+    kb.text("← Назад", "sk:home");
+    return { text: lines.join("\n"), reply_markup: kb };
+}
+
+function stateWords(chat: ChatRow): string {
+    const detail = chat.stateDetail ? ` (${esc(chat.stateDetail)})` : "";
+    switch (chat.state) {
+        case "JOINED":
+            return chat.active ? "читаємо" : "на паузі";
+        case "PENDING_JOIN":
+            return "вступаємо…";
+        case "AWAITING_APPROVAL":
+            return `чекаємо схвалення адміна${detail}`;
+        case "FAILED":
+            return `не вдалося вступити${detail}`;
+        case "PENDING_LEAVE":
+            return "виходимо з чату…";
+        case "LEFT":
+            return "вийшли з чату";
+    }
+}
+
+export function renderChatScreen(chat: ChatRow, stats: { hits7d: number; contacted7d: number }): CardView {
+    const lines = [
+        `<b>${esc(chatLabel(chat))}</b>`,
+        `Місто: ${esc(chat.cityUk)}`,
+        `Стан: ${stateWords(chat)}`,
+        "",
+        `За 7 днів: ${stats.hits7d} ${ukPlural(stats.hits7d, { one: "сповіщення", few: "сповіщення", many: "сповіщень" })}, відмічено «Написала» — ${stats.contacted7d}`,
+    ];
+    const kb = new InlineKeyboard()
+        .text(chat.active ? "Призупинити" : "Відновити", `sk:cht:${chat.id}`)
+        .row()
+        .text("Перенести в інше місто", `sk:mv:${chat.id}`)
+        .row()
+        .text("Видалити", `sk:del:${chat.id}`)
+        .row()
+        .text("← Назад", `sk:city:${chat.city}`);
+    return { text: lines.join("\n"), reply_markup: kb };
+}
+
+export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatId: string }): CardView {
+    const kb = new InlineKeyboard();
+    for (const c of cities) {
+        kb.text(c.uk, purpose === "add" ? `sk:addc:${c.key}` : `sk:mvto:${purpose.moveChatId}:${c.key}`).row();
+    }
+    kb.text("← Назад", purpose === "add" ? "sk:home" : `sk:chat:${purpose.moveChatId}`);
+    const text = purpose === "add" ? "<b>У якому місті цей чат?</b>" : "<b>У яке місто перенести чат?</b>";
+    return { text, reply_markup: kb };
+}
+
+/** Перше повідомлення людині, на «ви» (незнайома). Показується власнику на погодження. */
+export function renderFirstMessageText(botUsername: string): string {
+    return [
+        "Доброго дня! Я з PlayPhoto: ми робимо фото дітей у зонах розважальних центрів і зараз збираємо команду.",
+        "Побачила, що ви шукаєте роботу. Якщо цікаво, заповніть, будь ласка, коротку анкету, це кілька хвилин:",
+        `https://t.me/${botUsername}?start=radar`,
+        "Після цього ми напишемо вам і розкажемо про зміни.",
+    ].join("\n");
+}
