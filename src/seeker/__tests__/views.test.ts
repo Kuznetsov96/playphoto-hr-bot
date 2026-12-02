@@ -6,7 +6,7 @@ import {
     renderChatScreen,
     renderCityPicker,
     renderCityScreen,
-    renderFirstMessageText,
+    renderCandidateLink,
     renderHitCard,
     renderHitCollapsed,
     renderSettingsHome,
@@ -204,10 +204,8 @@ describe("налаштування", () => {
     });
 });
 
-describe("renderFirstMessageText", () => {
-    it("містить посилання на анкету і PlayPhoto", () => {
-        const t = renderFirstMessageText("playphoto_hr_bot");
-        expect(t).toContain("https://t.me/playphoto_hr_bot?start=source_radar");
-        expect(t).toContain("PlayPhoto");
+describe("renderCandidateLink", () => {
+    it("веде в анкету з джерелом Radar", () => {
+        expect(renderCandidateLink("playphoto_hr_bot")).toBe("https://t.me/playphoto_hr_bot?start=source_radar");
     });
 });

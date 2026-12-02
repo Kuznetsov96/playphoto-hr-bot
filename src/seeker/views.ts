@@ -120,7 +120,7 @@ export function renderHitCard(hit: SeekerHitView): CardView {
     if (profile && link) kb.url("Повідомлення", link);
     if (profile || link) kb.row();
     kb.text("Написала", `sk:c:${hit.id}`).text("Не підходить", `sk:r:${hit.id}`).row();
-    kb.text("Текст для неї", `sk:t:${hit.id}`);
+    kb.text("Посилання на анкету", `sk:t:${hit.id}`);
     return { text, reply_markup: kb };
 }
 
@@ -216,12 +216,7 @@ export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatI
     return { text, reply_markup: kb };
 }
 
-/** Перше повідомлення людині, на «ви» (незнайома). Показується власнику на погодження. */
-export function renderFirstMessageText(botUsername: string): string {
-    return [
-        "Доброго дня! Я з PlayPhoto: ми робимо фото дітей у зонах розважальних центрів і зараз збираємо команду.",
-        "Побачила, що ви шукаєте роботу. Якщо цікаво, заповніть, будь ласка, коротку анкету, це кілька хвилин:",
-        `https://t.me/${botUsername}?start=source_radar`,
-        "Після цього ми напишемо вам і розкажемо про зміни.",
-    ].join("\n");
+/** Посилання на анкету для людини: рекрутер пише своїми словами, переходи рахуються як джерело Radar. */
+export function renderCandidateLink(botUsername: string): string {
+    return `https://t.me/${botUsername}?start=source_radar`;
 }

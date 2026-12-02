@@ -78,9 +78,9 @@ async function main(): Promise<void> {
         });
         console.log('\n' + client.session.save());
         console.log(
-            'Додайте в AWS Secrets Manager (секрет виконання бота, поле dockerEnv) рядок SEEKER_TG_SESSION=<рядок вище>, ' +
+            'Додайте в секрет репозиторію бота на GitHub DOCKER_ENV рядок SEEKER_TG_SESSION=<рядок вище>, ' +
                 'а також SEEKER_TG_API_ID, SEEKER_TG_API_HASH і SEEKER_CHAT_ID. ' +
-                'Файл /opt/playphoto-bot/.env не правте: його перезбирають із dockerEnv на кожному викаті. Сесію не пересилайте в чати.',
+                'Викат переносить DOCKER_ENV у AWS Secrets Manager і на сервер; правити Secrets Manager чи /opt/playphoto-bot/.env руками марно — наступний викат перезапише. Сесію не пересилайте в чати.',
         );
     } finally {
         rl.close();

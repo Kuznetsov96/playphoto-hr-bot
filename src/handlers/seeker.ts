@@ -9,7 +9,7 @@ import {
     renderCityPicker,
     renderCityScreen,
     renderDeleteConfirm,
-    renderFirstMessageText,
+    renderCandidateLink,
     renderHitCard,
     renderHitCollapsed,
     renderSettingsHome,
@@ -135,15 +135,15 @@ export function createSeekerHandlers(deps: SeekerHandlerDeps = defaultDeps) {
         }
 
         if (action === "t") {
-            const text = `<code>${esc(renderFirstMessageText(ctx.me.username))}</code>`;
+            const link = `<code>${esc(renderCandidateLink(ctx.me.username))}</code>`;
             try {
-                await ctx.api.sendMessage(from.id, `Текст для першого повідомлення:\n\n${text}`, {
+                await ctx.api.sendMessage(from.id, `Посилання на анкету (переходи рахуються як Talent Radar):\n\n${link}`, {
                     parse_mode: "HTML",
                     link_preview_options: { is_disabled: true },
                 });
                 await answer();
             } catch {
-                await answer("Відкрийте бота в особистих, щоб отримати текст", true);
+                await answer("Відкрийте бота в особистих, щоб отримати посилання", true);
             }
             return;
         }
