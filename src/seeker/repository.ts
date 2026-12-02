@@ -94,7 +94,11 @@ export const seekerRepository: SeekerRepository = {
     },
 
     async addRepeat(hitId, chatTitle) {
-        await prisma.seekerHit.update({ where: { id: hitId }, data: { repeatChatTitles: { push: chatTitle } } });
+        // Назву того самого чату двічі не додаємо.
+        await prisma.seekerHit.updateMany({
+            where: { id: hitId, NOT: { repeatChatTitles: { has: chatTitle } } },
+            data: { repeatChatTitles: { push: chatTitle } },
+        });
     },
 
     async setGroupMessageId(hitId, messageId) {
@@ -151,11 +155,11 @@ export const seekerRepository: SeekerRepository = {
         await prisma.seekerChat.update({ where: { id: chatId }, data: { state, ...patch } });
     },
 
-    // Прибираємо персональні дані; сам рядок лишається для лічильників.
+    // Прибираємо персональні дані (текст і автор); сам рядок лишається для лічильників.
     async purgeOlderThan(date) {
         const r = await prisma.seekerHit.updateMany({
             where: { createdAt: { lt: date }, purgedAt: null },
-            data: { text: null, authorName: null, authorUsername: null, purgedAt: new Date() },
+            data: { text: null, authorTgId: null, authorName: null, authorUsername: null, purgedAt: new Date() },
         });
         return r.count;
     },

@@ -115,10 +115,17 @@ describe("handleIncoming", () => {
 
     it("same chat+message twice notifies once", async () => {
         expect(await handleIncoming(msg(), h.deps)).toBe("notified");
-        // другий раз: автор вже має знахідку, але та сама пара чат+повідомлення — дубль
-        h.repo.recentHitByAuthor.mockResolvedValue(null);
         expect(await handleIncoming(msg(), h.deps)).toBe("duplicate");
         expect(h.deps.notifier.send).toHaveBeenCalledTimes(1);
+        expect(h.repo.addRepeat).not.toHaveBeenCalled();
+        expect(h.deps.notifier.appendRepeat).not.toHaveBeenCalled();
+    });
+
+    it("second message in the same chat does not duplicate the title", async () => {
+        await handleIncoming(msg({ messageId: 10 }), h.deps);
+        expect(await handleIncoming(msg({ messageId: 11 }), h.deps)).toBe("repeat");
+        expect(h.repo.addRepeat).not.toHaveBeenCalled();
+        expect(h.deps.notifier.appendRepeat).not.toHaveBeenCalled();
     });
 
     it("same author within 14 days appends repeat", async () => {

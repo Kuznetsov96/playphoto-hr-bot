@@ -53,8 +53,13 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
 
     const earlier = await d.repo.recentHitByAuthor(m.authorTgId, new Date(d.now().getTime() - REPEAT_WINDOW_MS));
     if (earlier) {
-        await d.repo.addRepeat(earlier.id, m.chatTitle);
-        await d.notifier.appendRepeat({ ...earlier, repeatChatTitles: [...earlier.repeatChatTitles, m.chatTitle] });
+        // Те саме повідомлення доставлено вдруге — нічого не пишемо й не сповіщаємо.
+        if (earlier.chatId === chat.id && earlier.tgMessageId === m.messageId) return "duplicate";
+        const known = earlier.chatTitle === m.chatTitle || earlier.repeatChatTitles.includes(m.chatTitle);
+        if (!known) {
+            await d.repo.addRepeat(earlier.id, m.chatTitle);
+            await d.notifier.appendRepeat({ ...earlier, repeatChatTitles: [...earlier.repeatChatTitles, m.chatTitle] });
+        }
         return "repeat";
     }
 
