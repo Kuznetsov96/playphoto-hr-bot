@@ -2,6 +2,7 @@
 import readline from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { TelegramClient } from 'telegram';
+import { LogLevel } from 'telegram/extensions/Logger.js';
 import { StringSession } from 'telegram/sessions/index.js';
 
 const USAGE = `Використання: npx tsx scripts/seeker-login.ts
@@ -13,6 +14,17 @@ const USAGE = `Використання: npx tsx scripts/seeker-login.ts
 Нічого не пише на диск і не надсилає повідомлень.
 
   -h, --help   показати цю довідку`;
+
+/** Помилки, після яких повтор лише знову шле SendCode (і наближає бан): вхід зупиняється. */
+const STOP_CODES = new Set(['API_ID_INVALID', 'PHONE_NUMBER_INVALID', 'PHONE_NUMBER_BANNED', 'PHONE_NUMBER_FLOOD']);
+
+function shouldStop(err: Error): boolean {
+    const e = err as Error & { errorMessage?: unknown; seconds?: unknown };
+    const code = typeof e.errorMessage === 'string' ? e.errorMessage : '';
+    if (STOP_CODES.has(code) || code.startsWith('FLOOD_WAIT') || code.startsWith('FLOOD')) return true;
+    if (typeof e.seconds === 'number') return true; // FloodWaitError GramJS
+    return [...STOP_CODES].some((c) => err.message.includes(c)) || /FLOOD_WAIT|A wait of \d+ seconds/.test(err.message);
+}
 
 async function main(): Promise<void> {
     const args = process.argv.slice(2);
@@ -49,6 +61,7 @@ async function main(): Promise<void> {
     }
 
     const client = new TelegramClient(new StringSession(''), apiId, apiHash, { connectionRetries: 3 });
+    client.setLogLevel(LogLevel.ERROR);
     try {
         await client.start({
             phoneNumber: async () => (await ask('Номер телефону (+380...): ')).trim(),
@@ -56,11 +69,19 @@ async function main(): Promise<void> {
             password: async () => askHidden('Пароль 2FA (не відображається): '),
             onError: async (err) => {
                 console.error('Помилка входу:', err.message);
+                if (shouldStop(err)) {
+                    console.error('Вхід зупинено: повтор зараз не допоможе. Перевірте api_id/номер або зачекайте й запустіть знову.');
+                    return true;
+                }
                 return false;
             },
         });
         console.log('\n' + client.session.save());
-        console.log('Вставте в /opt/playphoto-bot/.env як SEEKER_TG_SESSION; не пересилайте в чати');
+        console.log(
+            'Додайте в AWS Secrets Manager (секрет виконання бота, поле dockerEnv) рядок SEEKER_TG_SESSION=<рядок вище>, ' +
+                'а також SEEKER_TG_API_ID, SEEKER_TG_API_HASH і SEEKER_CHAT_ID. ' +
+                'Файл /opt/playphoto-bot/.env не правте: його перезбирають із dockerEnv на кожному викаті. Сесію не пересилайте в чати.',
+        );
     } finally {
         rl.close();
         await client.disconnect();

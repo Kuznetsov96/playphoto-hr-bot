@@ -267,7 +267,7 @@ GramJS: `TelegramClient` + `StringSession`, `connectionRetries` по умолч�
 
 **Files:** Create `scripts/seeker-login.ts`
 
-- [ ] **Step 1:** Скрипт: спрашивает в терминале `api_id`, `api_hash`, номер, код, пароль 2FA (через `client.start` GramJS с `input` из `node:readline`), печатает строку сессии и подсказку: «Вставте в /opt/playphoto-bot/.env як SEEKER_TG_SESSION; не пересилайте в чати». Ничего не пишет на диск.
+- [ ] **Step 1:** Скрипт: спрашивает в терминале `api_id`, `api_hash`, номер, код, пароль 2FA (через `client.start` GramJS с `input` из `node:readline`), печатает строку сессии и подсказку (укр.): добавить `SEEKER_TG_SESSION` (и `SEEKER_TG_API_ID`, `SEEKER_TG_API_HASH`, `SEEKER_CHAT_ID`) в поле `dockerEnv` runtime-секрета в AWS Secrets Manager, `/opt/playphoto-bot/.env` не править (пересобирается из `dockerEnv` на каждом выкате), сессию не пересылать в чаты. Ничего не пишет на диск. `onError` останавливает вход на `API_ID_INVALID`, `PHONE_NUMBER_INVALID`, `PHONE_NUMBER_BANNED`, `PHONE_NUMBER_FLOOD`, `FLOOD_WAIT*`; логгер GramJS — только ошибки.
 - [ ] **Step 2:** `npx tsx scripts/seeker-login.ts --help` печатает использование и выходит с 0 без подключения.
 - [ ] **Step 3:** Commit `feat(seeker): скрипт входу читача`.
 
@@ -286,7 +286,7 @@ GramJS: `TelegramClient` + `StringSession`, `connectionRetries` по умолч�
 **Files:** нет.
 
 - [ ] **Step 1:** Владелец: `api_id/api_hash` с my.telegram.org, группа Talent Radar (аватар `~/PlayPhoto/Brand/talent-radar-avatar/radar-a.png`), рекрутер и бот-админ. Узнать `SEEKER_CHAT_ID`.
-- [ ] **Step 2:** `npx tsx scripts/seeker-login.ts` на машине владельца → строку сессии и ключи вписать в `/opt/playphoto-bot/.env` через SSM (`sudo`), вместе с `SEEKER_CHAT_ID`.
+- [ ] **Step 2:** `npx tsx scripts/seeker-login.ts` на машине владельца → строку сессии и ключи вписать в AWS Secrets Manager: поле `dockerEnv` runtime-секрета бота (`RUNTIME_SECRET_ID`), ключи `SEEKER_TG_SESSION`, `SEEKER_TG_API_ID`, `SEEKER_TG_API_HASH`, `SEEKER_CHAT_ID`. `/opt/playphoto-bot/.env` руками не править — он пересобирается из `dockerEnv` на каждом выкате.
 - [ ] **Step 3:** Выкат с `AWS_SEEKER_ENABLED=true`; `sudo docker logs playphoto-bot-seeker-1` → `seeker.ready`.
 - [ ] **Step 4:** Добавить 1–2 чата одного города, неделю смотреть; затем доля «Не підходить» среди отмеченных — владельцу.
 
