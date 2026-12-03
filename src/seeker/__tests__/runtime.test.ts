@@ -5,11 +5,11 @@ import type { ChatInfo, HistoryResult, InspectResult, JoinResult, JoinTarget, Me
 
 vi.mock("../../db/core.js", () => ({ default: {} }));
 
-const { ReaderFatalError, ReaderFloodWait, ReaderRestricted } = await import("../reader.js");
+const { ReaderFatalError, ReaderFloodWait, ReaderRestricted, ReaderTimeout } = await import("../reader.js");
 const {
     acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
     createChatRouter, createCheckLimiter, catchUpChats, createCatchUpScheduler, mergeCursors, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, parseMaxJoinsPerDay,
-    fetchSince, pollChat, pollableChats, parsePollPerHour, createDeliveredIds,
+    fetchSince, pollChat, pollableChats, parsePollPerHour, createDeliveredIds, createPollCursors,
 } = await import("../runtime.js");
 const { createHistoryGate: makeGate } = await import("../history-gate.js");
 /** Межа зі своїм годинником: пауза між запитами посуває лише його (годинник тесту стоїть). */
@@ -1171,6 +1171,43 @@ describe("polling: paging, dedupe, flood", () => {
         });
         expect(res).toMatchObject({ kind: "ok", missed: 0, fetched: 0, cursor: 5 });
         expect(rows[0]!.lastSeenMessageId).toBe(5);
+    });
+
+    it("a timed-out GetHistory releases the gate and the chat lock; the pass fails without moving cursors", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 })];
+        const gate = createHistoryGate(60, () => NOW);
+        const locks = new Set<string>();
+        const reader = { history: vi.fn(async (): Promise<HistoryResult> => { throw new ReaderTimeout("messages.GetHistory"); }) };
+        const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+            feed: async () => "missed", onRemoved: async () => {}, now, stopped: () => false, pacing: createJoinPacing(new FakeRedis()), gate, locks, cursor: 10,
+        });
+        expect(res).toEqual({ kind: "failed" });
+        expect(locks.size).toBe(0);
+        expect(rows[0]!.lastSeenMessageId).toBe(10);
+        // Межа вільна: наступний прохід іде одразу.
+        expect(await gate.exclusive(async (take) => take())).toBe(true);
+        const r = await catchUpChats(makeRepo(rows) as never, reader, {
+            feed: async () => {}, onRemoved: async () => {}, now, sleep: async () => {}, stopped: () => false, pacing: createJoinPacing(new FakeRedis()), gate, locks,
+        });
+        expect([...r.leftover]).toEqual([["-1001", 10]]);
+        expect(locks.size).toBe(0);
+        expect(await gate.exclusive(async (take) => take())).toBe(true);
+    });
+
+    it("poll cursor of a chat joined mid-session: taken before live messages moved lastSeen; only forward after a pass", () => {
+        const c = createPollCursors();
+        c.seed("old", 50);
+        c.seed("old", 70); // уже є — база не перезаписує
+        expect(c.cursorFor("old", 999)).toBe(50);
+        // Щойно вступили: перше живе повідомлення 120, до нього lastSeen не було — опитування почне з найновішої сторінки.
+        c.beforeLive("new", null);
+        c.beforeLive("new", 120);
+        expect(c.cursorFor("new", 125)).toBeNull();
+        c.advance("new", 130);
+        c.advance("new", 100);
+        expect(c.cursorFor("new", 125)).toBe(130);
+        // Курсора немає зовсім — з бази.
+        expect(c.cursorFor("unseen", 7)).toBe(7);
     });
 
     it("delivered ids: bounded to 1000 per chat and 13 h", () => {

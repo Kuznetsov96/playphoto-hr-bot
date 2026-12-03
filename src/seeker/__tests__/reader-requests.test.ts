@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { Api, TelegramClient, helpers } = await import("telegram");
 const { RPCMessageToError } = await import("telegram/errors/index.js");
-const { createGramJsReader, ReaderRestricted } = await import("../reader.js");
+const { createGramJsReader, ReaderRestricted, ReaderTimeout } = await import("../reader.js");
 
 const big = (v: string) => helpers.returnBigInt(v);
 const rpc = (code: number, message: string, req: unknown) => RPCMessageToError(new Api.RpcError({ errorCode: code, errorMessage: message }), req as never);
@@ -18,7 +18,7 @@ function channel(over: Partial<ConstructorParameters<typeof Api.Channel>[0]> = {
 
 type Handler = (req: { className: string } & Record<string, unknown>) => unknown;
 
-function withTelegram(handle: Handler) {
+function withTelegram(handle: Handler, requestTimeoutMs?: number) {
     const calls: string[] = [];
     const requests: Record<string, unknown>[] = [];
     vi.spyOn(TelegramClient.prototype, "invoke").mockImplementation(async function (req: unknown) {
@@ -29,7 +29,7 @@ function withTelegram(handle: Handler) {
         if (out instanceof Error) throw out;
         return out as never;
     });
-    const reader = createGramJsReader({ apiId: 1, apiHash: "x", session: "" });
+    const reader = createGramJsReader({ apiId: 1, apiHash: "x", session: "", ...(requestTimeoutMs ? { requestTimeoutMs } : {}) });
     return { reader, calls, requests };
 }
 
@@ -134,6 +134,23 @@ describe("memberState and history", () => {
         const req = t.requests.find((r) => r.className === "messages.GetHistory") as Record<string, unknown>;
         expect(req).toMatchObject({ minId: 120, limit: 100, offsetId: 0, maxId: 0, addOffset: 0 });
         expect(t.calls.some((c) => /Read/.test(c))).toBe(false);
+    });
+
+    it("a GetHistory that never answers is rejected with a non-fatal ReaderTimeout", async () => {
+        const t = withTelegram((r) => {
+            if (r.className === "channels.GetChannels") return new Api.messages.Chats({ chats: [channel()] });
+            if (r.className === "messages.GetHistory") return new Promise(() => {});
+            throw new Error(`unexpected ${r.className}`);
+        }, 30);
+        const err = await t.reader.history(-100777n, 1, 100).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(ReaderTimeout);
+        expect((err as InstanceType<typeof ReaderTimeout>).request).toBe("messages.GetHistory");
+    });
+
+    it("read-only checks (GetChannels, ResolveUsername, CheckChatInvite) time out too", async () => {
+        const hang = withTelegram(() => new Promise(() => {}), 30);
+        await expect(hang.reader.inspect({ kind: "public", username: "x" })).rejects.toBeInstanceOf(ReaderTimeout);
+        await expect(hang.reader.checkInvite("abc")).rejects.toBeInstanceOf(ReaderTimeout);
     });
 
     it("an older page of the same gap is the same GetHistory with offset_id = beforeId", async () => {

@@ -1226,6 +1226,34 @@ export function createDeliveredIds(o: { ttlMs?: number; maxPerChat?: number } = 
     };
 }
 
+/**
+ * Курсори опитування: до якого id історію прочитано GetHistory без пропусків. Окремо від lastSeen (його посувають
+ * живі повідомлення): живе 110 не ховає пропущені 101–109. null — чат ще нічого не дав (одна найновіша сторінка).
+ */
+export function createPollCursors() {
+    const cursors = new Map<string, number | null>();
+    return {
+        /** Старт сесії: з бази, якщо курсора ще немає. */
+        seed(key: string, fromDb: number | null): void {
+            if (!cursors.has(key)) cursors.set(key, fromDb);
+        },
+        /** Перед першим живим повідомленням чату (напр. щойно вступили посеред сесії): значення до того, як живі його посунули. */
+        beforeLive(key: string, previous: number | null): void {
+            if (!cursors.has(key)) cursors.set(key, previous);
+        },
+        /** Курсор для опитування; чату ще немає — з бази. */
+        cursorFor(key: string, fromDb: number | null): number | null {
+            return cursors.has(key) ? cursors.get(key)! : fromDb;
+        },
+        /** Після повного проходу — лише вперед. */
+        advance(key: string, to: number | null): void {
+            if (to === null) return;
+            const cur = cursors.get(key);
+            if (cur === undefined || cur === null || to > cur) cursors.set(key, to);
+        },
+    };
+}
+
 export type PollOutcome =
     /** cursor — до якого id історію прочитано без пропусків (курсор опитування). */
     | { kind: "ok"; fetched: number; missed: number; requests: number; truncated: boolean; cursor: number | null }

@@ -57,6 +57,34 @@ export class ReaderRestricted extends Error {
     }
 }
 
+/** Запит-читання не відповів за REQUEST_TIMEOUT_MS (мертвий клієнт, завислий зв'язок). Не мертва сесія. */
+export class ReaderTimeout extends Error {
+    readonly request: string;
+    constructor(request: string) {
+        super(`Telegram did not answer ${request} in time`);
+        this.name = "ReaderTimeout";
+        this.request = request;
+    }
+}
+
+/** Скільки чекати відповіді на запит-читання. */
+export const REQUEST_TIMEOUT_MS = 45_000;
+/** Запити-читання з межею часу: завислий GetHistory не тримає спільну межу запитів для наступних сесій. */
+export const TIMED_REQUESTS: ReadonlySet<string> = new Set(["messages.GetHistory", "channels.GetChannels", "contacts.ResolveUsername", "messages.CheckChatInvite"]);
+
+/** Обіцянка з межею часу: після ms — ReaderTimeout (у журнал лише назва запиту). Таймер прибирається. */
+export function withRequestTimeout<T>(p: Promise<T>, request: string, ms = REQUEST_TIMEOUT_MS): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+            logger.warn({ event: "seeker.request.timeout", request }, "seeker reader request timed out");
+            reject(new ReaderTimeout(request));
+        }, ms);
+        timer.unref?.();
+    });
+    return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** Чату немає ні в кеші сутностей, ні в діалогах (уже завантажених): після рестарту так виглядає чат, звідки вигнали. */
 export class ReaderNoEntity extends Error {
     constructor(channelId: string) {
@@ -379,7 +407,8 @@ const rpcCode = (err: unknown): string | null => {
     return c.kind === "rpc" ? c.code : null;
 };
 
-const isReaderError = (err: unknown) => err instanceof ReaderFloodWait || err instanceof ReaderFatalError || err instanceof ReaderRestricted;
+const isReaderError = (err: unknown) =>
+    err instanceof ReaderFloodWait || err instanceof ReaderFatalError || err instanceof ReaderRestricted || err instanceof ReaderTimeout;
 
 /** Коди, після яких акаунт точно не читає чат: його вигнали чи заблокували. */
 export const REMOVED_CODES: ReadonlySet<string> = new Set(["CHANNEL_PRIVATE", "USER_BANNED_IN_CHANNEL"]);
@@ -410,7 +439,7 @@ export function historyItems(res: unknown): HistoryItem[] {
 
 const HEALTH_CHECK_MS = 15 * 60_000;
 
-export function createGramJsReader(cfg: { apiId: number; apiHash: string; session: string }): ReaderPort {
+export function createGramJsReader(cfg: { apiId: number; apiHash: string; session: string; requestTimeoutMs?: number }): ReaderPort {
     // floodSleepThreshold: 0 — GramJS сам не спить і не повторює запит на FLOOD_WAIT; рішення — за рантаймом.
     const client = new TelegramClient(new StringSession(cfg.session), cfg.apiId, cfg.apiHash, { floodSleepThreshold: 0 });
     client.setLogLevel(LogLevel.WARN);
@@ -423,7 +452,9 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
 
     async function invoke<R>(request: Api.AnyRequest): Promise<R> {
         try {
-            return (await client.invoke(request)) as R;
+            const name = (request as { className?: string }).className ?? "";
+            const pending = client.invoke(request) as Promise<unknown>;
+            return (await (TIMED_REQUESTS.has(name) ? withRequestTimeout(pending, name, cfg.requestTimeoutMs) : pending)) as R;
         } catch (err) {
             rethrow(err);
         }
