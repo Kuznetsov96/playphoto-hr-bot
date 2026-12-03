@@ -138,8 +138,11 @@ export interface ReaderPort {
      * CHANNEL_PRIVATE, USER_BANNED_IN_CHANNEL) або unknown (не вдалося з'ясувати — нічого не робимо).
      */
     memberState(tgChatId: bigint): Promise<MemberState>;
-    /** Лише читання (messages.GetHistory, не відмічає прочитаним): повідомлення з id > minId, найновіші limit. */
-    history(tgChatId: bigint, minId: number, limit: number): Promise<HistoryResult>;
+    /**
+     * Лише читання (messages.GetHistory, не відмічає прочитаним): повідомлення з id > minId, найновіші limit.
+     * beforeId — лише з id < beforeId (offset_id): наступна, старіша сторінка того самого проміжку.
+     */
+    history(tgChatId: bigint, minId: number, limit: number, beforeId?: number): Promise<HistoryResult>;
     stop(): Promise<void>;
 }
 
@@ -707,7 +710,7 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
 
         memberState,
 
-        async history(tgChatId, minId, limit) {
+        async history(tgChatId, minId, limit, beforeId) {
             let peer: Api.TypeInputPeer;
             const s = tgChatId.toString();
             try {
@@ -721,7 +724,7 @@ export function createGramJsReader(cfg: { apiId: number; apiHash: string; sessio
                     return { kind: "ok", items: [] };
                 }
                 const res = await invoke<Api.messages.TypeMessages>(new Api.messages.GetHistory({
-                    peer, offsetId: 0, offsetDate: 0, addOffset: 0, limit, maxId: 0, minId, hash: helpers.returnBigInt(0),
+                    peer, offsetId: beforeId ?? 0, offsetDate: 0, addOffset: 0, limit, maxId: 0, minId, hash: helpers.returnBigInt(0),
                 }));
                 return { kind: "ok", items: historyItems(res) };
             } catch (err) {

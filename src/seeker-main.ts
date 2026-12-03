@@ -16,9 +16,14 @@ import type { IncomingChatMessage, PipelineDeps } from "./seeker/pipeline.js";
 import { ReaderFatalError, createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
 import {
-    catchUpChats, createCatchUpScheduler, createChatRouter, createCheckLimiter, createJoinPacing, parseApiId, parseMaxJoinsPerDay, processChatActions, purgeOld, schedulePurge,
+    catchUpChats, createCatchUpScheduler, createChatRouter, createCheckLimiter, createHistoryGate, createJoinPacing, parseApiId, parseMaxJoinsPerDay, parsePollPerHour,
+    pollChat, pollableChats, processChatActions, purgeOld, schedulePurge,
 } from "./seeker/runtime.js";
 import type { ChatRouter, Cursors, NotifyGroup, Send } from "./seeker/runtime.js";
+import { createPoller } from "./seeker/poller.js";
+import type { Poller } from "./seeker/poller.js";
+import { createSeekerStats, scheduleStats } from "./seeker/stats.js";
+import type { StatsSource } from "./seeker/stats.js";
 import type { ReaderPort } from "./seeker/reader.js";
 import { superviseSeeker } from "./seeker/supervisor.js";
 import { captchaKeyboard, renderHitCard } from "./seeker/views.js";
@@ -32,6 +37,7 @@ import { captchaKeyboard, renderHitCard } from "./seeker/views.js";
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 let stopPurge: () => void = () => {};
+let stopStats: () => void = () => {};
 
 let wakeStop: () => void = () => {};
 const stopSignal = new Promise<void>((resolve) => {
@@ -40,6 +46,7 @@ const stopSignal = new Promise<void>((resolve) => {
 
 async function shutdown(code = 0): Promise<never> {
     stopPurge();
+    stopStats();
     await prisma.$disconnect().catch(() => {});
     await redis.quit().catch(() => {});
     process.exit(code);
@@ -79,6 +86,11 @@ async function main(): Promise<void> {
     const joinLimit = parseMaxJoinsPerDay(SEEKER_CONFIG.maxJoinsPerDay);
     if (joinLimit.invalid) logger.warn({ event: "seeker.config_join_limit_invalid", value: SEEKER_CONFIG.maxJoinsPerDay }, "SEEKER_MAX_JOINS_PER_DAY is invalid, using the default");
     const maxJoinsPerDay = joinLimit.value;
+    const pollLimit = parsePollPerHour(SEEKER_CONFIG.pollPerHour);
+    if (pollLimit.invalid) logger.warn({ event: "seeker.config_poll_limit_invalid", value: SEEKER_CONFIG.pollPerHour }, "SEEKER_POLL_PER_HOUR is invalid, using the default");
+    // Одна межа GetHistory на процес (догін і опитування): переживає перепідключення, щоб рестарт сесії не обнуляв годину.
+    const historyGate = createHistoryGate(pollLimit.value, () => Date.now());
+    const stats = createSeekerStats();
     const holder = `${hostname()}:${process.pid}:${randomUUID()}`;
     const api = new Api(BOT_TOKEN);
     api.config.use(autoRetry());
@@ -119,6 +131,7 @@ async function main(): Promise<void> {
         resolveAuthor,
         ourCities: loadOurCities,
         now: () => new Date(),
+        stats,
         notifier: {
             async send(hit) {
                 const card = renderHitCard(hit);
@@ -165,7 +178,9 @@ async function main(): Promise<void> {
     const stoppedReaders = new WeakSet<object>();
 
     /** Поточна сесія: догін іде через її читача й роутер; зупинена сесія — догін повертає знімок у чергу. */
-    let current: { reader: ReaderPort; router: ChatRouter; onFatal: (err: ReaderFatalError) => void; stopped: () => boolean } | null = null;
+    let current: { reader: ReaderPort; router: ChatRouter; poller: Poller; onFatal: (err: ReaderFatalError) => void; stopped: () => boolean } | null = null;
+    /** Опитувачі за читачем: зупинка читача зупиняє і його опитування. */
+    const pollers = new WeakMap<object, Poller>();
 
     const catchUp = createCatchUpScheduler({
         now: () => Date.now(),
@@ -177,7 +192,8 @@ async function main(): Promise<void> {
             if (!s || s.stopped()) return from;
             try {
                 const res = await catchUpChats(seekerRepository, s.reader, {
-                    feed: (m) => processMessage(s.router, m),
+                    feed: (m) => processMessage(s.router, m, "catch_up"),
+                    gate: historyGate,
                     onRemoved: (chat) => s.router.removed(chat),
                     now: () => new Date(),
                     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -197,22 +213,38 @@ async function main(): Promise<void> {
         },
     });
 
-    /** Живі повідомлення і догін — одна черга: повідомлення обробляються по одному. */
-    let chain: Promise<void> = Promise.resolve();
-    const processMessage = (r: ChatRouter, m: IncomingChatMessage): Promise<void> => {
+    /**
+     * Живі повідомлення, догін і опитування — одна черга: повідомлення обробляються по одному.
+     * Повертає true, якщо повідомлення оброблено вперше; для опитування false — його вже приніс живий потік
+     * (курсор у пам'яті вже далі), конвеєр не запускається вдруге.
+     */
+    let chain: Promise<unknown> = Promise.resolve();
+    const processMessage = (r: ChatRouter, m: IncomingChatMessage, source: StatsSource): Promise<boolean> => {
         const run = async () => {
+            const key = String(m.tgChatId);
+            if (source === "poll" && (lastSeen.get(key) ?? 0) >= m.messageId) return false;
+            if (r.knows(m.tgChatId)) {
+                stats.message(m.tgChatId, source);
+                if (source === "live") current?.poller.noteLive(m.tgChatId, Date.now());
+            }
             const accepted = r.accept(m);
             if (accepted) {
                 const result = await handleIncoming(accepted, deps);
-                if (result === "notified") logger.info({ event: "seeker.hit.notified", tgChatId: String(m.tgChatId) }, "seeker hit");
+                if (result === "notified") logger.info({ event: "seeker.hit.notified", tgChatId: key, source }, "seeker hit");
             }
             // Чат на паузі теж посуваємо: після Resume пропущене за паузу не доганяється.
             if (r.knows(m.tgChatId)) await bumpLastSeen(m.tgChatId, m.messageId);
+            return true;
         };
         const next = chain.then(run);
         chain = next.catch(() => {});
         return next;
     };
+
+    stopStats = scheduleStats(() => {
+        const snap = stats.flush({ cursors: lastSeen, bands: current && !current.stopped() ? current.poller.bands() : new Map() });
+        logger.info({ event: "seeker.stats", chats: snap.chats, totals: snap.totals, historyPerHour: historyGate.used(Date.now()) }, "seeker hourly stats");
+    });
 
     await superviseSeeker({
         redis,
@@ -224,6 +256,7 @@ async function main(): Promise<void> {
             const stop = reader.stop.bind(reader);
             reader.stop = async () => {
                 stoppedReaders.add(reader);
+                pollers.get(reader)?.stop();
                 await stop();
             };
             return reader;
@@ -242,21 +275,71 @@ async function main(): Promise<void> {
                 if ((lastSeen.get(key) ?? 0) < row.lastSeenMessageId) lastSeen.set(key, row.lastSeenMessageId);
             }
             let stopped = false;
-            current = { reader, router: r, onFatal: hooks.onFatal, stopped: () => stopped || router !== r || stoppedReaders.has(reader) };
+            const isStopped = () => stopped || router !== r || stoppedReaders.has(reader);
+            const poller = createPoller({
+                gate: historyGate,
+                now: () => Date.now(),
+                random,
+                schedule: (fn, ms) => {
+                    const t = setTimeout(fn, ms);
+                    t.unref();
+                    return t;
+                },
+                cancel: (h) => clearTimeout(h as NodeJS.Timeout),
+                listChats: () => pollableChats(seekerRepository),
+                async poll(row) {
+                    if (isStopped()) return { kind: "failed" };
+                    const key = String(row.tgChatId);
+                    const mem = lastSeen.get(key);
+                    const cursor = mem === undefined ? row.lastSeenMessageId : Math.max(mem, row.lastSeenMessageId ?? 0);
+                    try {
+                        const res = await pollChat(seekerRepository, reader, row, {
+                            feed: (m) => processMessage(r, m, "poll"),
+                            onRemoved: (chat) => r.removed(chat),
+                            now: () => new Date(),
+                            stopped: isStopped,
+                            pacing,
+                            gate: historyGate,
+                            cursor,
+                        });
+                        if (res.kind === "ok") stats.poll(row.tgChatId!, res.missed);
+                        return res;
+                    } catch (err) {
+                        if (err instanceof ReaderFatalError) {
+                            stopped = true;
+                            poller.stop();
+                            hooks.onFatal(err);
+                            return { kind: "failed" };
+                        }
+                        throw err;
+                    }
+                },
+                floodUntil: () => pacing.floodUntil(),
+            });
+            pollers.set(reader, poller);
+            current = { reader, router: r, poller, onFatal: hooks.onFatal, stopped: isStopped };
             await reader.start(
-                (m) => processMessage(r, m),
+                (m) => processMessage(r, m, "live").then(() => {}),
                 {
                     onFatal: (err) => {
                         stopped = true;
+                        poller.stop();
                         hooks.onFatal(err);
                     },
                     onChatSeen: (tgChatId, source, dateMs) => r.onChatSeen(tgChatId, source, dateMs),
-                    // Мить обриву: курсори з пам'яті (живі повідомлення після цього знімок не посувають).
-                    onDisconnected: () => catchUp.disconnected(new Map(lastSeen)),
-                    onReconnected: () => catchUp.connected(),
+                    // Мить обриву: курсори з пам'яті (живі повідомлення після цього знімок не посувають); опитування стоїть.
+                    onDisconnected: () => {
+                        poller.pause();
+                        catchUp.disconnected(new Map(lastSeen));
+                    },
+                    onReconnected: () => {
+                        catchUp.connected();
+                        poller.resume();
+                    },
                 },
             );
             catchUp.begin(fromDb);
+            if (!isStopped()) poller.start();
         },
         async actionsPass(reader) {
             await processChatActions(seekerRepository, reader, { maxJoinsPerDay, now: () => new Date(), edit, send, notifyGroup, pacing, limiter, random, prechecked });

@@ -136,6 +136,19 @@ describe("memberState and history", () => {
         expect(t.calls.some((c) => /Read/.test(c))).toBe(false);
     });
 
+    it("an older page of the same gap is the same GetHistory with offset_id = beforeId", async () => {
+        const t = withTelegram((r) => {
+            if (r.className === "channels.GetChannels") return new Api.messages.Chats({ chats: [channel()] });
+            if (r.className === "messages.GetHistory") {
+                return new Api.messages.ChannelMessages({ pts: 1, count: 0, messages: [], chats: [], users: [], topics: [] });
+            }
+            throw new Error(`unexpected ${r.className}`);
+        });
+        await t.reader.history(-100777n, 120, 100, 400);
+        const req = t.requests.find((r) => r.className === "messages.GetHistory") as Record<string, unknown>;
+        expect(req).toMatchObject({ minId: 120, limit: 100, offsetId: 400, maxId: 0, addOffset: 0 });
+    });
+
     it("history of a chat the account was banned from is «removed»", async () => {
         const t = withTelegram((r) => {
             if (r.className === "channels.GetChannels") return new Api.messages.Chats({ chats: [channel()] });

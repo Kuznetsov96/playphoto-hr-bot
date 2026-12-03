@@ -67,6 +67,8 @@ const envSchema = z.object({
     SEEKER_TG_SESSION: z.preprocess(emptyToUndefined, z.string().optional()),
     // Ліміт вступів на добу: рядок, число й межі перевіряє seeker-main (parseMaxJoinsPerDay).
     SEEKER_MAX_JOINS_PER_DAY: z.preprocess(emptyToUndefined, z.string().optional()),
+    // Межа messages.GetHistory на годину (опитування й догін): рядок, число й межі перевіряє seeker-main (parsePollPerHour).
+    SEEKER_POLL_PER_HOUR: z.preprocess(emptyToUndefined, z.string().optional()),
     SEEKER_BEDROCK_REGION: z.preprocess(emptyToUndefined, z.string().default("eu-north-1")),
     SEEKER_BEDROCK_MODEL: z.preprocess(emptyToUndefined, z.string().default("eu.anthropic.claude-haiku-4-5-20251001-v1:0")),
 
@@ -190,6 +192,7 @@ export const SEEKER_CONFIG = {
     tgApiHash: env.SEEKER_TG_API_HASH,
     tgSession: env.SEEKER_TG_SESSION,
     maxJoinsPerDay: env.SEEKER_MAX_JOINS_PER_DAY,
+    pollPerHour: env.SEEKER_POLL_PER_HOUR,
     bedrockRegion: env.SEEKER_BEDROCK_REGION,
     bedrockModel: env.SEEKER_BEDROCK_MODEL,
 };

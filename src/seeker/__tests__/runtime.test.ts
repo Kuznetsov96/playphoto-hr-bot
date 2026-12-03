@@ -9,6 +9,7 @@ const { ReaderFatalError, ReaderFloodWait, ReaderRestricted } = await import("..
 const {
     acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
     createChatRouter, createCheckLimiter, catchUpChats, createCatchUpScheduler, mergeCursors, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, parseMaxJoinsPerDay,
+    fetchSince, pollChat, pollableChats, createHistoryGate, parsePollPerHour,
 } = await import("../runtime.js");
 const { kyivWallToUtc } = await import("../join-window.js");
 
@@ -1024,6 +1025,153 @@ describe("catchUpChats", () => {
             feed: async (m) => { await handleIncoming(m, deps); }, onRemoved: async () => {}, now: () => new Date(NOW), sleep: async () => {}, stopped: () => false, pacing: s.pacing,
         });
         expect(notifier.send).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("polling: paging, dedupe, flood", () => {
+    const NOW = T0;
+    const msg = (id: number, ageMs = MIN, text = `msg ${id}`) => ({
+        id, dateMs: NOW - ageMs,
+        message: { tgChatId: -1001n, messageId: id, authorTgId: 5n, authorIsBot: false, authorName: "Оля", authorUsername: null, text, chatTitle: "" },
+    });
+    /** Чат із повідомленнями 1..top; GetHistory як у Telegram: id > minId, id < beforeId, найновіші limit, від новіших. */
+    function chatHistory(top: number, ageOf: (id: number) => number = () => MIN) {
+        return vi.fn(async (_tg: bigint, minId: number, limit: number, beforeId?: number): Promise<HistoryResult> => {
+            const out = [];
+            for (let id = Math.min(top, (beforeId ?? Infinity) - 1); id > minId && out.length < limit; id--) out.push(msg(id, ageOf(id)));
+            return { kind: "ok", items: out };
+        });
+    }
+    const now = () => new Date(NOW);
+
+    it("more than 100 new messages: pages back to the cursor, then feeds oldest first", async () => {
+        const reader = { history: chatHistory(1600) };
+        const r = await fetchSince(reader, -1001n, 1350, { now });
+        expect(reader.history.mock.calls.map((c) => c.slice(1))).toEqual([[1350, 100], [1350, 100, 1501], [1350, 100, 1401]]);
+        expect(r).toMatchObject({ kind: "ok", truncated: false, requests: 3 });
+        if (r.kind !== "ok") throw new Error();
+        expect(r.items.map((i) => i.id)).toEqual(Array.from({ length: 250 }, (_, i) => 1351 + i));
+    });
+
+    it("stops at the per-run cap (500): newest 500, truncated, cursor moves to the newest processed", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 })];
+        const repo = makeRepo(rows);
+        const reader = { history: chatHistory(5000) };
+        const fed: number[] = [];
+        const res = await pollChat(repo as never, reader, rows[0] as never, {
+            feed: async (m) => { fed.push(m.messageId); return true; }, onRemoved: async () => {}, now, stopped: () => false,
+            pacing: createJoinPacing(new FakeRedis()), gate: createHistoryGate(60, () => NOW),
+        });
+        expect(reader.history).toHaveBeenCalledTimes(5);
+        expect(res).toEqual({ kind: "ok", fetched: 500, missed: 500, requests: 5, truncated: true });
+        expect(fed[0]).toBe(4501);
+        expect(fed.at(-1)).toBe(5000);
+        expect(fed).toEqual([...fed].sort((a, b) => a - b));
+        expect(rows[0]!.lastSeenMessageId).toBe(5000);
+    });
+
+    it("stops paging at the 12 h window", async () => {
+        const reader = { history: chatHistory(1000, (id) => (id <= 850 ? 13 * 60 * MIN : MIN)) };
+        const r = await fetchSince(reader, -1001n, 1, { now });
+        expect(reader.history).toHaveBeenCalledTimes(2);
+        if (r.kind !== "ok") throw new Error();
+        expect(r.items).toHaveLength(200);
+    });
+
+    it("no cursor yet: one newest page only", async () => {
+        const reader = { history: chatHistory(1000) };
+        const r = await fetchSince(reader, -1001n, null, { now });
+        expect(reader.history).toHaveBeenCalledTimes(1);
+        expect(reader.history).toHaveBeenCalledWith(-1001n, 0, 100);
+        expect(r).toMatchObject({ kind: "ok", truncated: false });
+    });
+
+    it("the hourly gate: over the budget no GetHistory is sent", async () => {
+        let t = NOW;
+        const gate = createHistoryGate(2, () => t);
+        const reader = { history: chatHistory(5000) };
+        const r = await fetchSince(reader, -1001n, 1, { now, gate });
+        expect(reader.history).toHaveBeenCalledTimes(2);
+        expect(r).toMatchObject({ kind: "ok", truncated: true });
+        expect(await fetchSince(reader, -1001n, 1, { now, gate })).toEqual({ kind: "budget", requests: 0 });
+        expect(reader.history).toHaveBeenCalledTimes(2);
+        expect(gate.nextFreeAt(t)).toBe(NOW + 60 * MIN + 1);
+        t += 60 * MIN + 1;
+        expect(gate.canTake(t)).toBe(true);
+    });
+
+    it("a flood wait from a poll sets the shared flood-until (joins wait too)", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 })];
+        const pacing = createJoinPacing(new FakeRedis());
+        const reader = { history: vi.fn(async (): Promise<HistoryResult> => { throw new ReaderFloodWait(40); }) };
+        const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+            feed: async () => true, onRemoved: async () => {}, now, stopped: () => false, pacing, gate: createHistoryGate(60, () => NOW),
+        });
+        expect(res).toEqual({ kind: "flood", until: NOW + 42_000 });
+        expect(await pacing.floodUntil()).toBe(NOW + 42_000);
+    });
+
+    it("only JOINED, active chats of active cities are polled", async () => {
+        const rows = [
+            chatRow({ id: "ok", state: "JOINED", tgChatId: -1001n }),
+            chatRow({ id: "paused", state: "JOINED", tgChatId: -1002n, active: false }),
+            chatRow({ id: "city", state: "JOINED", tgChatId: -1003n, city: "Sambir" }),
+            chatRow({ id: "awaiting", state: "AWAITING_APPROVAL", tgChatId: -1004n }),
+            chatRow({ id: "failed", state: "FAILED", tgChatId: -1005n }),
+        ];
+        const list = await pollableChats(makeRepo(rows, [{ city: "Sambir", active: false }]) as never);
+        expect(list.map((r) => r.id)).toEqual(["ok"]);
+    });
+
+    it("live then poll, and poll then live: one notification (real handleIncoming)", async () => {
+        const { handleIncoming } = await import("../pipeline.js");
+        for (const order of ["live-first", "poll-first"] as const) {
+            const hits: { chatId: string; tgMessageId: number }[] = [];
+            const notifier = { send: vi.fn(async () => 9), appendRepeat: vi.fn(async () => {}) };
+            const deps = {
+                repo: {
+                    chatByTgId: async () => ({ id: "c1", active: true, state: "JOINED", city: "Lviv" }),
+                    isCityActive: async () => true,
+                    recentHitByAuthor: async () => null,
+                    insertHit: async (d: { chatId: string; tgMessageId: number }) => {
+                        if (hits.some((h) => h.chatId === d.chatId && h.tgMessageId === d.tgMessageId)) return null;
+                        const row = { ...d, id: `h${hits.length}`, groupMessageId: null, repeatChatTitles: [] };
+                        hits.push(row);
+                        return row;
+                    },
+                    setGroupMessageId: async () => {},
+                    deleteHit: async () => {},
+                },
+                classify: async () => ({ kind: "seeker", cityKey: null }),
+                resolveAuthor: async () => ({ status: "NEW" }),
+                ourCities: async () => [{ key: "Lviv", uk: "Львів" }],
+                notifier,
+                now,
+            } as never;
+            const live = msg(60, MIN, "Шукаю роботу у Львові").message;
+            const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 59 })];
+            const reader = { history: vi.fn(async (): Promise<HistoryResult> => ({ kind: "ok", items: [msg(60, MIN, "Шукаю роботу у Львові")] })) };
+            const poll = () => pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+                feed: async (m) => (await handleIncoming(m, deps)) !== "duplicate", onRemoved: async () => {}, now, stopped: () => false,
+                pacing: createJoinPacing(new FakeRedis()), gate: createHistoryGate(60, () => NOW), cursor: 59,
+            });
+            if (order === "live-first") {
+                await handleIncoming(live, deps);
+                await poll();
+            } else {
+                await poll();
+                await handleIncoming(live, deps);
+            }
+            expect(notifier.send).toHaveBeenCalledTimes(1);
+        }
+    });
+
+    it("SEEKER_POLL_PER_HOUR: default 60, clamped to 10..120, garbage flagged", () => {
+        expect(parsePollPerHour(undefined)).toEqual({ value: 60, invalid: false });
+        expect(parsePollPerHour("5")).toEqual({ value: 10, invalid: false });
+        expect(parsePollPerHour("500")).toEqual({ value: 120, invalid: false });
+        expect(parsePollPerHour("30")).toEqual({ value: 30, invalid: false });
+        expect(parsePollPerHour("x")).toEqual({ value: 60, invalid: true });
     });
 });
 
