@@ -94,7 +94,7 @@ describe("superviseSeeker", () => {
         expect(s.readers[0]!.stop).toHaveBeenCalled();
         expect(s.connected()).toBe(0);
         expect(s.deps.notifyGroup).toHaveBeenCalledWith(LOCK_LOST_NOTICE);
-        expect(LOCK_LOST_NOTICE).toBe("Читач зупинився: втрачено блокування, пробую знову");
+        expect(LOCK_LOST_NOTICE).toBe("Reader stopped: lost the lock, retrying");
 
         s.redis.store.delete("seeker:lock");
         await vi.advanceTimersByTimeAsync(59_000);
@@ -133,7 +133,7 @@ describe("superviseSeeker", () => {
         expect(s.readers[0]!.stop).toHaveBeenCalled();
         expect(s.redis.store.has(haltKey("sess"))).toBe(true);
         expect(s.redis.store.has("seeker:lock")).toBe(false);
-        expect(s.deps.notifyGroup).toHaveBeenCalledWith("Читач відключився, пошук зупинено. Причина: AUTH_KEY_BROKEN");
+        expect(s.deps.notifyGroup).toHaveBeenCalledWith("Reader disconnected, search stopped. Reason: AUTH_KEY_BROKEN");
 
         // Перезапуск із тією самою сесією: тиша, без підключення і без повторного повідомлення.
         const again = setup();
@@ -196,7 +196,7 @@ describe("superviseSeeker reconnect without halting", () => {
         expect(s.redis.store.has(haltKey("sess"))).toBe(false);
         expect(s.redis.store.has("seeker:lock")).toBe(false);
         expect(s.deps.notifyGroup).toHaveBeenCalledWith(CONNECTION_LOST_NOTICE);
-        expect(CONNECTION_LOST_NOTICE).toBe("Читач втратив зв'язок, пробую перепідключитись");
+        expect(CONNECTION_LOST_NOTICE).toBe("Reader lost connection, trying to reconnect");
 
         await vi.advanceTimersByTimeAsync(59_000);
         expect(s.deps.createReader).toHaveBeenCalledTimes(1);

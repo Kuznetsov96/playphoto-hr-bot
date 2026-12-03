@@ -61,7 +61,7 @@ describe("seeker group buttons", () => {
         expect(s.repo.markHit).toHaveBeenCalledWith("h1", "CONTACTED", BigInt(10), "Анна К");
         const [chat, mid, text, extra] = api.editMessageText.mock.calls[0]!;
         expect([chat, mid]).toEqual([Number(GROUP), 99]);
-        expect(text).toContain("написала Анна К");
+        expect(text).toContain("contacted by Анна К");
         expect(JSON.stringify(extra.reply_markup)).toContain("sk:u:h1");
         expect(ctx.answerCallbackQuery).toHaveBeenCalled();
         // таймер знімає «Скасувати»
@@ -74,8 +74,8 @@ describe("seeker group buttons", () => {
     it("second mark loses to first", async () => {
         const s = setup({ markWins: false, stored: hit({ status: "CONTACTED", handledBy: BigInt(5), handledByName: "Іра", handledAt: new Date(T0) }) });
         const { api, ctx } = await s.press("sk:r:h1");
-        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Вже відмітила Іра", show_alert: false });
-        expect(api.editMessageText.mock.calls[0]![2]).toContain("написала Іра");
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Already handled by Іра", show_alert: false });
+        expect(api.editMessageText.mock.calls[0]![2]).toContain("contacted by Іра");
         expect(s.later).toHaveLength(0);
     });
 
@@ -104,7 +104,7 @@ describe("seeker group buttons", () => {
         const s = setup({ stored: hit({ groupMessageId: 55, status: "CONTACTED", handledBy: BigInt(10), handledByName: "Анна К", handledAt: new Date(T0) }) });
         for (const data of ["sk:c:h1", "sk:r:h1", "sk:u:h1"]) {
             const { api, ctx } = await s.press(data);
-            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Сповіщення не знайдено.", show_alert: true });
+            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Alert not found.", show_alert: true });
             expect(api.editMessageText).not.toHaveBeenCalled();
         }
         expect(s.repo.markHit).not.toHaveBeenCalled();
@@ -146,7 +146,7 @@ describe("seeker group buttons", () => {
         s.repo.markHit.mockRejectedValue(new Error("db down"));
         const { ctx } = await s.press("sk:c:h1");
         expect(ctx.answerCallbackQuery).toHaveBeenCalledTimes(1);
-        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Не вийшло, спробуйте ще раз", show_alert: true });
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Something went wrong, try again", show_alert: true });
     });
 
     it("getHitView throwing answers once", async () => {

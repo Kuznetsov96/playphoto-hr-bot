@@ -1154,23 +1154,25 @@ model SeekerCity {
 
 /// Міський чат під читанням. Видалення з налаштувань = PENDING_LEAVE -> LEFT (рядок лишається заради лічильників).
 model SeekerChat {
-  id               String          @id @default(cuid())
-  tgChatId         BigInt?         @unique
-  username         String?
-  title            String?
-  inviteLink       String
-  city             String
-  active           Boolean         @default(true)
-  state            SeekerChatState @default(PENDING_JOIN)
+  id                String          @id @default(cuid())
+  tgChatId          BigInt?         @unique
+  username          String?
+  title             String?
+  inviteLink        String
+  city              String
+  active            Boolean         @default(true)
+  state             SeekerChatState @default(PENDING_JOIN)
   /// Лише текст причини (FAILED / AWAITING_APPROVAL).
-  stateDetail      String?
+  stateDetail       String?
   /// Повідомлення «Вступаємо…» в особистому чаті, яке читач потім редагує.
-  requestChatId    BigInt?
-  requestMessageId Int?
-  addedBy          BigInt
-  createdAt        DateTime        @default(now())
-  updatedAt        DateTime        @updatedAt
-  hits             SeekerHit[]
+  requestChatId     BigInt?
+  requestMessageId  Int?
+  /// Курсор догону: найбільший id повідомлення чату, що пройшло конвеєр. null — не доганяємо (читаємо з цього моменту).
+  lastSeenMessageId Int?
+  addedBy           BigInt
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  hits              SeekerHit[]
 
   @@index([state])
 }
@@ -1195,6 +1197,8 @@ model SeekerHit {
   handledAt        DateTime?
   groupMessageId   Int?
   repeatChatTitles String[]           @default([])
+  /// Коли повідомлення надіслано в чат (Telegram date); null — невідомо.
+  postedAt         DateTime?
   createdAt        DateTime           @default(now())
   purgedAt         DateTime?
 

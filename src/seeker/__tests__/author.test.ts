@@ -30,12 +30,12 @@ describe("resolveAuthor", () => {
             staffProfile: { isActive: false, deactivatedAt: new Date("2026-03-10T12:00:00Z"), location: { city: "Khmelnytskyi", cityUk: null } },
             candidate: null,
         });
-        expect(await resolveAuthor(1n)).toEqual({ status: "FORMER_STAFF", note: "Працювала у нас · Хмельницький · до березня 2026" });
+        expect(await resolveAuthor(1n)).toEqual({ status: "FORMER_STAFF", note: "Worked with us · Khmelnytskyi · until March 2026" });
     });
 
-    it("неактивна без локації й дати — просто «Працювала у нас»", async () => {
+    it("неактивна без локації й дати — just «Worked with us»", async () => {
         userFind.mockResolvedValue({ role: "STAFF", staffProfile: { isActive: false, deactivatedAt: null, location: null }, candidate: null });
-        expect(await resolveAuthor(1n)).toEqual({ status: "FORMER_STAFF", note: "Працювала у нас" });
+        expect(await resolveAuthor(1n)).toEqual({ status: "FORMER_STAFF", note: "Worked with us" });
     });
 
     it("є анкета кандидатки — CANDIDATE", async () => {
@@ -56,12 +56,12 @@ describe("resolveAuthor", () => {
 describe("formerStaffNote", () => {
     it("місяць береться за київським часом", () => {
         // 28.02 22:30 UTC = 01.03 00:30 Kyiv
-        expect(formerStaffNote("Львів", new Date("2026-02-28T22:30:00Z"))).toBe("Працювала у нас · Львів · до березня 2026");
+        expect(formerStaffNote("Lviv", new Date("2026-02-28T22:30:00Z"))).toBe("Worked with us · Lviv · until March 2026");
     });
     it("лише місто", () => {
-        expect(formerStaffNote("Львів", null)).toBe("Працювала у нас · Львів");
+        expect(formerStaffNote("Lviv", null)).toBe("Worked with us · Lviv");
     });
     it("лише дата", () => {
-        expect(formerStaffNote(null, new Date("2026-12-15T10:00:00Z"))).toBe("Працювала у нас · до грудня 2026");
+        expect(formerStaffNote(null, new Date("2026-12-15T10:00:00Z"))).toBe("Worked with us · until December 2026");
     });
 });

@@ -1,5 +1,4 @@
 import prisma from "../db/core.js";
-import { formatCityUk } from "../utils/location-label.js";
 
 export type AuthorInfo =
     | { status: "skip" }
@@ -8,11 +7,11 @@ export type AuthorInfo =
     | { status: "FORMER_STAFF"; note: string };
 
 const MONTHS_GENITIVE = [
-    "січня", "лютого", "березня", "квітня", "травня", "червня",
-    "липня", "серпня", "вересня", "жовтня", "листопада", "грудня",
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
 ];
 
-/** Місяць і рік у київському часі: «березня 2026». */
+/** Місяць і рік у київському часі: «March 2026». */
 function monthYearKyiv(date: Date): string {
     const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Kyiv", year: "numeric", month: "numeric" }).formatToParts(date);
     const month = Number(parts.find((p) => p.type === "month")!.value);
@@ -21,9 +20,9 @@ function monthYearKyiv(date: Date): string {
 }
 
 export function formerStaffNote(cityUk: string | null, deactivatedAt: Date | null): string {
-    const parts = ["Працювала у нас"];
+    const parts = ["Worked with us"];
     if (cityUk) parts.push(cityUk);
-    if (deactivatedAt) parts.push(`до ${monthYearKyiv(deactivatedAt)}`);
+    if (deactivatedAt) parts.push(`until ${monthYearKyiv(deactivatedAt)}`);
     return parts.join(" · ");
 }
 
@@ -45,7 +44,7 @@ export async function resolveAuthor(tgId: bigint): Promise<AuthorInfo> {
     if (staff?.isActive && user.role !== "CANDIDATE") return { status: "skip" };
     if (staff && !staff.isActive) {
         const loc = staff.location;
-        const city = loc ? formatCityUk(loc.city, loc.cityUk) : null;
+        const city = loc ? loc.city : null;
         return { status: "FORMER_STAFF", note: formerStaffNote(city, staff.deactivatedAt) };
     }
     if (user.candidate) return { status: "CANDIDATE" };

@@ -48,6 +48,10 @@ export interface SessionData {
     seekerAwaitingSince?: number;
     seekerPendingLink?: string;
     seekerPromptMessageId?: number;
+    /** Місто, вибране заздалегідь на екрані міста: посилання з нього додається без вибору міста. */
+    seekerPendingCity?: string;
+    /** Екран налаштувань відкрито з адмінки: на головному екрані є «← Адмінка». */
+    seekerFromAdmin?: boolean;
     navStack: StackEntry[]; // Smart navigation history with state preservation
     messagesToDelete: number[]; // Initialized as array via middleware/session default
 

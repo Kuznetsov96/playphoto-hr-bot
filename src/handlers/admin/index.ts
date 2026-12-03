@@ -10,6 +10,7 @@ import { staffService } from "../../modules/staff/services/index.js";
 import { candidateRepository } from "../../repositories/candidate-repository.js";
 import { formatCandidateProfile } from "../../utils/profile-formatter.js";
 import { ScreenManager } from "../../utils/screen-manager.js";
+import { canOpenRadarFromAdmin, openRadarFromAdmin } from "../seeker.js";
 
 // Import handlers only (Menus will be registered via bootstrap.ts)
 import { financeHandlers } from "./finance.js";
@@ -54,6 +55,13 @@ adminMenu.dynamic(async (ctx, range) => {
     if (hasPermission(userRole, 'LOGISTICS_MENU')) {
         range.text(ADMIN_TEXTS["admin-main-logistics"], async (ctx) => {
             await ScreenManager.renderScreen(ctx, `<b>${ADMIN_TEXTS["admin-main-logistics"]}</b>`, "admin-logistics", { pushToStack: true });
+        });
+    }
+
+    // Talent Radar: лише для учасниць групи рекрутерів; той самий екран налаштувань, що й за /radar.
+    if (await canOpenRadarFromAdmin(ctx)) {
+        range.row().text(ADMIN_TEXTS["admin-main-radar"], async (ctx) => {
+            await openRadarFromAdmin(ctx);
         });
     }
 });
@@ -170,6 +178,18 @@ protectedAdminCallbacks.callbackQuery("admin_main_back", async (ctx: MyContext) 
     await ScreenManager.goBack(ctx, text, "admin-main");
     await ctx.answerCallbackQuery().catch(() => { });
 });
+
+/** «← Admin» з екрана Talent Radar: те саме повідомлення повертається в головне меню адмінки. */
+export async function radarBackToAdmin(ctx: MyContext) {
+    // Стек міг лишитися від підменю адмінки: з радара вертаємось саме в головне меню.
+    ctx.session.navStack = [];
+    delete ctx.session.seekerFromAdmin;
+    const userRole = await getCtxAdminRole(ctx);
+    const text = await staffService.getAdminHeader(userRole as any);
+    await ScreenManager.goBack(ctx, text, "admin-main");
+    await ctx.answerCallbackQuery().catch(() => { });
+}
+protectedAdminCallbacks.callbackQuery("admin_radar_back", radarBackToAdmin);
 
 protectedAdminCallbacks.callbackQuery("admin_main_menu", async (ctx: MyContext) => {
     // Clear flow-specific data

@@ -1,7 +1,6 @@
 import { Prisma } from "@prisma/client";
 import type { SeekerChat, SeekerCity, SeekerHit, SeekerChatState, SeekerAuthorStatus, SeekerVerdict } from "@prisma/client";
 import prisma from "../db/core.js";
-import { formatCityUk } from "../utils/location-label.js";
 
 /** Знахідка + дані, потрібні для повідомлення в групі. */
 export type SeekerHitView = SeekerHit & { chatTitle: string | null; chatUsername: string | null; chatTgId: bigint | null; cityUk: string };
@@ -17,6 +16,8 @@ export interface NewHit {
     verdict: SeekerVerdict;
     authorStatus: SeekerAuthorStatus;
     formerStaffNote: string | null;
+    /** Коли повідомлення надіслано в чат; null — невідомо. */
+    postedAt?: Date | null;
 }
 
 export interface NewChat {
@@ -56,6 +57,20 @@ export interface SeekerRepository {
     moveChat(chatId: string, city: string): Promise<void>;
     requestLeave(chatId: string): Promise<void>;
     addChat(data: NewChat): Promise<SeekerChat>;
+    /** Уже доданий (не LEFT) чат з тим самим публічним ніком (без урахування регістру) або хешем запрошення. */
+    /** Повторна спроба для чату, що провалився: той самий рядок, нове місто й нове повідомлення-запит. */
+    retryChat(chatId: string, data: { city: string; addedBy: bigint; requestChatId: bigint; requestMessageId: number }): Promise<SeekerChat>;
+    findExistingChats(key: { username: string } | { inviteHash: string }): Promise<SeekerChat[]>;
+    /** Only patches the queue marker, and only while the row is still PENDING_JOIN (a deleted chat is never revived). */
+    setQueuedDetail(chatId: string, stateDetail: string | null): Promise<boolean>;
+    /** JOINED → FAILED з причиною «вигнали»; лише якщо рядок досі JOINED. */
+    markRemoved(chatId: string, removedDetail: string): Promise<boolean>;
+    /** FAILED «вигнали» → JOINED (акаунт знову в чаті); лише якщо рядок досі такий. */
+    restoreRemoved(chatId: string, removedDetail: string, patch: ChatStatePatch): Promise<boolean>;
+    /** «I passed the captcha»: FAILED «вигнали» → PENDING_JOIN з позначкою перевірки; лише якщо рядок досі такий. */
+    recheckRemoved(chatId: string, removedDetail: string, recheckDetail: string): Promise<boolean>;
+    /** Курсор догону: лише вперед і лише для читаного чату. */
+    bumpLastSeen(tgChatId: bigint, messageId: number): Promise<void>;
     pendingChatActions(): Promise<SeekerChat[]>;
     chatsInStates(states: SeekerChatState[]): Promise<SeekerChat[]>;
     setChatState(chatId: string, state: SeekerChatState, patch?: ChatStatePatch): Promise<void>;
@@ -66,11 +81,8 @@ export interface SeekerRepository {
 }
 
 async function toView(hit: SeekerHit): Promise<SeekerHitView> {
-    const [chat, loc] = await Promise.all([
-        prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true, tgChatId: true } }),
-        prisma.location.findFirst({ where: { city: hit.city, cityUk: { not: null } }, select: { cityUk: true } }),
-    ]);
-    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, chatTgId: chat?.tgChatId ?? null, cityUk: formatCityUk(hit.city, loc?.cityUk) };
+    const chat = await prisma.seekerChat.findUnique({ where: { id: hit.chatId }, select: { title: true, username: true, tgChatId: true } });
+    return { ...hit, chatTitle: chat?.title ?? null, chatUsername: chat?.username ?? null, chatTgId: chat?.tgChatId ?? null, cityUk: hit.city };
 }
 
 export const seekerRepository: SeekerRepository = {
@@ -164,6 +176,53 @@ export const seekerRepository: SeekerRepository = {
     },
 
     addChat: (data) => prisma.seekerChat.create({ data }),
+
+    retryChat: (chatId, data) =>
+        prisma.seekerChat.update({ where: { id: chatId }, data: { ...data, state: "PENDING_JOIN", stateDetail: null, active: true } }),
+
+    async setQueuedDetail(chatId, stateDetail) {
+        const r = await prisma.seekerChat.updateMany({ where: { id: chatId, state: "PENDING_JOIN" }, data: { stateDetail } });
+        return r.count === 1;
+    },
+
+    async markRemoved(chatId, removedDetail) {
+        const r = await prisma.seekerChat.updateMany({ where: { id: chatId, state: "JOINED" }, data: { state: "FAILED", stateDetail: removedDetail } });
+        return r.count === 1;
+    },
+
+    async restoreRemoved(chatId, removedDetail, patch) {
+        const r = await prisma.seekerChat.updateMany({
+            where: { id: chatId, state: "FAILED", stateDetail: removedDetail },
+            data: { ...patch, state: "JOINED", stateDetail: null },
+        });
+        return r.count === 1;
+    },
+
+    async recheckRemoved(chatId, removedDetail, recheckDetail) {
+        const r = await prisma.seekerChat.updateMany({
+            where: { id: chatId, state: "FAILED", stateDetail: removedDetail },
+            data: { state: "PENDING_JOIN", stateDetail: recheckDetail },
+        });
+        return r.count === 1;
+    },
+
+    async bumpLastSeen(tgChatId, messageId) {
+        await prisma.seekerChat.updateMany({
+            where: { tgChatId, state: "JOINED", OR: [{ lastSeenMessageId: null }, { lastSeenMessageId: { lt: messageId } }] },
+            data: { lastSeenMessageId: messageId },
+        });
+    },
+
+    findExistingChats: (key) =>
+        prisma.seekerChat.findMany({
+            where: {
+                state: { not: "LEFT" },
+                ...("username" in key
+                    ? { OR: [{ username: { equals: key.username, mode: "insensitive" } }, { inviteLink: { equals: `https://t.me/${key.username}`, mode: "insensitive" } }] }
+                    : { inviteLink: { contains: key.inviteHash } }),
+            },
+            orderBy: { createdAt: "asc" },
+        }),
 
     pendingChatActions: () =>
         prisma.seekerChat.findMany({ where: { state: { in: ["PENDING_JOIN", "PENDING_LEAVE"] } }, orderBy: { createdAt: "asc" } }),

@@ -3,6 +3,7 @@ import { matchesSeekerKeywords } from "./keywords.js";
 import type { OurCity, Verdict } from "./classifier.js";
 import type { resolveAuthor } from "./author.js";
 import type { SeekerHitView, SeekerRepository } from "./repository.js";
+import type { PipelineStats } from "./stats.js";
 
 export interface IncomingChatMessage {
     tgChatId: bigint;
@@ -13,6 +14,8 @@ export interface IncomingChatMessage {
     authorUsername: string | null;
     text: string;
     chatTitle: string;
+    /** Коли повідомлення надіслано (Telegram date, мс); з подій GramJS і з історії. */
+    dateMs?: number;
 }
 
 export interface PipelineDeps {
@@ -22,6 +25,8 @@ export interface PipelineDeps {
     ourCities: () => Promise<OurCity[]>;
     notifier: { send(hit: SeekerHitView): Promise<number>; appendRepeat(hit: SeekerHitView): Promise<void> };
     now: () => Date;
+    /** Лічильники для погодинного seeker.stats (необов'язково). */
+    stats?: PipelineStats;
 }
 
 export type PipelineResult = "ignored" | "filtered" | "duplicate" | "repeat" | "notified";
@@ -47,8 +52,10 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
     const author = await d.resolveAuthor(m.authorTgId);
     if (author.status === "skip") return "ignored";
     if (!matchesSeekerKeywords(m.text)) return "filtered";
+    d.stats?.keywordPassed(m.tgChatId);
 
     const verdict = await d.classify(m.text, await d.ourCities());
+    d.stats?.verdict(m.tgChatId, verdict.kind);
     if (verdict.kind === "not_seeker" || verdict.kind === "other_city") return "filtered";
 
     // Класифікація тривала — налаштування могли змінитися.
@@ -78,6 +85,7 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
         verdict: verdict.kind === "seeker" ? "SEEKER" : "UNCHECKED",
         authorStatus: author.status,
         formerStaffNote: author.status === "FORMER_STAFF" ? author.note : null,
+        postedAt: m.dateMs === undefined ? null : new Date(m.dateMs),
     });
     if (!hit) return "duplicate";
 
@@ -93,5 +101,6 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
         throw err;
     }
     await d.repo.setGroupMessageId(hit.id, groupMessageId);
+    d.stats?.notified(m.tgChatId);
     return "notified";
 }

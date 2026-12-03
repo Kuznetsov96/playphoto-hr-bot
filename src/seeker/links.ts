@@ -3,7 +3,7 @@ export type ParsedChatLink =
     | { kind: "invite"; hash: string }
     | { kind: "invalid"; reasonUk: string };
 
-const NOT_A_LINK = "не схоже на посилання на чат";
+const NOT_A_LINK = "not a chat link";
 const USERNAME = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
 
 /** Розбирає посилання на чат: t.me/<нік>, @нік, t.me/+хеш, t.me/joinchat/хеш. */
@@ -31,7 +31,7 @@ export function parseChatLink(input: string): ParsedChatLink {
         return hash ? { kind: "invite", hash } : { kind: "invalid", reasonUk: NOT_A_LINK };
     }
     if (!USERNAME.test(first)) return { kind: "invalid", reasonUk: NOT_A_LINK };
-    if (/_bot$/i.test(first)) return { kind: "invalid", reasonUk: "це бот, а не чат" };
+    if (/_bot$/i.test(first)) return { kind: "invalid", reasonUk: "this is a bot, not a chat" };
     return { kind: "public", username: first };
 }
 

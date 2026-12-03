@@ -1,7 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import type { SeekerChatState } from "@prisma/client";
 import { TELEGRAM_MESSAGE_LIMIT } from "../constants/telegram-limits.js";
-import { ukPlural } from "../utils/uk-plural.js";
 import type { OurCity } from "./classifier.js";
 import { messageUrl, profileUrl } from "./links.js";
 import type { SeekerHitView } from "./repository.js";
@@ -13,7 +12,6 @@ export interface CardView {
 
 export interface CityRow {
     key: string;
-    uk: string;
     active: boolean;
     chatCount: number;
 }
@@ -27,25 +25,109 @@ export interface ChatRow {
     active: boolean;
     state: SeekerChatState;
     stateDetail: string | null;
+    /** false — the chat's city is paused (unknown = searching). */
+    cityActive?: boolean;
 }
+
+/** A row that is not joined yet and will not be while the chat or its city is paused. */
+const pausedPending = (chat: ChatRow) => chat.state === "PENDING_JOIN" && (!chat.active || chat.cityActive === false);
 
 /**
  * Тексти повідомлення «Вступаємо…» в особистому чаті. Підсумок (вступили / чекаємо / не вийшло / вийшли)
  * пише лише читач (seeker-main); обробник налаштувань — тільки «Ще вступаємо…» по тайм-ауту.
  */
-const SEEKER_FAILED = "Не вийшло";
+const SEEKER_FAILED = "Failed";
 
 /** Єдині тексти стану вступу: і в повідомленні того, хто додав чат, і на екрані чату. */
 export const SEEKER_CHAT_TEXTS = {
-    joining: "Вступаємо…",
-    stillJoining: "Ще вступаємо, результат прийде сюди",
-    joined: "Вступили, читаємо з цієї хвилини",
-    awaiting: "Чат закритий, чекаємо схвалення адміна",
+    joining: "Joining…",
+    stillJoining: "Still joining, the result will appear here",
+    joined: "Joined, reading from now on",
+    awaiting: "The chat is closed, waiting for admin approval",
     failedShort: SEEKER_FAILED,
     failed: (reason: string) => `${SEEKER_FAILED}: ${reason}`,
-    left: "Вийшли з чату",
-    approvalExpired: "Адмін не схвалив за 14 днів",
+    left: "Left the chat",
+    approvalExpired: "Admin did not approve within 14 days",
 } as const;
+
+/** Причина відмови, коли той самий чат уже доданий іншим рядком; такі рядки в списку міста не показуємо. */
+export const DUPLICATE_CHAT_DETAIL = "Already added";
+/** Той самий текст до перекладу: у базі ще можуть лежати такі рядки. */
+const LEGACY_DUPLICATE_DETAIL = "Цей чат уже читаємо";
+
+export const isDuplicateFailure = (chat: { state: SeekerChatState; stateDetail: string | null }) =>
+    chat.state === "FAILED" && (chat.stateDetail === DUPLICATE_CHAT_DETAIL || chat.stateDetail === LEGACY_DUPLICATE_DETAIL);
+
+/** The reader is no longer a member of a chat it read (captcha bot, kick, ban). */
+export const REMOVED_DETAIL = "Removed from the chat (captcha or admin?)";
+export const isRemovedFailure = (chat: { state: SeekerChatState; stateDetail: string | null }) =>
+    chat.state === "FAILED" && chat.stateDetail === REMOVED_DETAIL;
+
+/** A broadcast channel, not a group chat: never joined. */
+export const CHANNEL_DETAIL = "This is a channel, not a chat";
+
+/** PENDING_JOIN after "I passed the captcha": only a membership check, never a join. */
+export const RECHECK_DETAIL = "recheck";
+
+/** "I passed the captcha" — the same callback in the removed notice (DM and group) and on the chat screen. */
+export const CAPTCHA_BUTTON = "I passed the captcha";
+export const captchaCallback = (chatId: string) => `sk:cap:${chatId}`;
+/** Те саме з екрана чату в налаштуваннях: після натискання екран перемальовується, а не втрачає кнопки. */
+export const captchaScreenCallback = (chatId: string) => `sk:capc:${chatId}`;
+export const captchaKeyboard = (chatId: string) => new InlineKeyboard().text(CAPTCHA_BUTTON, captchaCallback(chatId));
+
+export const radarNotices = {
+    removed: (label: string) =>
+        `Removed from ${label}. Open the chat on the reader's phone, pass the captcha, then tap the button below.`,
+    stillRemoved: (label: string) =>
+        `The reader is still not in ${label}. Open the chat on the reader's phone, pass the captcha, then tap the button below.`,
+    back: (label: string) => `Back in ${label} — reading again.`,
+    restricted: (untilMs: number, nowMs: number) =>
+        `Telegram limited the reader account for joining. Joins paused until ~${formatQueueTime(untilMs, nowMs)} (Kyiv time); reading continues.`,
+    groupUnreachable: (error: string) => `Talent Radar can't post to the group: ${error}. Check that the bot is still an admin.`,
+};
+
+/** Marker kept in stateDetail of a PENDING_JOIN row that cannot be attempted yet: `queued:<epoch ms>`. */
+const QUEUED_PREFIX = "queued:";
+export const queuedDetail = (untilMs: number) => `${QUEUED_PREFIX}${untilMs}`;
+/** A paused chat or city: the row waits for Resume, no time estimate. */
+export const PAUSED_QUEUE_DETAIL = `${QUEUED_PREFIX}paused`;
+/** Any queue marker (time or paused): the reader already told the person why the join waits. */
+export const isQueueMarker = (detail: string | null) => !!detail?.startsWith(QUEUED_PREFIX);
+export function queuedUntil(detail: string | null): number | null {
+    if (!detail?.startsWith(QUEUED_PREFIX)) return null;
+    const rest = detail.slice(QUEUED_PREFIX.length);
+    if (!/^\d+$/.test(rest)) return null;
+    const n = Number(rest);
+    return Number.isFinite(n) ? n : null;
+}
+
+const kyivParts = (ms: number) => {
+    const p = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(new Date(ms));
+    const get = (t: string) => p.find((x) => x.type === t)!.value;
+    return { hm: `${get("hour") === "24" ? "00" : get("hour")}:${get("minute")}`, day: Date.UTC(Number(get("year")), Number(get("month")) - 1, Number(get("day"))), dm: `${get("day")}.${get("month")}` };
+};
+
+/** "17:21", "17:21 tomorrow" or "17:21 on 05.12" in Kyiv time, relative to now. */
+export function formatQueueTime(ms: number, nowMs: number): string {
+    const t = kyivParts(ms);
+    const days = Math.round((t.day - kyivParts(nowMs).day) / 86_400_000);
+    if (days <= 0) return t.hm;
+    return days === 1 ? `${t.hm} tomorrow` : `${t.hm} on ${t.dm}`;
+}
+
+export const queuedText = {
+    limit: (max: number, untilMs: number, nowMs: number) =>
+        `Queued — daily join limit reached (${max} per day). Will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    flood: (untilMs: number, nowMs: number) =>
+        `Queued — Telegram asked us to wait. Will try at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    restricted: (untilMs: number, nowMs: number) =>
+        `Queued — Telegram limited joins for the reader account. Will try at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    window: (untilMs: number, nowMs: number) =>
+        `Queued — the reader joins chats only 09:00–22:00 Kyiv time. Will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    generic: (untilMs: number, nowMs: number) => `Queued — will join at about ${formatQueueTime(untilMs, nowMs)} (Kyiv time).`,
+    paused: "Queued — the chat or its city is paused. The reader will join after Resume.",
+};
 
 /** Скільки секунд-вікно «Скасувати» живе після відмітки (мс). */
 export const SEEKER_UNDO_MS = 8000;
@@ -65,16 +147,29 @@ function short(text: string, max = SHORT_MAX): string {
 }
 
 function chatLabel(chat: { title: string | null; username: string | null }): string {
-    return short(chat.title ?? (chat.username ? `@${chat.username}` : "Чат без назви"));
+    return short(chat.title ?? (chat.username ? `@${chat.username}` : "Untitled chat"));
 }
 
 function authorName(hit: SeekerHitView): string {
-    return short(hit.authorName?.trim() || "Без імені");
+    return short(hit.authorName?.trim() || "No name");
 }
 
 function kyivTime(date: Date | null): string {
     if (!date) return "";
     return new Intl.DateTimeFormat("uk-UA", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Europe/Kyiv" }).format(date);
+}
+
+/** Від цього віку повідомлення на момент картки під шапкою — коли його надіслано (догін, опитування). */
+export const POSTED_NOTE_AFTER_MS = 30 * 60_000;
+
+/** «posted 03.12 08:15» за Києвом, якщо повідомлення старше 30 хв на момент картки; інакше null. */
+export function postedNote(postedAt: Date | null | undefined, cardAt: Date): string | null {
+    if (!postedAt || cardAt.getTime() - postedAt.getTime() < POSTED_NOTE_AFTER_MS) return null;
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Kyiv",
+    }).formatToParts(postedAt);
+    const v = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `posted ${v("day")}.${v("month")} ${v("hour")}:${v("minute")}`;
 }
 
 /** Текст цілком; якщо не влазить у ліміт Telegram — обрізається разом із шапкою. */
@@ -97,29 +192,31 @@ function fitMessage(head: string, quoted: string | null): string {
 export function renderHitCard(hit: SeekerHitView): CardView {
     const nick = hit.authorUsername;
     const lines = [`🔎 ${esc(short(hit.cityUk))} · «${esc(chatLabel({ title: hit.chatTitle, username: hit.chatUsername }))}»`];
-    lines.push(nick ? `${esc(authorName(hit))} (@${esc(short(nick))})` : `${esc(authorName(hit))} · без ніка — написати можна через чат`);
+    lines.push(nick ? `${esc(authorName(hit))} (@${esc(short(nick))})` : `${esc(authorName(hit))} · no username · message them via the chat`);
 
     const marks: string[] = [];
-    if (hit.verdict === "UNCHECKED") marks.push("не перевірено");
-    if (hit.authorStatus === "CANDIDATE") marks.push("вже є в анкетах");
+    if (hit.verdict === "UNCHECKED") marks.push("unchecked");
+    if (hit.authorStatus === "CANDIDATE") marks.push("already a candidate");
     if (hit.authorStatus === "FORMER_STAFF" && hit.formerStaffNote) marks.push(esc(short(hit.formerStaffNote, 200)));
+    const posted = postedNote(hit.postedAt, hit.createdAt ?? new Date());
+    if (posted) marks.push(posted);
     if (marks.length) lines.push(marks.join(" · "));
 
     if (hit.repeatChatTitles.length) {
         const shown = hit.repeatChatTitles.slice(0, 3).map((t) => esc(short(t)));
         const more = hit.repeatChatTitles.length - shown.length;
-        lines.push(`Також писала в: ${shown.join(", ")}${more > 0 ? ` та ще ${more}` : ""}`);
+        lines.push(`Also posted in: ${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`);
     }
     const text = fitMessage(lines.join("\n"), hit.text);
 
     const kb = new InlineKeyboard();
     const link = hit.chatTgId !== null ? messageUrl(hit.chatUsername, hit.chatTgId, hit.tgMessageId) : null;
     const profile = profileUrl(nick);
-    if (profile) kb.url("Профіль", profile);
-    else if (link) kb.url("Чат", link);
-    if (profile && link) kb.url("Повідомлення", link);
+    if (profile) kb.url("Profile", profile);
+    else if (link) kb.url("Chat", link);
+    if (profile && link) kb.url("Message", link);
     if (profile || link) kb.row();
-    kb.text("Написала", `sk:c:${hit.id}`).text("Не підходить", `sk:r:${hit.id}`);
+    kb.text("Contacted", `sk:c:${hit.id}`).text("Not a fit", `sk:r:${hit.id}`);
     return { text, reply_markup: kb };
 }
 
@@ -129,89 +226,125 @@ export function renderHitCollapsed(hit: SeekerHitView, withUndo: boolean): CardV
     const name = esc(authorName(hit));
     const text =
         hit.status === "REJECTED"
-            ? `✕ ${name} · не підходить · ${who}, ${time}`
-            : `✓ ${name} · написала ${who}, ${time}`;
+            ? `✕ ${name} · not a fit · ${who}, ${time}`
+            : `✓ ${name} · contacted by ${who}, ${time}`;
     const kb = new InlineKeyboard();
-    if (withUndo) kb.text("Скасувати", `sk:u:${hit.id}`);
+    if (withUndo) kb.text("Undo", `sk:u:${hit.id}`);
     return { text, reply_markup: kb };
 }
 
-const chatsWord = (n: number) => `${n} ${ukPlural(n, { one: "чат", few: "чати", many: "чатів" })}`;
+const chatsWord = (n: number) => `${n} ${n === 1 ? "chat" : "chats"}`;
 
-export function renderSettingsHome(cities: CityRow[]): CardView {
+export function renderSettingsHome(cities: CityRow[], opts: { fromAdmin?: boolean } = {}): CardView {
     const kb = new InlineKeyboard();
     for (const c of cities) {
-        const state = c.active ? "шукаємо" : "на паузі";
-        const hint = c.chatCount === 0 ? " · додайте чат" : "";
-        kb.text(`${c.uk} · ${state}${hint}`, `sk:city:${c.key}`).row();
+        const state = c.active ? "Searching" : "Paused";
+        const hint = c.chatCount === 0 ? " · Add a chat" : "";
+        kb.text(`${c.key} · ${state}${hint}`, `sk:city:${c.key}`).row();
     }
-    kb.text("+ Додати чат", "sk:add");
-    const text = cities.length ? "<b>Пошук людей</b>" : "<b>Пошук людей</b>\n\nМіст поки немає.";
+    kb.text("+ Add chat", "sk:add");
+    if (opts.fromAdmin) kb.row().text("← Admin", "admin_radar_back");
+    const text = cities.length ? "<b>Talent Radar</b>" : "<b>Talent Radar</b>\n\nNo cities yet.";
     return { text, reply_markup: kb };
+}
+
+/** Позначка в списку міста: усе, що не є «читаємо зараз», видно одразу. */
+function listSuffix(chat: ChatRow): string {
+    if (pausedPending(chat)) return " · paused";
+    switch (chat.state) {
+        case "JOINED":
+            return chat.active ? "" : " · paused";
+        case "AWAITING_APPROVAL":
+            return " · awaiting approval";
+        case "FAILED":
+            return " · failed";
+        case "PENDING_JOIN": {
+            if (chat.stateDetail === RECHECK_DETAIL) return " · checking…";
+            const q = queuedUntil(chat.stateDetail);
+            return q === null || q <= Date.now() ? " · joining…" : ` · queued until ~${formatQueueTime(q, Date.now())}`;
+        }
+        case "PENDING_LEAVE":
+            return " · leaving…";
+        case "LEFT":
+            return " · left";
+    }
 }
 
 export function renderCityScreen(city: CityRow, chats: ChatRow[]): CardView {
-    const state = city.active ? "Шукаємо" : "На паузі";
-    const lines = [`<b>${esc(city.uk)}</b>`, `${state} · ${chatsWord(city.chatCount)}`];
-    if (city.chatCount === 0) lines.push("", "Додайте чат, щоб почати шукати.");
+    const state = city.active ? "Searching" : "Paused";
+    const lines = [`<b>${esc(city.key)}</b>`, `${state} · ${chatsWord(city.chatCount)}`];
+    if (city.chatCount === 0) lines.push("", "No chats yet.");
     const kb = new InlineKeyboard();
-    kb.text(city.active ? "Призупинити" : "Відновити", `sk:ct:${city.key}`).row();
+    kb.text("+ Add chat", `sk:addin:${city.key}`).row();
+    kb.text(city.active ? "Pause" : "Resume", `sk:ct:${city.key}`).row();
     for (const ch of chats) {
-        kb.text(`${chatLabel(ch)}${ch.active ? "" : " · пауза"}`, `sk:chat:${ch.id}`).row();
+        kb.text(`${chatLabel(ch)}${listSuffix({ ...ch, cityActive: city.active })}`, `sk:chat:${ch.id}`).row();
     }
-    kb.text("← Назад", "sk:home");
+    kb.text("← Back", "sk:home");
     return { text: lines.join("\n"), reply_markup: kb };
 }
 
 function stateWords(chat: ChatRow): string {
+    if (pausedPending(chat)) return "paused, will join after Resume";
     const detail = chat.stateDetail ? ` (${esc(chat.stateDetail)})` : "";
     switch (chat.state) {
         case "JOINED":
-            return chat.active ? "читаємо" : "на паузі";
-        case "PENDING_JOIN":
-            return "вступаємо…";
+            return chat.active ? "reading" : "paused";
+        case "PENDING_JOIN": {
+            if (chat.stateDetail === RECHECK_DETAIL) return "checking that the reader is back in the chat…";
+            const q = queuedUntil(chat.stateDetail);
+            return q === null || q <= Date.now() ? "joining…" : `queued until ~${formatQueueTime(q, Date.now())}`;
+        }
         case "AWAITING_APPROVAL":
-            return `чекаємо схвалення адміна${detail}`;
+            return `waiting for admin approval${detail}`;
         case "FAILED":
             return chat.stateDetail ? SEEKER_CHAT_TEXTS.failed(esc(chat.stateDetail)) : SEEKER_CHAT_TEXTS.failedShort;
         case "PENDING_LEAVE":
-            return "виходимо з чату…";
+            return "leaving the chat…";
         case "LEFT":
-            return "вийшли з чату";
+            return "left the chat";
     }
+}
+
+/** Чат уже доданий: показуємо його, а не створюємо другий. */
+export function renderDuplicateChat(chat: ChatRow): CardView {
+    const text = `Already added: <b>${esc(chatLabel(chat))}</b> · ${esc(chat.cityUk)} · ${stateWords(chat)}`;
+    const kb = new InlineKeyboard().text("Open chat", `sk:chat:${chat.id}`).row().text("← Back", "sk:home");
+    return { text, reply_markup: kb };
 }
 
 export function renderChatScreen(chat: ChatRow, stats: { hits7d: number; contacted7d: number }): CardView {
     const lines = [
         `<b>${esc(chatLabel(chat))}</b>`,
-        `Місто: ${esc(chat.cityUk)}`,
-        `Стан: ${stateWords(chat)}`,
+        `City: ${esc(chat.cityUk)}`,
+        `Status: ${stateWords(chat)}`,
         "",
-        `За 7 днів: ${stats.hits7d} ${ukPlural(stats.hits7d, { one: "сповіщення", few: "сповіщення", many: "сповіщень" })}, відмічено «Написала» — ${stats.contacted7d}`,
+        `Last 7 days: ${stats.hits7d} ${stats.hits7d === 1 ? "alert" : "alerts"}, marked "Contacted": ${stats.contacted7d}`,
     ];
-    const kb = new InlineKeyboard()
-        .text(chat.active ? "Призупинити" : "Відновити", `sk:cht:${chat.id}`)
+    const kb = new InlineKeyboard();
+    if (isRemovedFailure(chat)) kb.text(CAPTCHA_BUTTON, captchaScreenCallback(chat.id)).row();
+    kb.text(chat.active ? "Pause" : "Resume", `sk:cht:${chat.id}`)
         .row()
-        .text("Перенести в інше місто", `sk:mv:${chat.id}`)
+        .text("Move to another city", `sk:mv:${chat.id}`)
         .row()
-        .text("Видалити", `sk:del:${chat.id}`)
+        .text("Delete", `sk:del:${chat.id}`)
         .row()
-        .text("← Назад", `sk:city:${chat.city}`);
+        .text("← Back", `sk:city:${chat.city}`);
     return { text: lines.join("\n"), reply_markup: kb };
 }
 
 export function renderDeleteConfirm(chat: ChatRow): CardView {
-    const kb = new InlineKeyboard().text("Видалити", `sk:delok:${chat.id}`).row().text("← Назад", `sk:chat:${chat.id}`);
-    return { text: `Видалити чат <b>${esc(chatLabel(chat))}</b>? Читач вийде з нього.`, reply_markup: kb };
+    const kb = new InlineKeyboard().text("Delete", `sk:delok:${chat.id}`).row().text("← Back", `sk:chat:${chat.id}`);
+    return { text: `Delete chat <b>${esc(chatLabel(chat))}</b>? The reader will leave it.`, reply_markup: kb };
 }
 
-export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatId: string }): CardView {
+export function renderCityPicker(cities: OurCity[], purpose: "add" | { moveChatId: string }, heading?: string): CardView {
     const kb = new InlineKeyboard();
     for (const c of cities) {
-        kb.text(c.uk, purpose === "add" ? `sk:addc:${c.key}` : `sk:mvto:${purpose.moveChatId}:${c.key}`).row();
+        kb.text(c.key, purpose === "add" ? `sk:addc:${c.key}` : `sk:mvto:${purpose.moveChatId}:${c.key}`).row();
     }
-    kb.text("← Назад", purpose === "add" ? "sk:home" : `sk:chat:${purpose.moveChatId}`);
-    const text = purpose === "add" ? "<b>У якому місті цей чат?</b>" : "<b>У яке місто перенести чат?</b>";
+    kb.text("← Back", purpose === "add" ? "sk:home" : `sk:chat:${purpose.moveChatId}`);
+    const text = purpose === "add" ? `<b>${heading ?? "Which city is this chat in?"}</b>` : "<b>Which city should the chat move to?</b>";
     return { text, reply_markup: kb };
 }
 
@@ -223,9 +356,9 @@ export function renderCandidateLink(botUsername: string): string {
 /** Закріплене повідомлення групи: вхід у налаштування і одне посилання на анкету, яке копіюється дотиком. */
 export function renderGroupPin(botUsername: string): string {
     return [
-        "<b>Пошук людей</b>",
+        "<b>Talent Radar</b>",
         "",
-        "Посилання на анкету — торкніться, щоб скопіювати, і вставте у своє повідомлення:",
+        "Application form link: tap to copy it and paste it into your message:",
         `<code>${esc(renderCandidateLink(botUsername))}</code>`,
     ].join("\n");
 }
