@@ -16,10 +16,11 @@ import type { IncomingChatMessage, PipelineDeps } from "./seeker/pipeline.js";
 import { ReaderFatalError, createGramJsReader } from "./seeker/reader.js";
 import { seekerRepository } from "./seeker/repository.js";
 import {
-    catchUpChats, createCatchUpScheduler, createChatRouter, createCheckLimiter, createHistoryGate, createJoinPacing, parseApiId, parseMaxJoinsPerDay, parsePollPerHour,
+    catchUpChats, createCatchUpScheduler, createChatRouter, createCheckLimiter, createDeliveredIds, createJoinPacing, parseApiId, parseMaxJoinsPerDay, parsePollPerHour,
     pollChat, pollableChats, processChatActions, purgeOld, schedulePurge,
 } from "./seeker/runtime.js";
 import type { ChatRouter, Cursors, NotifyGroup, Send } from "./seeker/runtime.js";
+import { createHistoryGate, createRedisStampStore } from "./seeker/history-gate.js";
 import { createPoller } from "./seeker/poller.js";
 import type { Poller } from "./seeker/poller.js";
 import { createSeekerStats, scheduleStats } from "./seeker/stats.js";
@@ -89,7 +90,8 @@ async function main(): Promise<void> {
     const pollLimit = parsePollPerHour(SEEKER_CONFIG.pollPerHour);
     if (pollLimit.invalid) logger.warn({ event: "seeker.config_poll_limit_invalid", value: SEEKER_CONFIG.pollPerHour }, "SEEKER_POLL_PER_HOUR is invalid, using the default");
     // Одна межа GetHistory на процес (догін і опитування): переживає перепідключення, щоб рестарт сесії не обнуляв годину.
-    const historyGate = createHistoryGate(pollLimit.value, () => Date.now());
+    // Мітки запитів — у Redis: цикл рестартів не множить трафік GetHistory.
+    const historyGate = createHistoryGate({ budget: pollLimit.value, now: () => Date.now(), store: createRedisStampStore(redis) });
     const stats = createSeekerStats();
     const holder = `${hostname()}:${process.pid}:${randomUUID()}`;
     const api = new Api(BOT_TOKEN);
@@ -174,6 +176,16 @@ async function main(): Promise<void> {
         );
     };
 
+    /**
+     * Курсор опитування: до якого id історію прочитано GetHistory без пропусків (у пам'яті, на старті — з бази).
+     * Окремо від lastSeen: живе повідомлення 110 не ховає пропущені 101–109.
+     */
+    const pollCursor = new Map<string, number>();
+    /** Що вже прийшло живим потоком чи догоном: опитування не обробляє вдруге і не рахує пропущеним. */
+    const delivered = createDeliveredIds();
+    /** Чати, які саме читає догін чи опитування: той самий чат паралельно не читаємо. */
+    const historyLocks = new Set<string>();
+
     /** Зупинені читачі: догін старого підключення не ходить у мертвий клієнт. */
     const stoppedReaders = new WeakSet<object>();
 
@@ -194,6 +206,7 @@ async function main(): Promise<void> {
                 const res = await catchUpChats(seekerRepository, s.reader, {
                     feed: (m) => processMessage(s.router, m, "catch_up"),
                     gate: historyGate,
+                    locks: historyLocks,
                     onRemoved: (chat) => s.router.removed(chat),
                     now: () => new Date(),
                     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -215,17 +228,22 @@ async function main(): Promise<void> {
 
     /**
      * Живі повідомлення, догін і опитування — одна черга: повідомлення обробляються по одному.
-     * Повертає true, якщо повідомлення оброблено вперше; для опитування false — його вже приніс живий потік
-     * (курсор у пам'яті вже далі), конвеєр не запускається вдруге.
+     * Для опитування: seen — уже приходило живим потоком чи догоном (конвеєр удруге не запускається); unknown — чат ще
+     * не відомий роутеру (не обробляємо, курсор опитування стоїть); processed — оброблено.
      */
     let chain: Promise<unknown> = Promise.resolve();
-    const processMessage = (r: ChatRouter, m: IncomingChatMessage, source: StatsSource): Promise<boolean> => {
-        const run = async () => {
+    const processMessage = (r: ChatRouter, m: IncomingChatMessage, source: StatsSource): Promise<"processed" | "seen" | "unknown"> => {
+        const run = async (): Promise<"processed" | "seen" | "unknown"> => {
             const key = String(m.tgChatId);
-            if (source === "poll" && (lastSeen.get(key) ?? 0) >= m.messageId) return false;
+            const at = Date.now();
+            if (source === "poll") {
+                if (delivered.has(key, m.messageId, at)) return "seen";
+                if (!r.knows(m.tgChatId)) return "unknown";
+            }
             if (r.knows(m.tgChatId)) {
                 stats.message(m.tgChatId, source);
-                if (source === "live") current?.poller.noteLive(m.tgChatId, Date.now());
+                if (source !== "poll") delivered.mark(key, m.messageId, at);
+                if (source === "live") current?.poller.noteLive(m.tgChatId, at);
             }
             const accepted = r.accept(m);
             if (accepted) {
@@ -234,7 +252,7 @@ async function main(): Promise<void> {
             }
             // Чат на паузі теж посуваємо: після Resume пропущене за паузу не доганяється.
             if (r.knows(m.tgChatId)) await bumpLastSeen(m.tgChatId, m.messageId);
-            return true;
+            return "processed";
         };
         const next = chain.then(run);
         chain = next.catch(() => {});
@@ -243,7 +261,10 @@ async function main(): Promise<void> {
 
     stopStats = scheduleStats(() => {
         const snap = stats.flush({ cursors: lastSeen, bands: current && !current.stopped() ? current.poller.bands() : new Map() });
-        logger.info({ event: "seeker.stats", chats: snap.chats, totals: snap.totals, historyPerHour: historyGate.used(Date.now()) }, "seeker hourly stats");
+        void historyGate.used(Date.now()).then(
+            (historyPerHour) => logger.info({ event: "seeker.stats", chats: snap.chats, totals: snap.totals, historyPerHour }, "seeker hourly stats"),
+            () => logger.info({ event: "seeker.stats", chats: snap.chats, totals: snap.totals, historyPerHour: null }, "seeker hourly stats"),
+        );
     });
 
     await superviseSeeker({
@@ -273,6 +294,7 @@ async function main(): Promise<void> {
                 const key = String(row.tgChatId);
                 fromDb.set(key, row.lastSeenMessageId);
                 if ((lastSeen.get(key) ?? 0) < row.lastSeenMessageId) lastSeen.set(key, row.lastSeenMessageId);
+                if (!pollCursor.has(key)) pollCursor.set(key, row.lastSeenMessageId);
             }
             let stopped = false;
             const isStopped = () => stopped || router !== r || stoppedReaders.has(reader);
@@ -290,11 +312,14 @@ async function main(): Promise<void> {
                 async poll(row) {
                     if (isStopped()) return { kind: "failed" };
                     const key = String(row.tgChatId);
-                    const mem = lastSeen.get(key);
-                    const cursor = mem === undefined ? row.lastSeenMessageId : Math.max(mem, row.lastSeenMessageId ?? 0);
+                    const cursor = pollCursor.get(key) ?? row.lastSeenMessageId;
                     try {
                         const res = await pollChat(seekerRepository, reader, row, {
-                            feed: (m) => processMessage(r, m, "poll"),
+                            feed: async (m) => {
+                                const x = await processMessage(r, m, "poll");
+                                return x === "processed" ? "missed" : x;
+                            },
+                            locks: historyLocks,
                             onRemoved: (chat) => r.removed(chat),
                             now: () => new Date(),
                             stopped: isStopped,
@@ -302,7 +327,10 @@ async function main(): Promise<void> {
                             gate: historyGate,
                             cursor,
                         });
-                        if (res.kind === "ok") stats.poll(row.tgChatId!, res.missed);
+                        if (res.kind === "ok") {
+                            stats.poll(row.tgChatId!, res.missed);
+                            if (res.cursor !== null && res.cursor > (pollCursor.get(key) ?? 0)) pollCursor.set(key, res.cursor);
+                        }
                         return res;
                     } catch (err) {
                         if (err instanceof ReaderFatalError) {

@@ -85,6 +85,7 @@ export async function handleIncoming(m: IncomingChatMessage, d: PipelineDeps): P
         verdict: verdict.kind === "seeker" ? "SEEKER" : "UNCHECKED",
         authorStatus: author.status,
         formerStaffNote: author.status === "FORMER_STAFF" ? author.note : null,
+        postedAt: m.dateMs === undefined ? null : new Date(m.dateMs),
     });
     if (!hit) return "duplicate";
 

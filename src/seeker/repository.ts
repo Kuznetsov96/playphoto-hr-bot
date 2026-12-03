@@ -16,6 +16,8 @@ export interface NewHit {
     verdict: SeekerVerdict;
     authorStatus: SeekerAuthorStatus;
     formerStaffNote: string | null;
+    /** Коли повідомлення надіслано в чат; null — невідомо. */
+    postedAt?: Date | null;
 }
 
 export interface NewChat {

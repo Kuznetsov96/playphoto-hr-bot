@@ -5,6 +5,7 @@ import { parseChatLink } from "./links.js";
 import type { IncomingChatMessage } from "./pipeline.js";
 import { DUPLICATE_CHAT_DETAIL, ReaderFatalError, ReaderFloodWait, ReaderRestricted } from "./reader.js";
 import type { ChatInfo, HistoryItem, HistoryResult, InspectResult, JoinResult, ReaderPort } from "./reader.js";
+import type { HistoryGate } from "./history-gate.js";
 import type { ChatStatePatch, SeekerRepository } from "./repository.js";
 import {
     CHANNEL_DETAIL, PAUSED_QUEUE_DETAIL, RECHECK_DETAIL, REMOVED_DETAIL, SEEKER_CHAT_TEXTS, isRemovedFailure, queuedDetail, queuedText, queuedUntil, radarNotices,
@@ -938,75 +939,21 @@ export function parsePollPerHour(raw: string | undefined): { value: number; inva
     return { value: Math.min(POLL_PER_HOUR_MAX, Math.max(POLL_PER_HOUR_MIN, Number(s))), invalid: false };
 }
 
-/**
- * Спільна межа messages.GetHistory (догін і опитування): не більше одного запиту в польоті й не більше budget
- * за будь-яку ковзну годину.
- */
-export interface HistoryGate {
-    /** Чи є місце в межі зараз (нічого не бере). */
-    canTake(nowMs: number): boolean;
-    /** Коли звільниться місце (nowMs, якщо вже є). */
-    nextFreeAt(nowMs: number): number;
-    /** Скільки запитів за останню годину. */
-    used(nowMs: number): number;
-    readonly budget: number;
-    /** Один запит у польоті: fn отримує take() — взяти місце перед запитом (false — межа вичерпана, запиту не слати). */
-    exclusive<T>(fn: (take: () => boolean) => Promise<T>): Promise<T>;
-}
-
-export function createHistoryGate(budget: number, now: () => number): HistoryGate {
-    const stamps: number[] = [];
-    let chain: Promise<unknown> = Promise.resolve();
-    const prune = (nowMs: number) => {
-        while (stamps.length && stamps[0]! <= nowMs - HOUR_MS) stamps.shift();
-    };
-    return {
-        budget,
-        canTake(nowMs) {
-            prune(nowMs);
-            return stamps.length < budget;
-        },
-        nextFreeAt(nowMs) {
-            prune(nowMs);
-            return stamps.length < budget ? nowMs : stamps[stamps.length - budget]! + HOUR_MS + 1;
-        },
-        used(nowMs) {
-            prune(nowMs);
-            return stamps.length;
-        },
-        exclusive(fn) {
-            const take = () => {
-                const at = now();
-                prune(at);
-                if (stamps.length >= budget) return false;
-                stamps.push(at);
-                return true;
-            };
-            const run = chain.then(() => fn(take));
-            chain = run.catch(() => {});
-            return run;
-        },
-    };
-}
-
 type HistoryCall = (minId: number, beforeId?: number) => Promise<HistoryResult | "budget">;
-
-function historyCall(reader: Pick<ReaderPort, "history">, tgChatId: bigint, gate: HistoryGate | undefined): HistoryCall {
-    const call = (minId: number, beforeId?: number) =>
-        beforeId === undefined ? reader.history(tgChatId, minId, CATCH_UP_LIMIT) : reader.history(tgChatId, minId, CATCH_UP_LIMIT, beforeId);
-    if (!gate) return call;
-    return (minId, beforeId) => gate.exclusive(async (take) => (take() ? call(minId, beforeId) : "budget"));
-}
 
 export type FetchResult =
     | { kind: "removed"; code: string; requests: number }
-    | { kind: "budget"; requests: number }
+    /** Межа запитів: нічого не оброблено, курсор стоїть; needed — скільки місць дочекатися перед повтором. */
+    | { kind: "budget"; requests: number; needed: number }
     | { kind: "ok"; items: HistoryItem[]; truncated: boolean; requests: number };
+
+const MAX_PAGES = Math.ceil(CHAT_READ_CAP / CATCH_UP_LIMIT);
 
 /**
  * Нове над курсором: найновіша сторінка (100), і поки сторінка повна, не дійшли до курсора, до межі 12 год чи до cap —
  * наступна, старіша (offset_id). Повертає від старших до новіших; понад cap — лише найновіші cap (truncated).
- * Курсора немає (чат ще нічого не дав) — одна найновіша сторінка.
+ * Курсора немає (чат ще нічого не дав) — одна найновіша сторінка. З gate увесь прохід тримає межу (між сторінками
+ * 2–6 с); межа вичерпалась посеред проходу — budget: часткові сторінки відкидаються, курсор не рухається.
  */
 export async function fetchSince(
     reader: Pick<ReaderPort, "history">,
@@ -1014,12 +961,26 @@ export async function fetchSince(
     cursor: number | null,
     o: { now: () => Date; gate?: HistoryGate; cap?: number },
 ): Promise<FetchResult> {
+    if (!o.gate) return fetchPages(reader, tgChatId, cursor, o, async () => true);
+    return o.gate.exclusive((take) => fetchPages(reader, tgChatId, cursor, o, take));
+}
+
+async function fetchPages(
+    reader: Pick<ReaderPort, "history">,
+    tgChatId: bigint,
+    cursor: number | null,
+    o: { now: () => Date; cap?: number },
+    take: () => Promise<boolean>,
+): Promise<FetchResult> {
     const cap = o.cap ?? CHAT_READ_CAP;
-    const call = historyCall(reader, tgChatId, o.gate);
+    const call: HistoryCall = async (minId, beforeId) => {
+        if (!(await take())) return "budget";
+        return beforeId === undefined ? reader.history(tgChatId, minId, CATCH_UP_LIMIT) : reader.history(tgChatId, minId, CATCH_UP_LIMIT, beforeId);
+    };
     const floor = cursor ?? 0;
     const oldest = o.now().getTime() - CATCH_UP_MAX_AGE_MS;
     const first = await call(floor);
-    if (first === "budget") return { kind: "budget", requests: 0 };
+    if (first === "budget") return { kind: "budget", requests: 0, needed: 1 };
     let requests = 1;
     if (first.kind === "removed") return { kind: "removed", code: first.code, requests };
     const all = new Map<number, HistoryItem>();
@@ -1037,10 +998,8 @@ export async function fetchSince(
             break;
         }
         const next = await call(floor, lowest);
-        if (next === "budget") {
-            truncated = true;
-            break;
-        }
+        // Посеред проходу межа скінчилась: нічого не обробляємо, повтор — коли влізе весь прохід.
+        if (next === "budget") return { kind: "budget", requests, needed: MAX_PAGES };
         requests++;
         if (next.kind === "removed") return { kind: "removed", code: next.code, requests };
         page = next.items.filter((it) => it.id < lowest);
@@ -1064,7 +1023,7 @@ async function feedItems(
     row: SeekerChat,
     cursor: number,
     items: HistoryItem[],
-    o: { feed: (m: IncomingChatMessage) => Promise<unknown>; now: () => Date; stopped: () => boolean; event: string },
+    o: { feed: (m: IncomingChatMessage) => Promise<unknown>; now: () => Date; stopped: () => boolean; event: string; halt?: (result: unknown) => boolean },
 ): Promise<{ done: number; fed: number; broke: boolean; results: unknown[] }> {
     const oldest = o.now().getTime() - CATCH_UP_MAX_AGE_MS;
     let done = cursor;
@@ -1079,7 +1038,13 @@ async function feedItems(
         }
         if (it.message && it.dateMs >= oldest) {
             try {
-                results.push(await o.feed(it.message));
+                const result = await o.feed(it.message);
+                // Повідомлення не можна обробити зараз (чат ще не відомий роутеру): стоп, курсор перед ним.
+                if (o.halt?.(result)) {
+                    broke = true;
+                    break;
+                }
+                results.push(result);
                 fed++;
             } catch (err) {
                 // Без тексту повідомлення: лише id і причина.
@@ -1124,6 +1089,8 @@ export async function catchUpChats(
         random?: Random;
         cursors?: Cursors;
         gate?: HistoryGate;
+        /** Чати, які зараз читає опитування (або догін): той самий чат паралельно не читаємо. */
+        locks?: Set<string>;
     },
 ): Promise<CatchUpResult> {
     const random = opts.random ?? Math.random;
@@ -1154,40 +1121,69 @@ export async function catchUpChats(
             leftover.set(key, cursor);
             continue;
         }
+        if (opts.locks?.has(key)) {
+            // Чат саме опитується — доженемо наступним догоном.
+            leftover.set(key, cursor);
+            continue;
+        }
+        opts.locks?.add(key);
+        try {
+            const r = await catchUpOne(repo, reader, row, cursor, opts);
+            if (r.halt) halt = true;
+            if (r.leftover !== null) leftover.set(key, r.leftover);
+            if (r.read) chats++;
+            fed += r.fed;
+            if (r.overBudget) logger.warn({ event: "seeker.catch_up.over_budget", chats: rows.length - i }, "seeker catch-up hit the hourly history budget");
+        } finally {
+            opts.locks?.delete(key);
+        }
+    }
+    logger.info({ event: "seeker.catch_up.done", chats, fed, leftover: leftover.size }, "seeker catch-up done");
+    return { chats, fed, leftover };
+}
+
+async function catchUpOne(
+    repo: Pick<SeekerRepository, "bumpLastSeen">,
+    reader: Pick<ReaderPort, "history">,
+    row: SeekerChat,
+    cursor: number,
+    opts: { feed: (m: IncomingChatMessage) => Promise<unknown>; onRemoved: (chat: SeekerChat) => Promise<void>; now: () => Date; stopped: () => boolean; pacing: JoinPacing; gate?: HistoryGate },
+): Promise<{ halt: boolean; leftover: number | null; read: boolean; fed: number; overBudget: boolean }> {
+    const out = { halt: false, leftover: null as number | null, read: false, fed: 0, overBudget: false };
+    {
         let res: FetchResult;
         try {
             res = await fetchSince(reader, row.tgChatId!, cursor, { now: opts.now, ...(opts.gate ? { gate: opts.gate } : {}) });
         } catch (err) {
             if (err instanceof ReaderFatalError) throw err;
-            leftover.set(key, cursor);
+            out.leftover = cursor;
             if (err instanceof ReaderFloodWait) {
                 await opts.pacing.setFloodUntil(floodEnd(opts.now, err));
                 logger.warn({ event: "seeker.flood_wait", seconds: err.seconds, op: "history" }, "seeker flood wait");
-                halt = true;
-                continue;
+                out.halt = true;
+                return out;
             }
             logger.warn({ event: "seeker.catch_up.failed", chatId: row.id, error: err instanceof Error ? err.message : String(err) }, "seeker catch-up failed for a chat");
-            continue;
+            return out;
         }
         if (res.kind === "budget") {
-            // Межа запитів на годину вичерпана: решту доженемо наступного разу.
-            halt = true;
-            leftover.set(key, cursor);
-            logger.warn({ event: "seeker.catch_up.over_budget", chats: rows.length - i }, "seeker catch-up hit the hourly history budget");
-            continue;
+            // Межа запитів вичерпана: решту доженемо наступного разу.
+            out.halt = true;
+            out.overBudget = true;
+            out.leftover = cursor;
+            return out;
         }
-        chats++;
+        out.read = true;
         if (res.kind === "removed") {
             await opts.onRemoved(row);
-            continue;
+            return out;
         }
         if (res.truncated) logger.warn({ event: "seeker.poll.truncated", source: "catch_up", chatId: row.id, cap: CHAT_READ_CAP, newest: res.items.at(-1)?.id ?? null }, "seeker history truncated at the per-run cap");
         const r = await feedItems(repo, row, cursor, res.items, { feed: opts.feed, now: opts.now, stopped: opts.stopped, event: "seeker.catch_up.feed_failed" });
-        fed += r.fed;
-        if (r.broke) leftover.set(key, r.done);
+        out.fed = r.fed;
+        if (r.broke) out.leftover = r.done;
     }
-    logger.info({ event: "seeker.catch_up.done", chats, fed, leftover: leftover.size }, "seeker catch-up done");
-    return { chats, fed, leftover };
+    return out;
 }
 
 /** Чати для опитування: JOINED, увімкнені, з tgChatId, місто не на паузі. */
@@ -1196,31 +1192,90 @@ export async function pollableChats(repo: Pick<SeekerRepository, "chatsInStates"
     return (await repo.chatsInStates(["JOINED"])).filter((row) => row.active && row.tgChatId !== null && !paused.has(row.city));
 }
 
+export const DELIVERED_TTL_MS = 13 * 60 * 60_000;
+export const DELIVERED_MAX_PER_CHAT = 1000;
+
+/**
+ * Id повідомлень, які вже прийшли живим потоком (чи догоном), по чатах: опитування їх не обробляє вдруге і не рахує
+ * пропущеними. На чат — не більше 1000 і не старші 13 год.
+ */
+export function createDeliveredIds(o: { ttlMs?: number; maxPerChat?: number } = {}) {
+    const ttl = o.ttlMs ?? DELIVERED_TTL_MS;
+    const max = o.maxPerChat ?? DELIVERED_MAX_PER_CHAT;
+    const byChat = new Map<string, Map<number, number>>();
+    return {
+        mark(key: string, id: number, atMs: number): void {
+            let ids = byChat.get(key);
+            if (!ids) {
+                ids = new Map();
+                byChat.set(key, ids);
+            }
+            ids.delete(id);
+            ids.set(id, atMs);
+            // Map зберігає порядок вставки: найстаріші — першими.
+            for (const [old, at] of ids) {
+                if (ids.size <= max && at > atMs - ttl) break;
+                ids.delete(old);
+            }
+        },
+        has(key: string, id: number, nowMs: number): boolean {
+            const at = byChat.get(key)?.get(id);
+            return at !== undefined && at > nowMs - ttl;
+        },
+        size: (key: string) => byChat.get(key)?.size ?? 0,
+    };
+}
+
 export type PollOutcome =
-    | { kind: "ok"; fetched: number; missed: number; requests: number; truncated: boolean }
+    /** cursor — до якого id історію прочитано без пропусків (курсор опитування). */
+    | { kind: "ok"; fetched: number; missed: number; requests: number; truncated: boolean; cursor: number | null }
     | { kind: "removed" }
     | { kind: "flood"; until: number }
-    | { kind: "budget" }
+    | { kind: "budget"; needed: number }
+    /** Чат саме читає догін. */
+    | { kind: "busy" }
     | { kind: "failed" };
 
 /**
- * Опитування одного чату тим самим шляхом, що й догін: fetchSince від курсора (cursor; без нього — lastSeenMessageId),
- * feed від старших до новіших. feed повертає true, якщо повідомлення живим потоком не приходило (пропущене).
- * FLOOD_WAIT — спільний із вступами (Redis).
+ * Що опитування зробило з повідомленням: missed — живий потік його не приносив (оброблено); seen — уже приходило
+ * (не обробляємо вдруге); unknown — чат ще не відомий роутеру: стоп, курсор перед цим повідомленням.
+ */
+export type PollFeedResult = "missed" | "seen" | "unknown";
+
+/**
+ * Опитування одного чату тим самим шляхом, що й догін: fetchSince від курсора опитування (cursor; без нього —
+ * lastSeenMessageId), feed від старших до новіших. FLOOD_WAIT — спільний із вступами (Redis). Курсор у базі — лише вперед.
  */
 export async function pollChat(
     repo: Pick<SeekerRepository, "bumpLastSeen">,
     reader: Pick<ReaderPort, "history">,
     row: SeekerChat,
     opts: {
-        feed: (m: IncomingChatMessage) => Promise<boolean>;
+        feed: (m: IncomingChatMessage) => Promise<PollFeedResult>;
         onRemoved: (chat: SeekerChat) => Promise<void>;
         now: () => Date;
         stopped: () => boolean;
         pacing: JoinPacing;
         gate: HistoryGate;
         cursor?: number | null;
+        locks?: Set<string>;
     },
+): Promise<PollOutcome> {
+    const key = String(row.tgChatId);
+    if (opts.locks?.has(key)) return { kind: "busy" };
+    opts.locks?.add(key);
+    try {
+        return await pollLocked(repo, reader, row, opts);
+    } finally {
+        opts.locks?.delete(key);
+    }
+}
+
+async function pollLocked(
+    repo: Pick<SeekerRepository, "bumpLastSeen">,
+    reader: Pick<ReaderPort, "history">,
+    row: SeekerChat,
+    opts: Parameters<typeof pollChat>[3],
 ): Promise<PollOutcome> {
     const cursor = opts.cursor !== undefined ? opts.cursor : row.lastSeenMessageId;
     let res: FetchResult;
@@ -1237,15 +1292,17 @@ export async function pollChat(
         logger.warn({ event: "seeker.poll.failed", chatId: row.id, error: err instanceof Error ? err.message : String(err) }, "seeker poll failed for a chat");
         return { kind: "failed" };
     }
-    if (res.kind === "budget") return { kind: "budget" };
+    if (res.kind === "budget") return { kind: "budget", needed: res.needed };
     if (res.kind === "removed") {
         await opts.onRemoved(row);
         return { kind: "removed" };
     }
     if (res.truncated) logger.warn({ event: "seeker.poll.truncated", source: "poll", chatId: row.id, cap: CHAT_READ_CAP, newest: res.items.at(-1)?.id ?? null }, "seeker history truncated at the per-run cap");
-    const r = await feedItems(repo, row, cursor ?? 0, res.items, { feed: opts.feed, now: opts.now, stopped: opts.stopped, event: "seeker.poll.feed_failed" });
-    const missed = r.results.filter((x) => x === true).length;
-    return { kind: "ok", fetched: r.fed, missed, requests: res.requests, truncated: res.truncated };
+    const r = await feedItems(repo, row, cursor ?? 0, res.items, {
+        feed: opts.feed, now: opts.now, stopped: opts.stopped, event: "seeker.poll.feed_failed", halt: (x) => x === "unknown",
+    });
+    const missed = r.results.filter((x) => x === "missed").length;
+    return { kind: "ok", fetched: r.fed, missed, requests: res.requests, truncated: res.truncated, cursor: r.done > (cursor ?? 0) ? r.done : cursor };
 }
 
 /** Найменший курсор із двох знімків: догін починається з найранішого пропущеного. */

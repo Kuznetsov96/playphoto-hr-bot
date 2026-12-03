@@ -9,8 +9,14 @@ const { ReaderFatalError, ReaderFloodWait, ReaderRestricted } = await import("..
 const {
     acquireLock, renewLock, releaseLock, haltKey, parseApiId, createJoinPacing, processChatActions, purgeOld, schedulePurge, PURGE_INTERVAL_MS,
     createChatRouter, createCheckLimiter, catchUpChats, createCatchUpScheduler, mergeCursors, RENEW_LOCK_SCRIPT, RELEASE_LOCK_SCRIPT, parseMaxJoinsPerDay,
-    fetchSince, pollChat, pollableChats, createHistoryGate, parsePollPerHour,
+    fetchSince, pollChat, pollableChats, parsePollPerHour, createDeliveredIds,
 } = await import("../runtime.js");
+const { createHistoryGate: makeGate } = await import("../history-gate.js");
+/** Межа зі своїм годинником: пауза між запитами посуває лише його (годинник тесту стоїть). */
+const createHistoryGate = (budget: number, _now: () => number) => {
+    let t = T0;
+    return makeGate({ budget, now: () => t, sleep: async (ms) => { t += ms; }, random: () => 0 });
+};
 const { kyivWallToUtc } = await import("../join-window.js");
 
 const T0 = new Date("2026-12-02T10:00:00Z").getTime(); // 12:00 Київ
@@ -1059,11 +1065,11 @@ describe("polling: paging, dedupe, flood", () => {
         const reader = { history: chatHistory(5000) };
         const fed: number[] = [];
         const res = await pollChat(repo as never, reader, rows[0] as never, {
-            feed: async (m) => { fed.push(m.messageId); return true; }, onRemoved: async () => {}, now, stopped: () => false,
+            feed: async (m) => { fed.push(m.messageId); return "missed"; }, onRemoved: async () => {}, now, stopped: () => false,
             pacing: createJoinPacing(new FakeRedis()), gate: createHistoryGate(60, () => NOW),
         });
         expect(reader.history).toHaveBeenCalledTimes(5);
-        expect(res).toEqual({ kind: "ok", fetched: 500, missed: 500, requests: 5, truncated: true });
+        expect(res).toEqual({ kind: "ok", fetched: 500, missed: 500, requests: 5, truncated: true, cursor: 5000 });
         expect(fed[0]).toBe(4501);
         expect(fed.at(-1)).toBe(5000);
         expect(fed).toEqual([...fed].sort((a, b) => a - b));
@@ -1086,18 +1092,96 @@ describe("polling: paging, dedupe, flood", () => {
         expect(r).toMatchObject({ kind: "ok", truncated: false });
     });
 
-    it("the hourly gate: over the budget no GetHistory is sent", async () => {
+    it("budget ends mid-pass: nothing is fed, the cursor stays, the retry waits until the whole pass fits", async () => {
         let t = NOW;
-        const gate = createHistoryGate(2, () => t);
+        const gate = makeGate({ budget: 10, now: () => t, sleep: async (ms) => { t += ms; }, random: () => 0 });
+        // Чверть бюджету (5 за 15 хв): 3 уже взято — на прохід лишилось 2 сторінки.
+        for (let i = 0; i < 3; i++) await gate.exclusive((take) => take());
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 })];
         const reader = { history: chatHistory(5000) };
-        const r = await fetchSince(reader, -1001n, 1, { now, gate });
+        const fed: number[] = [];
+        const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+            feed: async (m) => { fed.push(m.messageId); return "missed"; }, onRemoved: async () => {}, now: () => new Date(t), stopped: () => false,
+            pacing: createJoinPacing(new FakeRedis()), gate,
+        });
+        expect(res).toEqual({ kind: "budget", needed: 5 });
         expect(reader.history).toHaveBeenCalledTimes(2);
-        expect(r).toMatchObject({ kind: "ok", truncated: true });
-        expect(await fetchSince(reader, -1001n, 1, { now, gate })).toEqual({ kind: "budget", requests: 0 });
+        expect(fed).toEqual([]);
+        expect(rows[0]!.lastSeenMessageId).toBe(10);
+        expect(await gate.nextFreeAt(t, 5)).toBeGreaterThanOrEqual(NOW + 15 * MIN);
+        // Над межею — жодного GetHistory.
+        expect(await fetchSince(reader, -1001n, 10, { now, gate })).toEqual({ kind: "budget", requests: 0, needed: 1 });
         expect(reader.history).toHaveBeenCalledTimes(2);
-        expect(gate.nextFreeAt(t)).toBe(NOW + 60 * MIN + 1);
-        t += 60 * MIN + 1;
-        expect(gate.canTake(t)).toBe(true);
+    });
+
+    it("pages of one pass are 2–6 s apart", async () => {
+        let t = NOW;
+        const at: number[] = [];
+        const gate = makeGate({ budget: 60, now: () => t, sleep: async (ms) => { t += ms; }, random: () => 0.25 });
+        const history = chatHistory(5000);
+        const reader = { history: vi.fn(async (...a: Parameters<typeof history>) => { at.push(t); return history(...a); }) };
+        await fetchSince(reader, -1001n, 4000, { now, gate });
+        expect(at).toHaveLength(5);
+        expect(at.slice(1).map((x, i) => x - at[i]!)).toEqual([3000, 3000, 3000, 3000]);
+    });
+
+    it("a chat that the catch-up is reading is not polled at the same time, and vice versa", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 10 })];
+        const locks = new Set(["-1001"]);
+        const reader = { history: chatHistory(20) };
+        const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+            feed: async () => "missed", onRemoved: async () => {}, now, stopped: () => false, pacing: createJoinPacing(new FakeRedis()),
+            gate: createHistoryGate(60, () => NOW), locks,
+        });
+        expect(res).toEqual({ kind: "busy" });
+        const r = await catchUpChats(makeRepo(rows) as never, reader, {
+            feed: async () => {}, onRemoved: async () => {}, now, sleep: async () => {}, stopped: () => false, pacing: createJoinPacing(new FakeRedis()), locks,
+        });
+        expect(reader.history).not.toHaveBeenCalled();
+        expect([...r.leftover]).toEqual([["-1001", 10]]);
+    });
+
+    it("live 110 does not hide missed 101–109: the poll cursor and delivered ids decide, not the newest live id", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 110 })];
+        const delivered = createDeliveredIds();
+        delivered.mark("-1001", 110, NOW);
+        const processed: number[] = [];
+        const reader = { history: chatHistory(110) };
+        const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
+            feed: async (m) => {
+                if (delivered.has("-1001", m.messageId, NOW)) return "seen";
+                processed.push(m.messageId);
+                return "missed";
+            },
+            onRemoved: async () => {}, now, stopped: () => false, pacing: createJoinPacing(new FakeRedis()), gate: createHistoryGate(60, () => NOW),
+            cursor: 100,
+        });
+        expect(reader.history).toHaveBeenCalledWith(-1001n, 100, 100);
+        expect(processed).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        expect(res).toMatchObject({ kind: "ok", missed: 9, fetched: 10, cursor: 110 });
+        // Курсор у базі лише вперед.
+        expect(rows[0]!.lastSeenMessageId).toBe(110);
+    });
+
+    it("a chat the router does not know yet: stop before it, the poll cursor does not move", async () => {
+        const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 5 })];
+        const res = await pollChat(makeRepo(rows) as never, { history: chatHistory(9) }, rows[0] as never, {
+            feed: async () => "unknown", onRemoved: async () => {}, now, stopped: () => false, pacing: createJoinPacing(new FakeRedis()),
+            gate: createHistoryGate(60, () => NOW), cursor: 5,
+        });
+        expect(res).toMatchObject({ kind: "ok", missed: 0, fetched: 0, cursor: 5 });
+        expect(rows[0]!.lastSeenMessageId).toBe(5);
+    });
+
+    it("delivered ids: bounded to 1000 per chat and 13 h", () => {
+        const d = createDeliveredIds();
+        for (let i = 1; i <= 1200; i++) d.mark("a", i, NOW);
+        expect(d.size("a")).toBe(1000);
+        expect(d.has("a", 100, NOW)).toBe(false);
+        expect(d.has("a", 1200, NOW)).toBe(true);
+        expect(d.has("a", 1200, NOW + 13 * 60 * MIN)).toBe(false);
+        d.mark("a", 5000, NOW + 14 * 60 * MIN);
+        expect(d.size("a")).toBe(1);
     });
 
     it("a flood wait from a poll sets the shared flood-until (joins wait too)", async () => {
@@ -1105,7 +1189,7 @@ describe("polling: paging, dedupe, flood", () => {
         const pacing = createJoinPacing(new FakeRedis());
         const reader = { history: vi.fn(async (): Promise<HistoryResult> => { throw new ReaderFloodWait(40); }) };
         const res = await pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
-            feed: async () => true, onRemoved: async () => {}, now, stopped: () => false, pacing, gate: createHistoryGate(60, () => NOW),
+            feed: async () => "missed", onRemoved: async () => {}, now, stopped: () => false, pacing, gate: createHistoryGate(60, () => NOW),
         });
         expect(res).toEqual({ kind: "flood", until: NOW + 42_000 });
         expect(await pacing.floodUntil()).toBe(NOW + 42_000);
@@ -1152,7 +1236,7 @@ describe("polling: paging, dedupe, flood", () => {
             const rows = [chatRow({ id: "c1", state: "JOINED", tgChatId: -1001n, lastSeenMessageId: 59 })];
             const reader = { history: vi.fn(async (): Promise<HistoryResult> => ({ kind: "ok", items: [msg(60, MIN, "Шукаю роботу у Львові")] })) };
             const poll = () => pollChat(makeRepo(rows) as never, reader, rows[0] as never, {
-                feed: async (m) => (await handleIncoming(m, deps)) !== "duplicate", onRemoved: async () => {}, now, stopped: () => false,
+                feed: async (m) => ((await handleIncoming(m, deps)) === "duplicate" ? "seen" : "missed"), onRemoved: async () => {}, now, stopped: () => false,
                 pacing: createJoinPacing(new FakeRedis()), gate: createHistoryGate(60, () => NOW), cursor: 59,
             });
             if (order === "live-first") {

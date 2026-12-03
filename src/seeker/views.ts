@@ -159,6 +159,19 @@ function kyivTime(date: Date | null): string {
     return new Intl.DateTimeFormat("uk-UA", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Europe/Kyiv" }).format(date);
 }
 
+/** Від цього віку повідомлення на момент картки під шапкою — коли його надіслано (догін, опитування). */
+export const POSTED_NOTE_AFTER_MS = 30 * 60_000;
+
+/** «posted 03.12 08:15» за Києвом, якщо повідомлення старше 30 хв на момент картки; інакше null. */
+export function postedNote(postedAt: Date | null | undefined, cardAt: Date): string | null {
+    if (!postedAt || cardAt.getTime() - postedAt.getTime() < POSTED_NOTE_AFTER_MS) return null;
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Europe/Kyiv",
+    }).formatToParts(postedAt);
+    const v = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `posted ${v("day")}.${v("month")} ${v("hour")}:${v("minute")}`;
+}
+
 /** Текст цілком; якщо не влазить у ліміт Telegram — обрізається разом із шапкою. */
 function fitMessage(head: string, quoted: string | null): string {
     const build = (body: string | null, cut = false) => head + (body === null ? "" : `\n«${esc(body)}${cut ? "" : "»"}`);
@@ -185,6 +198,8 @@ export function renderHitCard(hit: SeekerHitView): CardView {
     if (hit.verdict === "UNCHECKED") marks.push("unchecked");
     if (hit.authorStatus === "CANDIDATE") marks.push("already a candidate");
     if (hit.authorStatus === "FORMER_STAFF" && hit.formerStaffNote) marks.push(esc(short(hit.formerStaffNote, 200)));
+    const posted = postedNote(hit.postedAt, hit.createdAt ?? new Date());
+    if (posted) marks.push(posted);
     if (marks.length) lines.push(marks.join(" · "));
 
     if (hit.repeatChatTitles.length) {

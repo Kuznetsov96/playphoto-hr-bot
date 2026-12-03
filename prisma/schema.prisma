@@ -1197,6 +1197,8 @@ model SeekerHit {
   handledAt        DateTime?
   groupMessageId   Int?
   repeatChatTitles String[]           @default([])
+  /// Коли повідомлення надіслано в чат (Telegram date); null — невідомо.
+  postedAt         DateTime?
   createdAt        DateTime           @default(now())
   purgedAt         DateTime?
 

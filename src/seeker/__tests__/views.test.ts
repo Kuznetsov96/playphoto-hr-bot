@@ -86,6 +86,17 @@ describe("renderHitCard", () => {
         expect(f.text).not.toMatch(/⚠|🚨|❗|🔴/);
     });
 
+    it("a message older than 30 min at card time shows when it was posted (Kyiv); a fresh one does not", () => {
+        const createdAt = new Date("2026-12-03T08:00:00Z"); // 10:00 Київ
+        const old = renderHitCard(hit({ createdAt, postedAt: new Date("2026-12-03T06:15:00Z") }));
+        expect(old.text).toContain("posted 03.12 08:15");
+        const fresh = renderHitCard(hit({ createdAt, postedAt: new Date("2026-12-03T07:45:00Z") }));
+        expect(fresh.text).not.toContain("posted");
+        expect(renderHitCard(hit({ createdAt, postedAt: null })).text).not.toContain("posted");
+        // Північ за Києвом — 00, не 24.
+        expect(renderHitCard(hit({ createdAt, postedAt: new Date("2026-12-02T22:05:00Z") })).text).toContain("posted 03.12 00:05");
+    });
+
     it("екранує HTML", () => {
         const c = renderHitCard(hit({ text: "<script>alert(1)</script>", authorName: "<b>X</b>" }));
         expect(c.text).not.toContain("<script>");

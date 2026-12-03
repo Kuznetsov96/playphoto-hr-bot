@@ -1,7 +1,8 @@
 import type { SeekerChat } from "@prisma/client";
 import logger from "../core/logger.js";
 import type { Random } from "./join-window.js";
-import type { HistoryGate, PollOutcome } from "./runtime.js";
+import type { HistoryGate } from "./history-gate.js";
+import type { PollOutcome } from "./runtime.js";
 
 /**
  * Опитування читаних чатів (messages.GetHistory від курсора): Telegram може не штовхати оновлення великих супергруп
@@ -85,6 +86,11 @@ export function createPoller(o: PollerOpts): Poller {
     let paused = false;
     let factor = 1;
     let lastOverBudgetLog = -Infinity;
+    /** Чат, якому не вистачило межі запитів: опитуємо першим, коли місце звільниться. */
+    let retryFirst: string | null = null;
+    /** Скільки GetHistory в середньому на опитування (сторінки): для оцінки попиту. */
+    let totalPolls = 0;
+    let totalRequests = 0;
 
     const arm = (ms: number) => {
         if (stopped || paused) return;
@@ -118,6 +124,7 @@ export function createPoller(o: PollerOpts): Poller {
         for (const s of chats.values()) {
             demand += HOUR / (s.band === "push_ok" ? (POLL_SLOW_MIN_MS + POLL_SLOW_MAX_MS) / 2 : (POLL_FREQUENT_MIN_MS + POLL_FREQUENT_MAX_MS) / 2);
         }
+        demand *= totalPolls > 0 ? Math.max(1, totalRequests / totalPolls) : 1;
         const allowed = o.gate.budget * POLL_BUDGET_SHARE;
         factor = Math.max(1, demand / allowed);
         if (factor > 1 && at - lastOverBudgetLog >= HOUR) {
@@ -168,13 +175,15 @@ export function createPoller(o: PollerOpts): Poller {
         if (rows.length === 0) return POLL_FREQUENT_MIN_MS;
         let pick: { row: SeekerChat; s: ChatState } | null = null;
         let earliest = Infinity;
-        for (const row of rows) {
+        const retry = retryFirst === null ? undefined : rows.find((r) => String(r.tgChatId) === retryFirst);
+        if (!retry) retryFirst = null;
+        for (const row of retry ? [retry] : rows) {
             const s = chats.get(String(row.tgChatId))!;
             earliest = Math.min(earliest, s.nextDueAt);
             if (s.nextDueAt <= at && (!pick || s.nextDueAt < pick.s.nextDueAt)) pick = { row, s };
         }
         if (!pick) return earliest - at;
-        if (!o.gate.canTake(at)) return o.gate.nextFreeAt(at) - at + between(o.random, POLL_GAP_MIN_MS, POLL_GAP_MAX_MS);
+        if ((await o.gate.free(at)) < 1) return (await o.gate.nextFreeAt(at)) - at + between(o.random, POLL_GAP_MIN_MS, POLL_GAP_MAX_MS);
         if (stopped || paused) return RETRY_MS;
         const res = await o.poll(pick.row);
         const done = o.now();
@@ -182,22 +191,32 @@ export function createPoller(o: PollerOpts): Poller {
         const gap = between(o.random, POLL_GAP_MIN_MS, POLL_GAP_MAX_MS);
         switch (res.kind) {
             case "ok": {
+                retryFirst = null;
                 const since = s.lastPollAt === null ? null : done - s.lastPollAt;
+                // Перше опитування сесії — накопичене до старту, не ознака того, що живий потік губить повідомлення.
+                if (s.polls > 0) s.recentMissed = [...s.recentMissed, res.missed].slice(-MISSED_WINDOW);
                 s.polls++;
                 s.lastPollAt = done;
-                s.recentMissed = [...s.recentMissed, res.missed].slice(-MISSED_WINDOW);
+                totalPolls++;
+                totalRequests += res.requests;
                 if (since !== null && since > 0) s.polledRate = (res.fetched * HOUR) / since;
                 s.band = bandOf(s);
                 s.nextDueAt = done + interval(s, done);
                 return gap;
             }
             case "budget":
-                // Сторінка не влізла в межу — той самий чат першим, коли звільниться місце.
-                return o.gate.nextFreeAt(done) - done + gap;
+                // Прохід не влізов у межу — той самий чат першим, коли звільниться місце на весь прохід.
+                retryFirst = String(pick.row.tgChatId);
+                return (await o.gate.nextFreeAt(done, res.needed)) - done + gap;
+            case "busy":
+                // Чат саме читає догін — трохи згодом.
+                s.nextDueAt = done + between(o.random, MIN, 2 * MIN);
+                return gap;
             case "flood":
                 return Math.max(gap, res.until - done + gap);
             case "removed":
             case "failed":
+                retryFirst = null;
                 s.nextDueAt = done + between(o.random, POLL_FREQUENT_MIN_MS, POLL_FREQUENT_MAX_MS) * factor;
                 return gap;
         }

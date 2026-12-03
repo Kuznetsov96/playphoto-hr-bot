@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { SeekerChat } from "@prisma/client";
 import type { PollOutcome } from "../runtime.js";
 
+const ok = (missed = 0, fetched = missed, requests = 1): PollOutcome => ({ kind: "ok", fetched, missed, requests, truncated: false, cursor: null });
+
 vi.mock("../../db/core.js", () => ({ default: {} }));
 
 const { createPoller, POLL_FREQUENT_MIN_MS, POLL_FREQUENT_MAX_MS, POLL_SLOW_MIN_MS, POLL_SLOW_MAX_MS } = await import("../poller.js");
-const { createHistoryGate } = await import("../runtime.js");
+const { createHistoryGate } = await import("../history-gate.js");
 
 const T0 = new Date("2026-12-02T10:00:00Z").getTime();
 const MIN = 60_000;
@@ -19,7 +21,8 @@ function harness(n: number, o: { budget?: number; outcome?: (r: SeekerChat, at: 
     let seq = 0;
     const timers = new Map<number, { at: number; fn: () => void }>();
     let rows = Array.from({ length: n }, (_, i) => row(i + 1));
-    const gate = createHistoryGate(o.budget ?? 60, () => now);
+    const sleep = (ms: number) => new Promise<void>((resolve) => { const id = ++seq; timers.set(id, { at: now + ms, fn: resolve }); });
+    const gate = createHistoryGate({ budget: o.budget ?? 60, now: () => now, sleep, random: o.random ?? Math.random });
     const calls: { key: string; at: number }[] = [];
     let inFlight = 0;
     let maxInFlight = 0;
@@ -37,13 +40,13 @@ function harness(n: number, o: { budget?: number; outcome?: (r: SeekerChat, at: 
         floodUntil: async () => o.flood?.() ?? null,
         poll: (r) =>
             gate.exclusive(async (take) => {
-                if (!take()) return { kind: "budget" } as PollOutcome;
+                if (!(await take())) return { kind: "budget", needed: 1 } as PollOutcome;
                 inFlight++;
                 maxInFlight = Math.max(maxInFlight, inFlight);
                 calls.push({ key: String(r.tgChatId), at: now });
                 if (o.pollMs) await new Promise<void>((resolve) => { const id = ++seq; timers.set(id, { at: now + o.pollMs!, fn: resolve }); });
                 inFlight--;
-                return o.outcome?.(r, now) ?? { kind: "ok", fetched: 0, missed: 0, requests: 1, truncated: false };
+                return o.outcome?.(r, now) ?? ok();
             }),
     });
     const flush = () => new Promise((r) => setImmediate(r));
@@ -71,7 +74,7 @@ const gaps = (ts: number[]) => ts.slice(1).map((t, i) => t - ts[i]!);
 
 describe("poller bands", () => {
     it("a chat whose polls keep finding missed messages stays in the frequent band, 10–20 min apart", async () => {
-        const h = harness(1, { outcome: () => ({ kind: "ok", fetched: 2, missed: 2, requests: 1, truncated: false }) });
+        const h = harness(1, { outcome: () => ok(2) });
         h.poller.start();
         await h.runUntil(T0 + 6 * HOUR);
         const ts = h.callsOf("-1001");
@@ -99,7 +102,7 @@ describe("poller bands", () => {
 
     it("a push_ok chat whose poll finds missed messages goes back to the frequent band", async () => {
         let missed = 0;
-        const h = harness(1, { outcome: () => ({ kind: "ok", fetched: missed, missed, requests: 1, truncated: false }) });
+        const h = harness(1, { outcome: () => ok(missed) });
         h.poller.start();
         await h.runUntil(T0 + 4 * HOUR);
         expect(h.poller.bands().get("-1001")).toBe("push_ok");
@@ -111,7 +114,7 @@ describe("poller bands", () => {
     });
 
     it("busy chats sit lower in their band than quiet ones", async () => {
-        const h = harness(2, { random: () => 0.8, outcome: () => ({ kind: "ok", fetched: 0, missed: 0, requests: 1, truncated: false }) });
+        const h = harness(2, { random: () => 0.8, outcome: () => (ok()) });
         h.poller.start();
         await h.runUntil(T0 + 30 * MIN);
         // Живі повідомлення щохвилини: перед кожним опитуванням за останню годину їх 60.
@@ -139,13 +142,13 @@ describe("poller limits", () => {
         expect(h.maxInFlight()).toBe(1);
     });
 
-    it("the gate keeps one GetHistory in flight across concurrent callers (catch-up and poll)", async () => {
+    it("the gate keeps one pass in flight across concurrent callers (catch-up and poll)", async () => {
         let t = T0;
-        const gate = createHistoryGate(60, () => t);
+        const gate = createHistoryGate({ budget: 60, now: () => t, sleep: async (ms) => { t += ms; } });
         let inFlight = 0;
         let max = 0;
         const job = () => gate.exclusive(async (take) => {
-            take();
+            await take();
             inFlight++;
             max = Math.max(max, inFlight);
             await new Promise((r) => setImmediate(r));
@@ -153,14 +156,14 @@ describe("poller limits", () => {
         });
         await Promise.all([job(), job(), job()]);
         expect(max).toBe(1);
-        expect(gate.used(t)).toBe(3);
+        expect(await gate.used(t)).toBe(3);
         t += HOUR;
-        expect(gate.used(t)).toBe(0);
+        expect(await gate.used(t)).toBe(0);
     });
 
     it("200 chats over a simulated day: never more than the budget in any rolling hour, demand stretches the intervals", async () => {
         let k = 0;
-        const h = harness(200, { budget: 60, outcome: (r) => ({ kind: "ok", fetched: 1, missed: Number(r.tgChatId) % 5 === 0 ? 1 : 0, requests: 1, truncated: false }) });
+        const h = harness(200, { budget: 60, outcome: (r) => ok(Number(r.tgChatId) % 5 === 0 ? 1 : 0, 1) });
         h.poller.start();
         await h.runUntil(T0 + 24 * HOUR);
         const ts = h.calls.map((c) => c.at);
@@ -169,7 +172,48 @@ describe("poller limits", () => {
             while (ts[k]! <= t - HOUR) k++;
             expect(i - k + 1).toBeLessThanOrEqual(60);
         }
+        // Будь-які два GetHistory — щонайменше 2 с; у будь-які 15 хв — не більше чверті бюджету.
+        for (const g of gaps(ts)) expect(g).toBeGreaterThanOrEqual(2_000);
+        let j = 0;
+        for (const [i, t] of ts.entries()) {
+            while (ts[j]! <= t - 15 * MIN) j++;
+            expect(i - j + 1).toBeLessThanOrEqual(15);
+        }
         expect(h.poller.stretch()).toBeGreaterThan(1);
+    });
+
+    it("the stretch uses the observed GetHistory per poll (pages), not 1", async () => {
+        const h = harness(10, { budget: 60, random: () => 0.5, outcome: () => ok(0, 0, 3) });
+        h.poller.start();
+        await h.runUntil(T0 + 30 * MIN);
+        // 10 чатів × 4/год × 3 запити = 120 при дозволених 48/год — розтяг 2,5.
+        expect(h.poller.stretch()).toBeCloseTo(2.5, 5);
+    });
+
+    it("the first poll (backlog before the start) does not count as missed", async () => {
+        let n = 0;
+        const h = harness(1, { outcome: () => (n++ === 0 ? ok(40) : ok(0)) });
+        h.poller.start();
+        await h.runUntil(T0 + HOUR);
+        expect(h.poller.state("-1001")!.polls).toBeGreaterThanOrEqual(3);
+        expect(h.poller.bands().get("-1001")).toBe("push_ok");
+    });
+
+    it("a pass that did not fit the budget is retried first, once the whole pass fits", async () => {
+        let first = true;
+        const h = harness(3, {
+            random: () => 0,
+            outcome: (r) => {
+                if (first && r.tgChatId === -1001n) {
+                    first = false;
+                    return { kind: "budget", needed: 5 };
+                }
+                return ok();
+            },
+        });
+        h.poller.start();
+        await h.runUntil(T0 + 10 * MIN);
+        expect(h.calls.slice(0, 2).map((c) => c.key)).toEqual(["-1001", "-1001"]);
     });
 
     it("over budget, intervals stretch proportionally to the demand", async () => {
@@ -204,7 +248,7 @@ describe("poller limits", () => {
                     flood = at + 30 * MIN;
                     return { kind: "flood", until: flood };
                 }
-                return { kind: "ok", fetched: 0, missed: 0, requests: 1, truncated: false };
+                return ok();
             },
         });
         h.poller.start();

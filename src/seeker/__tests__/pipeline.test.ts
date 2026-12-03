@@ -52,6 +52,11 @@ describe("handleIncoming", () => {
         expect(h.repo.insertHit.mock.calls[0]![0]).toMatchObject({ city: "Lviv", verdict: "SEEKER", authorStatus: "NEW", authorTgId: 42n, tgMessageId: 10 });
     });
 
+    it("stores when the message was posted (for the «posted …» line on backfilled cards)", async () => {
+        await handleIncoming(msg({ dateMs: Date.parse("2026-12-03T06:15:00Z") }), h.deps);
+        expect(h.repo.insertHit.mock.calls[0]![0]).toMatchObject({ postedAt: new Date("2026-12-03T06:15:00Z") });
+    });
+
     it("skips messages without a human author", async () => {
         expect(await handleIncoming(msg({ authorTgId: null }), h.deps)).toBe("ignored");
         expect(await handleIncoming(msg({ authorIsBot: true }), h.deps)).toBe("ignored");
