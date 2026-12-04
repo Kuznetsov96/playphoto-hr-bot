@@ -18,6 +18,7 @@ import { getErrorScreenTexts } from "../utils/error-screen-texts.js";
 
 import type { MyContext } from "../types/context.js";
 import { installBlocklistOutgoingGuard } from "../services/telegram-blocklist-outgoing.js";
+import { setCommandsApi } from "../utils/command-manager.js";
 
 if (!BOT_TOKEN) {
     throw new Error("BOT_TOKEN is not defined in .env");
@@ -35,6 +36,8 @@ bot.api.config.use(autoRetry());
 bot.api.config.use(chatLogTransformer);
 // Останнім: пізніший transformer викликається першим, заблокований виклик не доходить до chatLog/autoRetry.
 installBlocklistOutgoingGuard(bot.api);
+// Список команд чату ставить і фоновий синк співробітників, без ctx.
+setCommandsApi(bot.api);
 
 // --- BLOCKLIST GATE (перед усім: заблоковані не потрапляють ні в чергу, ні в лог) ---
 bot.use(telegramBlocklistGate);

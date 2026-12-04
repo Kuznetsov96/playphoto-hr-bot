@@ -447,6 +447,65 @@ describe("AwsBusinessSyncService — employee dropped from the snapshot", () => 
     });
 });
 
+const applyStaffCommands = vi.fn();
+vi.mock("../../utils/command-manager.js", () => ({ applyStaffCommands: (...a: unknown[]) => applyStaffCommands(...a) }));
+
+/**
+ * 04.12.2026: після найму в меню чату лишалось «⏳ Статус анкети» — список
+ * команд ставив тільки /start. Синк ставить його, коли змінюється статус.
+ */
+describe("AwsBusinessSyncService — command menu follows employee status", () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        prismaMock.staffProfile.count.mockResolvedValue(0);
+        prismaMock.staffProfile.findMany.mockResolvedValue([]);
+        prismaMock.user.findMany.mockResolvedValue([]);
+        prismaMock.systemState.upsert.mockResolvedValue(undefined);
+    });
+
+    async function syncWith(current: { isActive: boolean } | null, status: "ACTIVE" | "INACTIVE", gone: unknown[] = []) {
+        const transaction = { ...transactionStub(), parcel: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) } };
+        transaction.staffProfile.findUnique.mockResolvedValue(
+            current ? { id: "staff-1", deactivatedAt: null, ...current } : null,
+        );
+        transaction.staffProfile.findMany.mockResolvedValueOnce(gone);
+        prismaMock.$transaction.mockImplementation(((callback: (tx: unknown) => unknown) => callback(transaction)) as never);
+        const base = snapshot([{ telegramId: "486213975" }]);
+        awsBusinessClientMock.snapshot.mockResolvedValue({
+            ...base,
+            employees: base.employees.map((employee) => ({ ...employee, status })),
+        });
+        const { AwsBusinessSyncService } = await import("../aws-business-sync.js");
+        await new AwsBusinessSyncService().syncAll();
+    }
+
+    it("ставить кабінет новій співробітниці", async () => {
+        await syncWith(null, "ACTIVE");
+        expect(applyStaffCommands).toHaveBeenCalledWith(486213975n, true);
+    });
+
+    it("ставить кабінет, коли вебапп знову вмикає співробітницю", async () => {
+        await syncWith({ isActive: false }, "ACTIVE");
+        expect(applyStaffCommands).toHaveBeenCalledWith(486213975n, true);
+    });
+
+    it("не чіпає меню, коли статус не змінився", async () => {
+        await syncWith({ isActive: true }, "ACTIVE");
+        expect(applyStaffCommands).not.toHaveBeenCalled();
+    });
+
+    it("прибирає кабінет звільненій", async () => {
+        await syncWith({ isActive: true }, "INACTIVE");
+        expect(applyStaffCommands).toHaveBeenCalledWith(486213975n, false);
+    });
+
+    it("прибирає кабінет тій, що випала зі знімка", async () => {
+        await syncWith({ isActive: true }, "ACTIVE", [{ id: "staff-gone", user: { telegramId: 555n } }]);
+        expect(applyStaffCommands).toHaveBeenCalledWith(555n, false);
+        expect(applyStaffCommands).not.toHaveBeenCalledWith(486213975n, expect.anything());
+    });
+});
+
 /**
  * Оплата точки для блоку «Твоя робота» (рішення власника 01.10.2026):
  * відсутнє поле — старий бекенд, не чіпаємо; null — обнуляємо колонку.

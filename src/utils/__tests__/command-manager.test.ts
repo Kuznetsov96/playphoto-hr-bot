@@ -80,3 +80,58 @@ describe("updateUserCommands", () => {
         });
     });
 });
+
+const getUserAdminRole = vi.fn();
+vi.mock("../../middleware/role-check.js", () => ({ getUserAdminRole: (...a: unknown[]) => getUserAdminRole(...a) }));
+
+/**
+ * 04.12.2026: нанята фотографиня бачила в меню лише «⏳ Статус анкети» —
+ * список ставив тільки /start, а вона його після найму не тиснула.
+ */
+describe("applyStaffCommands", () => {
+    async function setup() {
+        const { applyStaffCommands, setCommandsApi } = await import("../command-manager.js");
+        const api = {
+            setMyCommands: vi.fn().mockResolvedValue(true),
+            deleteMyCommands: vi.fn().mockResolvedValue(true),
+        };
+        setCommandsApi(api as any);
+        getUserAdminRole.mockReset().mockResolvedValue(null);
+        return { applyStaffCommands, api };
+    }
+
+    it("ставить нанятій кабінет фотографа в її чаті", async () => {
+        const { applyStaffCommands, api } = await setup();
+        await applyStaffCommands(486213975n, true);
+
+        const [commands, options] = api.setMyCommands.mock.calls[0]!;
+        expect(commands.map((c: { command: string }) => c.command)).toEqual(["start", "support"]);
+        expect(commands[0].description).toBe("📸 Мій кабінет");
+        expect(options).toEqual({ scope: { type: "chat", chat_id: 486213975 } });
+    });
+
+    it("звільненій прибирає набір чату — діє загальне меню", async () => {
+        const { applyStaffCommands, api } = await setup();
+        await applyStaffCommands(486213975n, false);
+
+        expect(api.deleteMyCommands).toHaveBeenCalledWith({ scope: { type: "chat", chat_id: 486213975 } });
+        expect(api.setMyCommands).not.toHaveBeenCalled();
+    });
+
+    it("не підміняє адмінові Admin Panel кабінетом фотографа", async () => {
+        const { applyStaffCommands, api } = await setup();
+        getUserAdminRole.mockResolvedValue("SUPER_ADMIN");
+        await applyStaffCommands(1n, true);
+        await applyStaffCommands(1n, false);
+
+        expect(api.setMyCommands).not.toHaveBeenCalled();
+        expect(api.deleteMyCommands).not.toHaveBeenCalled();
+    });
+
+    it("не кидає, коли Telegram відмовив (людина заблокувала бота)", async () => {
+        const { applyStaffCommands, api } = await setup();
+        api.setMyCommands.mockRejectedValue(new Error("403: bot was blocked by the user"));
+
+        await expect(applyStaffCommands(486213975n, true)).resolves.toBeUndefined();
+    });
+});
