@@ -1,0 +1,219 @@
+import { Composer, InlineKeyboard } from "grammy";
+import { STAFF_TEXTS } from "../../../constants/staff-texts.js";
+import type { MyContext } from "../../../types/context.js";
+import { userRepository } from "../../../repositories/user-repository.js";
+import { awsBusinessClient, type BotMoney } from "../../../services/aws-business-client.js";
+import { ScreenManager } from "../../../utils/screen-manager.js";
+import { escapeHtml } from "../../../handlers/admin/utils.js";
+import logger from "../../../core/logger.js";
+
+/**
+ * «Готівка і зарплата» (Посилання на оплату, етап 3): що фотограф має здати і
+ * що ми винні їй. Бот нічого не надсилає сам — тільки по кнопці.
+ *
+ * Суми й реквізити не пишуться ні в сесію, ні в Redis: кожне відкриття читає
+ * вебапп заново, а останній знімок живе лише в замиканні таймера повернення.
+ */
+
+const MONEY_READ_TIMEOUT_MS = 5_000;
+/** Через стільки екран реквізитів повертається до сум: IBAN не висить у чаті. */
+export const MONEY_REQUISITES_REVERT_MS = 180_000;
+
+const NBSP = " ";
+
+/** `"1250.00"` → `1 250 грн`, `"12345.50"` → `12 345,50 грн`; пробіли нерозривні. */
+export function formatMoneyAmount(amount: string): string {
+    const [whole = "0", fraction = ""] = amount.split(".");
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/gu, NBSP);
+    const kopecks = fraction.padEnd(2, "0").slice(0, 2);
+    return `${grouped}${kopecks === "00" ? "" : `,${kopecks}`}${NBSP}грн`;
+}
+
+/** IBAN групами по 4 — так його звіряють очима з банківським застосунком. */
+export function formatIban(iban: string): string {
+    return iban.replace(/\s+/gu, "").replace(/(.{4})(?=.)/gu, "$1 ");
+}
+
+function isPositive(amount: string): boolean {
+    return Number(amount) > 0;
+}
+
+function buildMoneyScreen(money: BotMoney): { text: string; kb: InlineKeyboard } {
+    const kb = new InlineKeyboard();
+    const lines: string[] = [];
+    const several = money.handIn.length > 1;
+
+    money.handIn.forEach((row, index) => {
+        const amount = formatMoneyAmount(row.amount);
+        lines.push(STAFF_TEXTS["money-hand-in"]({ amount }));
+        if (row.payUrl) kb.url(STAFF_TEXTS["money-btn-pay"]({ amount }), row.payUrl).row();
+        kb.text(STAFF_TEXTS["money-btn-requisites"](several ? { amount } : {}), `staff_money_req_${index}`).row();
+    });
+
+    if (isPositive(money.unassigned)) {
+        lines.push(STAFF_TEXTS["money-unassigned"]({ amount: formatMoneyAmount(money.unassigned) }));
+    }
+    if (isPositive(money.salaryOwed)) {
+        lines.push(STAFF_TEXTS["money-salary-owed"]({ amount: formatMoneyAmount(money.salaryOwed) }));
+    }
+
+    let body: string;
+    if (lines.length === 0) body = STAFF_TEXTS["money-all-clear"];
+    else if (money.handIn.length > 0) body = `${lines.join("\n")}\n\n${STAFF_TEXTS["money-hand-in-hint"]}`;
+    else body = lines.join("\n");
+
+    kb.text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
+    return { text: `${STAFF_TEXTS["money-title"]}\n\n${body}`, kb };
+}
+
+// --- Повернення екрана реквізитів (in-process, як нагадування про фото посилки) ---
+
+const revertTimers = new Map<string, NodeJS.Timeout>();
+
+/** Будь-яке інше натискання розділу (і вихід у меню) скасовує повернення. */
+export function clearStaffMoneyRevert(telegramId: number | undefined): void {
+    if (telegramId === undefined) return;
+    const key = String(telegramId);
+    const timer = revertTimers.get(key);
+    if (timer) {
+        clearTimeout(timer);
+        revertTimers.delete(key);
+    }
+}
+
+function scheduleRevert(ctx: MyContext, telegramId: number, money: BotMoney): void {
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.callbackQuery?.message?.message_id;
+    if (chatId === undefined || messageId === undefined) return;
+
+    clearStaffMoneyRevert(telegramId);
+    const key = String(telegramId);
+    const timer = setTimeout(() => {
+        revertTimers.delete(key);
+        const { text, kb } = buildMoneyScreen(money);
+        void ctx.api.editMessageText(chatId, messageId, text, {
+            parse_mode: "HTML",
+            reply_markup: kb,
+            link_preview_options: { is_disabled: true },
+        }).catch((err: unknown) => {
+            // Повідомлення могли видалити чи переписати — тоді повертати нічого.
+            logger.debug({ err, telegramId }, "staff money: requisites revert skipped");
+        });
+    }, MONEY_REQUISITES_REVERT_MS);
+    revertTimers.set(key, timer);
+}
+
+// --- Завантаження ---
+
+type MoneyLoad =
+    | { kind: "ok"; money: BotMoney }
+    | { kind: "denied" }
+    | { kind: "error" };
+
+/**
+ * Кнопки меню йдуть повз загальний щит неактивних, тому перевірка `isActive`
+ * тут, а не лише у вебаппі (той відповідає 403 BOT_MONEY_FORBIDDEN).
+ */
+async function loadMoney(ctx: MyContext, telegramId: number): Promise<MoneyLoad> {
+    const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
+    if (!user?.staffProfile?.isActive) return { kind: "denied" };
+
+    const employeePublicId = user.staffProfile.awsEmployeePublicId;
+    if (!employeePublicId) {
+        logger.warn({ telegramId }, "staff money: staff profile has no awsEmployeePublicId");
+        return { kind: "error" };
+    }
+
+    try {
+        const money = await awsBusinessClient.employeeMoney(employeePublicId, BigInt(telegramId), {
+            timeoutMs: MONEY_READ_TIMEOUT_MS,
+        });
+        return { kind: "ok", money };
+    } catch (err) {
+        if ((err as { code?: string } | null)?.code === "BOT_MONEY_FORBIDDEN") {
+            logger.warn({ telegramId }, "staff money: backend refused (BOT_MONEY_FORBIDDEN)");
+            return { kind: "denied" };
+        }
+        logger.error({ err, telegramId }, "staff money: backend read failed");
+        return { kind: "error" };
+    }
+}
+
+async function renderLoadFailure(ctx: MyContext, load: Exclude<MoneyLoad, { kind: "ok" }>): Promise<void> {
+    if (load.kind === "denied") {
+        await ctx.answerCallbackQuery({
+            text: STAFF_TEXTS["support-thread-inactive-alert"],
+            show_alert: true,
+        }).catch(() => { });
+        return;
+    }
+    await ScreenManager.renderScreen(
+        ctx,
+        `${STAFF_TEXTS["money-title"]}\n\n${STAFF_TEXTS["money-error"]}`,
+        new InlineKeyboard().text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav"),
+        { pushToStack: true },
+    );
+    await ctx.answerCallbackQuery().catch(() => { });
+}
+
+// --- Екрани ---
+
+export async function showStaffMoney(ctx: MyContext): Promise<void> {
+    ctx.session.step = "idle";
+    const telegramId = ctx.from?.id;
+    if (!telegramId) return;
+    clearStaffMoneyRevert(telegramId);
+
+    const load = await loadMoney(ctx, telegramId);
+    if (load.kind !== "ok") return renderLoadFailure(ctx, load);
+
+    const { text, kb } = buildMoneyScreen(load.money);
+    await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
+    await ctx.answerCallbackQuery().catch(() => { });
+}
+
+export async function showStaffMoneyRequisites(ctx: MyContext, index: number): Promise<void> {
+    ctx.session.step = "idle";
+    const telegramId = ctx.from?.id;
+    if (!telegramId) return;
+    clearStaffMoneyRevert(telegramId);
+
+    // Свіже читання, а не кеш: після перезапуску бота чи зміни суми номер рядка
+    // мав би показати чужі реквізити.
+    const load = await loadMoney(ctx, telegramId);
+    if (load.kind !== "ok") return renderLoadFailure(ctx, load);
+
+    const row = load.money.handIn[index];
+    if (!row) {
+        const { text, kb } = buildMoneyScreen(load.money);
+        await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
+        await ctx.answerCallbackQuery().catch(() => { });
+        return;
+    }
+
+    const { requisites } = row;
+    const text = STAFF_TEXTS["money-requisites"]({
+        amount: formatMoneyAmount(row.amount),
+        recipientName: escapeHtml(requisites.recipientName),
+        iban: escapeHtml(formatIban(requisites.iban)),
+        recipientCode: escapeHtml(requisites.recipientCode),
+        purpose: escapeHtml(requisites.purpose),
+    });
+    const kb = new InlineKeyboard()
+        .text("⬅️ Назад", "staff_money_back")
+        .text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
+
+    await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
+    scheduleRevert(ctx, telegramId, load.money);
+    await ctx.answerCallbackQuery().catch(() => { });
+}
+
+// --- Callback'и розділу ---
+
+export const staffMoneyHandlers = new Composer<MyContext>();
+
+staffMoneyHandlers.callbackQuery("staff_money_open", (ctx) => showStaffMoney(ctx));
+staffMoneyHandlers.callbackQuery("staff_money_back", (ctx) => showStaffMoney(ctx));
+staffMoneyHandlers.callbackQuery(/^staff_money_req_(\d{1,2})$/, (ctx) =>
+    showStaffMoneyRequisites(ctx, Number(ctx.match[1])),
+);

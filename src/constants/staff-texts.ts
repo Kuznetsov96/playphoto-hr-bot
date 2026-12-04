@@ -839,4 +839,29 @@ Please check bot permissions (Manage Topics).`,
   "telegram-link-expired": `Посилання застаріло. Відкрий налаштування акаунта у вебзастосунку й натисни «Connect Telegram» ще раз.`,
   "telegram-link-already-linked": `Цей Telegram уже підключено до іншого акаунта.`,
   "telegram-link-unavailable": `Не вдалося підключити зараз. Спробуй ще раз за хвилину.`,
+
+  /**
+   * «Готівка і зарплата» (Посилання на оплату, етап 3). Гроші сухо, без емодзі.
+   * Суми приходять уже відформатованими (`1 250 грн`, пробіли нерозривні),
+   * рядки — уже екрановані. «До здачі» і «Ми винні тобі» — два окремі числа:
+   * взаємозаліку немає.
+   */
+  "money-title": `<b>Готівка і зарплата</b>`,
+  "money-hand-in": (p: { amount: string }) => `До здачі: ${p.amount}`,
+  "money-unassigned": (p: { amount: string }) => `До здачі ще ${p.amount} — реквізити уточни в керівника.`,
+  "money-salary-owed": (p: { amount: string }) => `Ми винні тобі: ${p.amount}`,
+  "money-hand-in-hint": `Переказуй за кнопкою або за реквізитами — призначення вже вказане.`,
+  "money-all-clear": `Здавати нічого, і ми тобі нічого не винні.`,
+  "money-requisites": (p: { amount: string; recipientName: string; iban: string; recipientCode: string; purpose: string }) =>
+    `<b>Реквізити для переказу</b>\n\n` +
+    `Сума: ${p.amount}\n` +
+    `Отримувач: <code>${p.recipientName}</code>\n` +
+    `IBAN: <code>${p.iban}</code>\n` +
+    `Код отримувача: <code>${p.recipientCode}</code>\n` +
+    `Призначення: <code>${p.purpose}</code>\n\n` +
+    `Натисни на поле, щоб скопіювати. За 3 хвилини реквізити сховаються.`,
+  "money-btn-pay": (p: { amount: string }) => `Переказати ${p.amount}`,
+  /** Кілька рахунків — кнопки різняться сумою, інакше було б дві однакові «Реквізити». */
+  "money-btn-requisites": (p: { amount?: string } = {}) => (p.amount ? `Реквізити на ${p.amount}` : `Реквізити`),
+  "money-error": `Не вдалося завантажити суми. Спробуй ще раз за хвилину.`,
 };

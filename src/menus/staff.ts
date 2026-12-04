@@ -160,6 +160,14 @@ staffHubMenu.dynamic(async (ctx, range) => {
         await showStaffSchedule(ctx);
     }).row();
 
+    // «Готівка і зарплата»: що здати і що ми винні. Одразу під графіком — обидва
+    // пункти про власну роботу. Неактивних відсіює сам екран: кнопки меню йдуть
+    // повз загальний щит.
+    range.text("💳 Готівка і зарплата", async (ctx) => {
+        const { showStaffMoney } = await import("../modules/staff/handlers/money.js");
+        await showStaffMoney(ctx);
+    }).row();
+
     // Власний рядок: Telegram ділить ширину порівну і не переносить текст,
     // тож у парі з графіком ця назва обрізалась до «🔁 Пот...заміна».
     range.text("🔁 Шукати підміну", async (ctx) => {

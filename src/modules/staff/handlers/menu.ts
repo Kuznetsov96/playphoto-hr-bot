@@ -34,6 +34,7 @@ import {
     replacementBlockedReason
 } from "../services/replacement-shift-picker-view.js";
 import { getStaffShiftToday } from "../services/staff-today-shift.js";
+import { clearStaffMoneyRevert } from "./money.js";
 
 export const staffHandlers = new Composer<MyContext>();
 const TASK_PROOF_BLOCKED_STEPS = new Set([
@@ -107,6 +108,9 @@ export async function showStaffHub(ctx: MyContext, forceNew: boolean = false) {
     delete ctx.session.clarificationTaskId;
     const telegramId = ctx.from?.id;
     if (!telegramId) return;
+    // «🏠 Меню» з екрана реквізитів переписує те саме повідомлення — таймер
+    // повернення не має потім затерти меню екраном сум.
+    clearStaffMoneyRevert(telegramId);
 
     const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
     const isNewCandidate = user?.candidate?.status === 'AWAITING_FIRST_SHIFT';
