@@ -342,6 +342,22 @@ const employeeScheduleSchema = z.object({
     }).strict()),
 }).strict();
 
+const botMoneySchema = z.object({
+    handIn: z.array(z.object({
+        amount: z.string(),
+        payUrl: z.string().nullable(),
+        requisites: z.object({
+            recipientName: z.string(),
+            iban: z.string(),
+            recipientCode: z.string(),
+            purpose: z.string(),
+        }).strict(),
+    }).strict()),
+    unassigned: z.string(),
+    salaryOwed: z.string(),
+}).strict();
+export type BotMoney = z.infer<typeof botMoneySchema>;
+
 const parcelsSchema = z.object({
     schemaVersion: z.literal(1),
     generatedAt: z.string(),
@@ -1471,6 +1487,20 @@ export class AwsBusinessClient {
             throw new Error("AWS business API returned a schedule for another employee");
         }
         return schedule;
+    }
+
+    /** «Готівка і зарплата»: що фотограф має здати і що йому винні. 403 BOT_MONEY_FORBIDDEN — не той/неактивний співробітник. */
+    async employeeMoney(
+        employeePublicId: string,
+        telegramId: bigint,
+        options: { timeoutMs?: number } = {}
+    ): Promise<BotMoney> {
+        const value = await this.request(
+            "/money",
+            { method: "POST", body: JSON.stringify({ employeePublicId, telegramId: telegramId.toString() }) },
+            options.timeoutMs,
+        );
+        return botMoneySchema.parse(value);
     }
 
     async parcels(options: { timeoutMs?: number } = {}): Promise<AwsParcels> {
