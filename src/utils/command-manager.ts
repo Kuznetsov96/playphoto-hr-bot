@@ -1,3 +1,4 @@
+import type { Api } from "grammy";
 import type { BotCommand } from "grammy/types";
 import type { MyContext } from "../types/context.js";
 import type { AdminRole } from "@prisma/client";
@@ -67,5 +68,44 @@ export async function updateUserCommands(ctx: MyContext, role: string, adminRole
         logger.debug({ userId, role, adminRole }, "Updated user commands scope");
     } catch (error) {
         logger.error({ userId, error }, "Failed to update user commands scope");
+    }
+}
+
+/**
+ * Список команд чату без ctx — для фонового синку співробітників.
+ *
+ * До 04.12.2026 список ставив тільки /start. Нанята кандидатка бачила
+ * «⏳ Статус анкети», доки сама не тиснула /start, і писала в підтримку, що
+ * графік і решта пунктів зникли. Тепер синк ставить набір у момент, коли
+ * вебапп вмикає або вимикає співробітницю.
+ */
+let commandsApi: Pick<Api, "setMyCommands" | "deleteMyCommands"> | null = null;
+
+export function setCommandsApi(api: Pick<Api, "setMyCommands" | "deleteMyCommands">) {
+    commandsApi = api;
+}
+
+/**
+ * active: набір STAFF; неактивна — прибирає набір чату, тоді діє загальний
+ * «🏠 Головне меню». Адмінів не чіпає: їхній набір ставить /start, і синк
+ * не має права підмінити «Admin Panel» кабінетом фотографа.
+ * Помилка Telegram (людина заблокувала бота) лише логується.
+ */
+export async function applyStaffCommands(telegramId: bigint, active: boolean): Promise<void> {
+    if (!commandsApi) {
+        logger.warn({ telegramId: String(telegramId) }, "Commands API not initialized; staff commands skipped");
+        return;
+    }
+    const scope = { type: "chat" as const, chat_id: Number(telegramId) };
+    try {
+        const { getUserAdminRole } = await import("../middleware/role-check.js");
+        if (await getUserAdminRole(telegramId)) return;
+        if (active) {
+            await commandsApi.setMyCommands(COMMAND_SETS.STAFF || [], { scope });
+        } else {
+            await commandsApi.deleteMyCommands({ scope });
+        }
+    } catch (error) {
+        logger.warn({ telegramId: String(telegramId), active, err: error }, "Failed to apply staff commands");
     }
 }
