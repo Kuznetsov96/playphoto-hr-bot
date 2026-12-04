@@ -1,6 +1,7 @@
 import { Composer } from "grammy";
 import type { MyContext } from "../../types/context.js";
 import { staffHandlers, handleTaskProofMessage } from "./handlers/menu.js";
+import { staffMoneyHandlers } from "./handlers/money.js";
 import { handleStaffMessage } from "./handlers/support.js";
 import { handleStaffThreadMessage } from "./handlers/support-thread-entry.js";
 import { SUPPORT_THREADS_ENABLED } from "../../config.js";
@@ -11,6 +12,7 @@ export const staffModule = new Composer<MyContext>();
 
 // 1. Register Staff Menu and features
 staffModule.use(staffHandlers);
+staffModule.use(staffMoneyHandlers);
 
 // 3. Handle Messages (Support Flow for Staff)
 staffModule.on("message", async (ctx, next) => {

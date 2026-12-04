@@ -3,7 +3,7 @@ import type { MyContext } from "../types/context.js";
 import { chatLogRepository } from "../repositories/chat-log-repository.js";
 import prisma from "../db/core.js";
 import type { MiddlewareFn } from "grammy";
-import { sanitizeCallbackData, sanitizeChatLogEntry, sanitizeTextForLogs } from "../core/log-sanitizer.js";
+import { sanitizeCallbackData, sanitizeChatLogEntry, sanitizeTextForLogs, maskMoneyScreen } from "../core/log-sanitizer.js";
 import { getRichMessagePlainText } from "../utils/rich-message.js";
 
 /**
@@ -112,12 +112,12 @@ export const chatLogTransformer: Transformer = async (prev, method, payload, sig
         if (isLoggedMessageMethod) {
             const p = payload as any;
             const chatId = p?.chat_id;
-            const text = sanitizeTextForLogs(
+            const text = sanitizeTextForLogs(maskMoneyScreen(
                 p?.text ??
                 p?.caption ??
                 getRichMessagePlainText(p?.rich_message) ??
                 null,
-            );
+            ));
 
             // Only log if chat_id looks like a user (positive number = private chat)
             if (chatId && Number(chatId) > 0) {
@@ -138,12 +138,12 @@ export const chatLogTransformer: Transformer = async (prev, method, payload, sig
         if (isLoggedMessageMethod) {
             const p = payload as any;
             const chatId = p?.chat_id;
-            const text = sanitizeTextForLogs(
+            const text = sanitizeTextForLogs(maskMoneyScreen(
                 p?.text ??
                 p?.caption ??
                 getRichMessagePlainText(p?.rich_message) ??
                 null,
-            );
+            ));
 
             if (chatId && Number(chatId) > 0) {
                 const telegramId = BigInt(chatId);

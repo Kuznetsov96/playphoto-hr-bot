@@ -230,8 +230,10 @@ export class AwsBusinessSyncService {
 
     private async performSync(): Promise<SyncResult> {
         const snapshot = await this.fetchSnapshot();
-        const { droppedTelegramIds, ...employeeResult } = await this.syncEmployeesAndLocations(snapshot);
+        const { droppedTelegramIds, activatedTelegramIds, deactivatedTelegramIds, ...employeeResult } =
+            await this.syncEmployeesAndLocations(snapshot);
         await this.revokeDroppedEmployees(droppedTelegramIds);
+        await this.applyStaffCommandsOnStatusChange(activatedTelegramIds, deactivatedTelegramIds);
         await this.reportTelegramLinks(snapshot);
         const shiftResult = await this.syncShifts(snapshot);
         const result: SyncResult = {
@@ -392,10 +394,15 @@ export class AwsBusinessSyncService {
         // для таких рядка на відкликання доступу не ставить, тож бот прибирає
         // їх із чатів команди сам — після коміту, щоб не тримати транзакцію.
         const droppedTelegramIds: bigint[] = [];
+        // Кому змінився статус: після коміту їм міняється список команд чату.
+        const activatedTelegramIds: bigint[] = [];
+        const deactivatedTelegramIds: bigint[] = [];
         const activeBefore = await prisma.staffProfile.count({ where: { isActive: true } });
         const result = await withSerializableRetry("syncEmployeesAndLocations", () => prisma.$transaction(async (transaction) => {
             // Повтор починає транзакцію заново: попередня спроба сюди вже дописала.
             droppedTelegramIds.length = 0;
+            activatedTelegramIds.length = 0;
+            deactivatedTelegramIds.length = 0;
             const locationIds = new Map<string, string>();
             for (const location of snapshot.locations) {
                 const existing = await transaction.location.findFirst({
@@ -562,6 +569,8 @@ export class AwsBusinessSyncService {
                     deactivatedSource: isActive ? null : "AWS_BUSINESS_SNAPSHOT",
                     deactivatedReason: isActive ? null : "Employee is deactivated in AWS",
                 };
+                if (isActive && !current?.isActive) activatedTelegramIds.push(telegramId);
+                if (!isActive && current?.isActive) deactivatedTelegramIds.push(telegramId);
                 if (current) {
                     await transaction.staffProfile.update({ where: { id: current.id }, data });
                     if (current.isActive && !isActive) {
@@ -602,7 +611,24 @@ export class AwsBusinessSyncService {
                 locations: snapshot.locations.length,
             };
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 120_000 }));
-        return { ...result, droppedTelegramIds };
+        return {
+            ...result,
+            droppedTelegramIds,
+            activatedTelegramIds,
+            deactivatedTelegramIds: [...deactivatedTelegramIds, ...droppedTelegramIds],
+        };
+    }
+
+    /**
+     * Нанятій — «📸 Мій кабінет» і «🤍 Служба турботи» замість «⏳ Статус
+     * анкети»; звільненій — загальне меню. Лише тим, у кого статус змінився:
+     * не смикати Telegram для всієї команди на кожному проході синку.
+     */
+    private async applyStaffCommandsOnStatusChange(activated: bigint[], deactivated: bigint[]): Promise<void> {
+        if (activated.length === 0 && deactivated.length === 0) return;
+        const { applyStaffCommands } = await import("../utils/command-manager.js");
+        for (const telegramId of activated) await applyStaffCommands(telegramId, true);
+        for (const telegramId of deactivated) await applyStaffCommands(telegramId, false);
     }
 
     private async revokeDroppedEmployees(telegramIds: bigint[]): Promise<void> {

@@ -1,3 +1,4 @@
+import { STAFF_TEXTS } from "../constants/staff-texts.js";
 const MAX_LOG_TEXT_LENGTH = 160;
 
 function truncate(value: string): string {
@@ -29,6 +30,28 @@ function maskPhones(value: string): string {
 export function sanitizeTextForLogs(value?: string | null): string | null {
     if (!value) return null;
     return truncate(maskPhones(value.replace(/\s+/g, " ").trim()));
+}
+
+const MONEY_HEADINGS = [
+    STAFF_TEXTS["money-title"],
+    // Заголовок екрана реквізитів — перший рядок шаблону.
+    STAFF_TEXTS["money-requisites"]({ amount: "", recipientName: "", iban: "", recipientCode: "", purpose: "" }).split("\n")[0] ?? "",
+];
+const MONEY_AMOUNT = /\d(?:[\d\u00A0 ]*\d)?(?:,\d{1,2})?[\u00A0 ]грн/gu;
+const MONEY_IBAN = /UA\d{2}(?:[\u00A0 ]?\d){25}/gu;
+const MONEY_CODE_LINE = /(Код отримувача:\s*(?:<code>)?)[^<\n]*/gu;
+
+/**
+ * Екрани «Готівка і зарплата» й «Реквізити для переказу»: у журнал не йдуть суми, IBAN
+ * (лишається хвіст із 4 цифр) і код отримувача. Назву отримувача (власний ФОП компанії)
+ * лишаємо. Викликати ДО sanitizeTextForLogs: той стискає пробіли й обрізає до 160 символів.
+ */
+export function maskMoneyScreen<T extends string | null | undefined>(text: T): T {
+    if (!text || !MONEY_HEADINGS.some((heading) => text.startsWith(heading))) return text;
+    return text
+        .replace(MONEY_IBAN, (iban) => `UA•• … ${iban.replace(/\D/gu, "").slice(-4)}`)
+        .replace(MONEY_CODE_LINE, "$1•••")
+        .replace(MONEY_AMOUNT, "••• грн") as T;
 }
 
 export function sanitizeCallbackData(value?: string | null): string | null {
