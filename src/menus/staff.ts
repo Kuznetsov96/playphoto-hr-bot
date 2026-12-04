@@ -102,28 +102,40 @@ menuRegistry.register(staffRootMenu);
 // --- MAIN HUB MENU ---
 // Stable fingerprint prevents false "outdated button" errors when only dynamic
 // counters in labels change between render and callback handling.
+//
+// З власним fingerprint grammY НЕ звіряє розкладку: натискання старого
+// повідомлення виконує ту кнопку, що тепер стоїть на тому ж рядку/стовпці.
+// Тому версія розкладки — частина відбитка. Додаєш, прибираєш чи переставляєш
+// кнопку — піднімай версію, інакше старі меню в чатах натискатимуть не те
+// (v2: «💳 Готівка і зарплата» під «Мій графік», 04.12.2026).
+export const STAFF_HUB_LAYOUT_VERSION = "v2";
+
 export const staffHubMenu = new Menu<MyContext>("staff-main", {
-    fingerprint: async (ctx) => {
-        const now = new Date();
-        const preferencesVisible = await shouldShowPreferencesButton(ctx.from?.id) ? "pref" : "nopref";
-
-        const telegramId = ctx.from?.id;
-        if (!telegramId) return `staff-main:${preferencesVisible}:no-user`;
-
-        const { userRepository } = await import("../repositories/user-repository.js");
-
-        const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
-        if (!user?.staffProfile) return `staff-main:${preferencesVisible}:no-staff`;
-
-        const kyivToday = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Kyiv" }));
-        kyivToday.setHours(0, 0, 0, 0);
-
-        const hasShiftToday = (await getStaffShiftToday(user.staffProfile.id, kyivToday)) !== null;
-
-        return `staff-main:${preferencesVisible}:${hasShiftToday ? "shift" : "no-shift"}`;
-    }
+    onMenuOutdated: STAFF_TEXTS["staff-hub-menu-outdated"],
+    fingerprint: async (ctx) => staffHubFingerprint(ctx),
 });
 menuRegistry.register(staffHubMenu);
+
+async function staffHubFingerprint(ctx: MyContext): Promise<string> {
+    const prefix = `staff-main:${STAFF_HUB_LAYOUT_VERSION}`;
+    const now = new Date();
+    const preferencesVisible = await shouldShowPreferencesButton(ctx.from?.id) ? "pref" : "nopref";
+
+    const telegramId = ctx.from?.id;
+    if (!telegramId) return `${prefix}:${preferencesVisible}:no-user`;
+
+    const { userRepository } = await import("../repositories/user-repository.js");
+
+    const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
+    if (!user?.staffProfile) return `${prefix}:${preferencesVisible}:no-staff`;
+
+    const kyivToday = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Kyiv" }));
+    kyivToday.setHours(0, 0, 0, 0);
+
+    const hasShiftToday = (await getStaffShiftToday(user.staffProfile.id, kyivToday)) !== null;
+
+    return `${prefix}:${preferencesVisible}:${hasShiftToday ? "shift" : "no-shift"}`;
+}
 
 staffHubMenu.dynamic(async (ctx, range) => {
     const now = new Date();

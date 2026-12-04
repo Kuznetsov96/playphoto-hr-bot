@@ -848,9 +848,15 @@ Please check bot permissions (Manage Topics).`,
    */
   "money-title": `<b>Готівка і зарплата</b>`,
   "money-hand-in": (p: { amount: string }) => `До здачі: ${p.amount}`,
-  "money-unassigned": (p: { amount: string }) => `До здачі ще ${p.amount} — реквізити уточни в керівника.`,
+  /** `more` — над рядком уже є суми до здачі з реквізитами; без них «ще» читалось би як залишок. */
+  "money-unassigned": (p: { amount: string; more?: boolean }) =>
+    `До здачі ${p.more ? "ще " : ""}${p.amount} — реквізити уточни в керівника.`,
   "money-salary-owed": (p: { amount: string }) => `Ми винні тобі: ${p.amount}`,
-  "money-hand-in-hint": `Переказуй за кнопкою або за реквізитами — призначення вже вказане.`,
+  /** Хоч один рядок має кнопку переказу. */
+  "money-hand-in-hint": `Переказуй за кнопкою — сума й призначення вже вказані. Або скопіюй реквізити.`,
+  /** Кнопок переказу немає — лише реквізити. */
+  "money-hand-in-hint-requisites": `Скопіюй реквізити й переказуй зі своєї картки.`,
+  "money-after-transfer": `Після переказу сума зникне, щойно гроші надійдуть.`,
   "money-all-clear": `Здавати нічого, і ми тобі нічого не винні.`,
   "money-requisites": (p: { amount: string; recipientName: string; iban: string; recipientCode: string; purpose: string }) =>
     `<b>Реквізити для переказу</b>\n\n` +
@@ -864,4 +870,9 @@ Please check bot permissions (Manage Topics).`,
   /** Кілька рахунків — кнопки різняться сумою, інакше було б дві однакові «Реквізити». */
   "money-btn-requisites": (p: { amount?: string } = {}) => (p.amount ? `Реквізити на ${p.amount}` : `Реквізити`),
   "money-error": `Не вдалося завантажити суми. Спробуй ще раз за хвилину.`,
+  "money-btn-retry": `Спробувати ще раз`,
+  /** Профіль не пов'язаний із співробітником у вебаппі — повтор не допоможе. */
+  "money-unavailable": `Розділ поки недоступний — звернись до керівника.`,
+  /** Старе повідомлення меню після зміни розкладки кнопок: перемальовується, дія не виконується. */
+  "staff-hub-menu-outdated": `Меню оновилося — натисни кнопку ще раз.`,
 };

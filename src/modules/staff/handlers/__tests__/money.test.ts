@@ -65,6 +65,8 @@ function lastRender() {
 beforeEach(() => {
     vi.clearAllMocks();
     findWithStaffProfileByTelegramId.mockResolvedValue(activeUser());
+    // Екран редагується на місці — у натиснутому повідомленні.
+    renderScreen.mockResolvedValue(55);
 });
 
 afterEach(() => {
@@ -91,6 +93,16 @@ describe("showStaffMoney", () => {
         expect(buttons).toContainEqual(expect.objectContaining({ text: "Реквізити", callback_data: "staff_money_req_0" }));
         expect(buttons).toContainEqual(expect.objectContaining({ text: "🏠 Меню", callback_data: "staff_hub_nav" }));
         expect(ctx.session.step).toBe("idle");
+        expect(text).toBe(money([
+            "<b>Готівка і зарплата</b>",
+            "",
+            "До здачі: 1 250 грн",
+            "",
+            "Переказуй за кнопкою — сума й призначення вже вказані. Або скопіюй реквізити.",
+            "Після переказу сума зникне, щойно гроші надійдуть.",
+            "",
+            "Ми винні тобі: 340 грн",
+        ].join("\n")));
     });
 
     it("две сдачи на разные счета: две url-кнопки", async () => {
@@ -112,17 +124,77 @@ describe("showStaffMoney", () => {
         expect(text).not.toContain("Ми винні тобі");
     });
 
-    it("unassigned > 0: строка суммы «реквізити уточни в керівника» без кнопки", async () => {
+    it("только unassigned: без «ще», без подсказки про кнопку, с «сума зникне»", async () => {
         employeeMoney.mockResolvedValue({ handIn: [], unassigned: "600.00", salaryOwed: "0.00" });
         const { showStaffMoney } = await import("../money.js");
 
         await showStaffMoney(makeCtx());
 
         const { text, buttons } = lastRender();
-        expect(text).toContain(money("600 грн"));
-        expect(text).toContain("реквізити уточни в керівника");
+        expect(text).toBe(money([
+            "<b>Готівка і зарплата</b>",
+            "",
+            "До здачі 600 грн — реквізити уточни в керівника.",
+            "",
+            "Після переказу сума зникне, щойно гроші надійдуть.",
+        ].join("\n")));
         expect(buttons.filter((b) => b.url)).toHaveLength(0);
         expect(buttons.map((b) => b.callback_data)).toEqual(["staff_hub_nav"]);
+    });
+
+    it("unassigned под строками сдачи: «До здачі ще …»", async () => {
+        employeeMoney.mockResolvedValue({
+            handIn: [{ amount: "1250.00", payUrl: "https://pay.example/l/abc", requisites: REQUISITES }],
+            unassigned: "600.00",
+            salaryOwed: "0.00",
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toContain(money("До здачі: 1 250 грн\nДо здачі ще 600 грн — реквізити уточни в керівника."));
+    });
+
+    it("ни одной ссылки на оплату: подсказка только про реквизиты", async () => {
+        employeeMoney.mockResolvedValue({
+            handIn: [{ amount: "1250.00", payUrl: null, requisites: REQUISITES }],
+            unassigned: "0.00",
+            salaryOwed: "0.00",
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        const { text, buttons } = lastRender();
+        expect(text).toContain("Скопіюй реквізити й переказуй зі своєї картки.");
+        expect(text).not.toContain("за кнопкою");
+        expect(text).toContain("Після переказу сума зникне, щойно гроші надійдуть.");
+        expect(buttons.filter((b) => b.url)).toHaveLength(0);
+    });
+
+    it("одна из двух строк со ссылкой: подсказка про кнопку", async () => {
+        employeeMoney.mockResolvedValue({
+            handIn: [
+                { amount: "1250.00", payUrl: null, requisites: REQUISITES },
+                { amount: "800.00", payUrl: "https://pay.example/l/b", requisites: REQUISITES },
+            ],
+            unassigned: "0.00",
+            salaryOwed: "0.00",
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toContain("Переказуй за кнопкою — сума й призначення вже вказані. Або скопіюй реквізити.");
+    });
+
+    it("только долг нам: ни подсказки, ни «сума зникне»", async () => {
+        employeeMoney.mockResolvedValue({ handIn: [], unassigned: "0.00", salaryOwed: "340.00" });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toBe(money("<b>Готівка і зарплата</b>\n\nМи винні тобі: 340 грн"));
     });
 
     it("всё нули → money-all-clear", async () => {
@@ -144,47 +216,83 @@ describe("showStaffMoney", () => {
         expect(lastRender().text).toContain(money("Ми винні тобі: 12 345,50 грн"));
     });
 
-    it("неактивный сотрудник: экран не рендерится, API не вызывается", async () => {
+    // Кнопка меню відповідає на натискання сама (autoAnswer), тож плашка
+    // show_alert після цього не з'явилась би: відмова — окремим екраном.
+    it("неактивный сотрудник: экран отказа без сумм, API не вызывается", async () => {
         findWithStaffProfileByTelegramId.mockResolvedValue(activeUser(false));
         const { showStaffMoney } = await import("../money.js");
-        const { STAFF_TEXTS } = await import("../../../../constants/staff-texts.js");
         const ctx = makeCtx();
 
         await showStaffMoney(ctx);
 
-        expect(renderScreen).not.toHaveBeenCalled();
         expect(employeeMoney).not.toHaveBeenCalled();
-        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-            text: STAFF_TEXTS["support-thread-inactive-alert"],
-            show_alert: true,
-        });
+        const { text, buttons } = lastRender();
+        expect(text).toBe("Кабінет закрито. Напиши сюди — передамо в підтримку.");
+        expect(buttons.map((b) => [b.text, b.callback_data])).toEqual([["🏠 Меню", "staff_hub_nav"]]);
+        expect(ctx.answerCallbackQuery).not.toHaveBeenCalledWith(expect.objectContaining({ show_alert: true }));
     });
 
-    it("403 от API: тот же отказ, без сумм", async () => {
+    it("403 от API: тот же экран отказа, без сумм", async () => {
         employeeMoney.mockRejectedValue(Object.assign(new Error("forbidden"), { status: 403, code: "BOT_MONEY_FORBIDDEN" }));
         const { showStaffMoney } = await import("../money.js");
-        const { STAFF_TEXTS } = await import("../../../../constants/staff-texts.js");
-        const ctx = makeCtx();
-
-        await showStaffMoney(ctx);
-
-        expect(renderScreen).not.toHaveBeenCalled();
-        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-            text: STAFF_TEXTS["support-thread-inactive-alert"],
-            show_alert: true,
-        });
-    });
-
-    it("ошибка API → money-error", async () => {
-        employeeMoney.mockRejectedValue(new Error("timeout"));
-        const { showStaffMoney } = await import("../money.js");
-        const { STAFF_TEXTS } = await import("../../../../constants/staff-texts.js");
 
         await showStaffMoney(makeCtx());
 
         const { text, buttons } = lastRender();
-        expect(text).toContain(STAFF_TEXTS["money-error"]);
-        expect(buttons.map((b) => b.callback_data)).toContain("staff_hub_nav");
+        expect(text).toBe("Кабінет закрито. Напиши сюди — передамо в підтримку.");
+        expect(text).not.toMatch(/грн|\d/u);
+        expect(buttons.map((b) => b.callback_data)).toEqual(["staff_hub_nav"]);
+    });
+
+    it("ошибка API → money-error с «Спробувати ще раз»", async () => {
+        employeeMoney.mockRejectedValue(new Error("timeout"));
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        const { text, buttons } = lastRender();
+        expect(text).toBe("<b>Готівка і зарплата</b>\n\nНе вдалося завантажити суми. Спробуй ще раз за хвилину.");
+        expect(buttons.map((b) => [b.text, b.callback_data])).toEqual([
+            ["Спробувати ще раз", "staff_money_back"],
+            ["🏠 Меню", "staff_hub_nav"],
+        ]);
+    });
+
+    it("«Спробувати ще раз» (staff_money_back) перечитывает и рисует экран сумм", async () => {
+        employeeMoney.mockResolvedValue({ handIn: [], unassigned: "0.00", salaryOwed: "340.00" });
+        const { staffMoneyHandlers } = await import("../money.js");
+        const ctx = { ...makeCtx(), callbackQuery: { data: "staff_money_back", message: { message_id: 55 } }, update: {} } as any;
+        ctx.update = { update_id: 1, callback_query: ctx.callbackQuery };
+        ctx.has = () => true;
+
+        await (staffMoneyHandlers.middleware() as any)(ctx, async () => { });
+
+        expect(employeeMoney).toHaveBeenCalledTimes(1);
+        expect(lastRender().text).toContain(money("Ми винні тобі: 340 грн"));
+    });
+
+    it("неверная сумма от API (ошибка разбора) → экран ошибки", async () => {
+        employeeMoney.mockRejectedValue(Object.assign(new Error("Invalid string: must match pattern"), { name: "ZodError" }));
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toContain("Не вдалося завантажити суми.");
+    });
+
+    it("профиль без awsEmployeePublicId: «Розділ поки недоступний», без повтора", async () => {
+        findWithStaffProfileByTelegramId.mockResolvedValue({
+            id: "u1",
+            staffProfile: { id: "sp1", isActive: true, awsEmployeePublicId: null },
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(employeeMoney).not.toHaveBeenCalled();
+        const { text, buttons } = lastRender();
+        expect(text).toBe("<b>Готівка і зарплата</b>\n\nРозділ поки недоступний — звернись до керівника.");
+        expect(buttons.map((b) => b.callback_data)).toEqual(["staff_hub_nav"]);
     });
 });
 
@@ -241,6 +349,31 @@ describe("showStaffMoneyRequisites", () => {
         expect(employeeMoney).toHaveBeenCalledTimes(1);
     });
 
+    it("экран ушёл новым сообщением — возврат правит именно его", async () => {
+        vi.useFakeTimers();
+        renderScreen.mockResolvedValue(91);
+        const { showStaffMoneyRequisites } = await import("../money.js");
+        const ctx = makeCtx();
+
+        await showStaffMoneyRequisites(ctx, 0);
+        await vi.advanceTimersByTimeAsync(180_000);
+
+        expect(ctx.api.editMessageText).toHaveBeenCalledTimes(1);
+        expect(ctx.api.editMessageText.mock.calls[0].slice(0, 2)).toEqual([777, 91]);
+    });
+
+    it("неизвестно, где экран — таймер не взводится", async () => {
+        vi.useFakeTimers();
+        renderScreen.mockResolvedValue(undefined);
+        const { showStaffMoneyRequisites } = await import("../money.js");
+        const ctx = makeCtx();
+
+        await showStaffMoneyRequisites(ctx, 0);
+        await vi.advanceTimersByTimeAsync(200_000);
+
+        expect(ctx.api.editMessageText).not.toHaveBeenCalled();
+    });
+
     it("другое нажатие раздела сбрасывает возврат", async () => {
         vi.useFakeTimers();
         const { showStaffMoneyRequisites, showStaffMoney } = await import("../money.js");
@@ -260,7 +393,14 @@ describe("showStaffMoneyRequisites", () => {
 
         await showStaffMoneyRequisites(ctx, 0);
 
-        expect(renderScreen).not.toHaveBeenCalled();
         expect(employeeMoney).not.toHaveBeenCalled();
+        expect(lastRender().text).not.toContain("<code>");
+        expect(lastRender().text).toBe("Кабінет закрито. Напиши сюди — передамо в підтримку.");
+    });
+
+    it("обработчика staff_money_open больше нет", async () => {
+        const { readFileSync } = await import("node:fs");
+        const source = readFileSync(new URL("../money.ts", import.meta.url), "utf8");
+        expect(source).not.toContain("staff_money_open");
     });
 });

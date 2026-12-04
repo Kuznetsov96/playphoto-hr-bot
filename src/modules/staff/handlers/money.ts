@@ -40,27 +40,39 @@ function isPositive(amount: string): boolean {
 
 function buildMoneyScreen(money: BotMoney): { text: string; kb: InlineKeyboard } {
     const kb = new InlineKeyboard();
-    const lines: string[] = [];
+    const handInLines: string[] = [];
     const several = money.handIn.length > 1;
 
     money.handIn.forEach((row, index) => {
         const amount = formatMoneyAmount(row.amount);
-        lines.push(STAFF_TEXTS["money-hand-in"]({ amount }));
+        handInLines.push(STAFF_TEXTS["money-hand-in"]({ amount }));
         if (row.payUrl) kb.url(STAFF_TEXTS["money-btn-pay"]({ amount }), row.payUrl).row();
         kb.text(STAFF_TEXTS["money-btn-requisites"](several ? { amount } : {}), `staff_money_req_${index}`).row();
     });
 
     if (isPositive(money.unassigned)) {
-        lines.push(STAFF_TEXTS["money-unassigned"]({ amount: formatMoneyAmount(money.unassigned) }));
-    }
-    if (isPositive(money.salaryOwed)) {
-        lines.push(STAFF_TEXTS["money-salary-owed"]({ amount: formatMoneyAmount(money.salaryOwed) }));
+        handInLines.push(STAFF_TEXTS["money-unassigned"]({
+            amount: formatMoneyAmount(money.unassigned),
+            more: money.handIn.length > 0,
+        }));
     }
 
-    let body: string;
-    if (lines.length === 0) body = STAFF_TEXTS["money-all-clear"];
-    else if (money.handIn.length > 0) body = `${lines.join("\n")}\n\n${STAFF_TEXTS["money-hand-in-hint"]}`;
-    else body = lines.join("\n");
+    // Пояснення стоять одразу під сумами до здачі, а не під боргом: інакше
+    // «переказуй» читалось би й про наші гроші їй.
+    const howTo: string[] = [];
+    if (money.handIn.length > 0) {
+        howTo.push(money.handIn.some((row) => row.payUrl)
+            ? STAFF_TEXTS["money-hand-in-hint"]
+            : STAFF_TEXTS["money-hand-in-hint-requisites"]);
+    }
+    if (handInLines.length > 0) howTo.push(STAFF_TEXTS["money-after-transfer"]);
+
+    const sections = [handInLines.join("\n"), howTo.join("\n")];
+    if (isPositive(money.salaryOwed)) {
+        sections.push(STAFF_TEXTS["money-salary-owed"]({ amount: formatMoneyAmount(money.salaryOwed) }));
+    }
+    const nonEmpty = sections.filter((section) => section.length > 0);
+    const body = nonEmpty.length > 0 ? nonEmpty.join("\n\n") : STAFF_TEXTS["money-all-clear"];
 
     kb.text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
     return { text: `${STAFF_TEXTS["money-title"]}\n\n${body}`, kb };
@@ -81,9 +93,13 @@ export function clearStaffMoneyRevert(telegramId: number | undefined): void {
     }
 }
 
-function scheduleRevert(ctx: MyContext, telegramId: number, money: BotMoney): void {
+/**
+ * `messageId` — те повідомлення, яке реально показало реквізити (його повертає
+ * `renderScreen`): якщо редагування не вдалося і екран пішов новим
+ * повідомленням, таймер має сховати саме його, а не натиснуте.
+ */
+function scheduleRevert(ctx: MyContext, telegramId: number, messageId: number | undefined, money: BotMoney): void {
     const chatId = ctx.chat?.id;
-    const messageId = ctx.callbackQuery?.message?.message_id;
     if (chatId === undefined || messageId === undefined) return;
 
     clearStaffMoneyRevert(telegramId);
@@ -108,6 +124,7 @@ function scheduleRevert(ctx: MyContext, telegramId: number, money: BotMoney): vo
 type MoneyLoad =
     | { kind: "ok"; money: BotMoney }
     | { kind: "denied" }
+    | { kind: "unavailable" }
     | { kind: "error" };
 
 /**
@@ -121,7 +138,7 @@ async function loadMoney(ctx: MyContext, telegramId: number): Promise<MoneyLoad>
     const employeePublicId = user.staffProfile.awsEmployeePublicId;
     if (!employeePublicId) {
         logger.warn({ telegramId }, "staff money: staff profile has no awsEmployeePublicId");
-        return { kind: "error" };
+        return { kind: "unavailable" };
     }
 
     try {
@@ -139,20 +156,28 @@ async function loadMoney(ctx: MyContext, telegramId: number): Promise<MoneyLoad>
     }
 }
 
+/**
+ * Відмова — окремий екран, а не плашка: кнопка меню відповідає на натискання
+ * сама (autoAnswer) ще до цього коду, і `show_alert` після цього Telegram уже
+ * не показує. Сум на цих екранах немає ніколи.
+ */
 async function renderLoadFailure(ctx: MyContext, load: Exclude<MoneyLoad, { kind: "ok" }>): Promise<void> {
+    const home = new InlineKeyboard().text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
+    let text: string;
+    let kb: InlineKeyboard;
     if (load.kind === "denied") {
-        await ctx.answerCallbackQuery({
-            text: STAFF_TEXTS["support-thread-inactive-alert"],
-            show_alert: true,
-        }).catch(() => { });
-        return;
+        text = STAFF_TEXTS["support-thread-inactive-alert"];
+        kb = home;
+    } else if (load.kind === "unavailable") {
+        text = `${STAFF_TEXTS["money-title"]}\n\n${STAFF_TEXTS["money-unavailable"]}`;
+        kb = home;
+    } else {
+        text = `${STAFF_TEXTS["money-title"]}\n\n${STAFF_TEXTS["money-error"]}`;
+        kb = new InlineKeyboard()
+            .text(STAFF_TEXTS["money-btn-retry"], "staff_money_back").row()
+            .text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
     }
-    await ScreenManager.renderScreen(
-        ctx,
-        `${STAFF_TEXTS["money-title"]}\n\n${STAFF_TEXTS["money-error"]}`,
-        new InlineKeyboard().text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav"),
-        { pushToStack: true },
-    );
+    await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
     await ctx.answerCallbackQuery().catch(() => { });
 }
 
@@ -203,8 +228,8 @@ export async function showStaffMoneyRequisites(ctx: MyContext, index: number): P
         .text("⬅️ Назад", "staff_money_back")
         .text(STAFF_TEXTS["staff-btn-home"], "staff_hub_nav");
 
-    await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
-    scheduleRevert(ctx, telegramId, load.money);
+    const shownIn = await ScreenManager.renderScreen(ctx, text, kb, { pushToStack: true });
+    scheduleRevert(ctx, telegramId, shownIn, load.money);
     await ctx.answerCallbackQuery().catch(() => { });
 }
 
@@ -212,7 +237,6 @@ export async function showStaffMoneyRequisites(ctx: MyContext, index: number): P
 
 export const staffMoneyHandlers = new Composer<MyContext>();
 
-staffMoneyHandlers.callbackQuery("staff_money_open", (ctx) => showStaffMoney(ctx));
 staffMoneyHandlers.callbackQuery("staff_money_back", (ctx) => showStaffMoney(ctx));
 staffMoneyHandlers.callbackQuery(/^staff_money_req_(\d{1,2})$/, (ctx) =>
     showStaffMoneyRequisites(ctx, Number(ctx.match[1])),

@@ -66,6 +66,18 @@ describe("AwsBusinessClient.employeeMoney", () => {
         await expect(new AwsBusinessClient().employeeMoney(ID, 1n)).rejects.toThrow();
     });
 
+    it.each([
+        ["amount without kopecks", { handIn: [{ ...body.handIn[0], amount: "1250" }] }],
+        ["negative unassigned", { unassigned: "-200.00" }],
+        ["salaryOwed as a number-looking text", { salaryOwed: "340,00" }],
+        ["salaryOwed with three decimals", { salaryOwed: "340.000" }],
+    ])("rejects a malformed amount: %s", async (_name, patch) => {
+        vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ ...body, ...patch }), { status: 200 }));
+        const { AwsBusinessClient } = await import("../aws-business-client.js");
+
+        await expect(new AwsBusinessClient().employeeMoney(ID, 1n)).rejects.toThrow();
+    });
+
     it("maps 403 BOT_MONEY_FORBIDDEN to AwsBusinessApiError", async () => {
         vi.mocked(fetch).mockResolvedValue(
             new Response(JSON.stringify({ code: "BOT_MONEY_FORBIDDEN" }), { status: 403 }),

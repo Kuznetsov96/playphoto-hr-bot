@@ -342,9 +342,12 @@ const employeeScheduleSchema = z.object({
     }).strict()),
 }).strict();
 
+/** Гроші приходять рядком з копійками (`"1250.00"`): інша форма — збій контракту, а не сума. */
+const botMoneyAmount = z.string().regex(/^\d+\.\d{2}$/u);
+
 const botMoneySchema = z.object({
     handIn: z.array(z.object({
-        amount: z.string(),
+        amount: botMoneyAmount,
         payUrl: z.string().nullable(),
         requisites: z.object({
             recipientName: z.string(),
@@ -353,8 +356,8 @@ const botMoneySchema = z.object({
             purpose: z.string(),
         }).strict(),
     }).strict()),
-    unassigned: z.string(),
-    salaryOwed: z.string(),
+    unassigned: botMoneyAmount,
+    salaryOwed: botMoneyAmount,
 }).strict();
 export type BotMoney = z.infer<typeof botMoneySchema>;
 

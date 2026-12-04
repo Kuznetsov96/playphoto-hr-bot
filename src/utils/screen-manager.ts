@@ -46,9 +46,9 @@ export class ScreenManager {
              */
             keepTapped?: boolean;
         } | boolean = {}
-    ) {
+    ): Promise<number | undefined> {
         const chatId = ctx.chat?.id;
-        if (!chatId) return;
+        if (!chatId) return undefined;
 
         let pushToStack = false;
         let forceNew = false;
@@ -135,6 +135,9 @@ export class ScreenManager {
                     reply_markup: markup || undefined,
                     link_preview_options: { is_disabled: true }
                 });
+                // Id повідомлення, де стоїть екран: на нього вказують таймери,
+                // що згодом переписують екран (повернення реквізитів).
+                return ctx.callbackQuery!.message!.message_id;
             } else {
                 // keepTapped: сповіщення, під яким натиснули, лишається в чаті як є.
                 if (!keepTapped && ctx.callbackQuery && ctx.callbackQuery.message) {
@@ -161,12 +164,14 @@ export class ScreenManager {
 
                 if (!ctx.session.messagesToDelete) ctx.session.messagesToDelete = [];
                 ctx.session.messagesToDelete.push(msg.message_id);
+                return msg.message_id;
             }
         } catch (e: any) {
             const errorMsg = e.message || "";
             if (errorMsg.includes("message is not modified")) {
                 await ctx.answerCallbackQuery().catch(() => {});
-                return;
+                // Той самий текст уже стоїть у натиснутому повідомленні.
+                return ctx.callbackQuery?.message?.message_id;
             }
 
             logger.error({ err: e, menuId: typeof reply_markup === 'string' ? reply_markup : 'obj' }, "renderScreen: Transition failed");
@@ -180,8 +185,10 @@ export class ScreenManager {
                 });
                 if (!ctx.session.messagesToDelete) ctx.session.messagesToDelete = [];
                 ctx.session.messagesToDelete.push(msg.message_id);
+                return msg.message_id;
             } catch (replyError) {
                 logger.error({ err: replyError }, "renderScreen: Emergency recovery failed");
+                return undefined;
             }
         }
     }
