@@ -76,6 +76,22 @@ describe("blocklistOutgoingTransformer", () => {
         expect(prev).not.toHaveBeenCalled();
     });
 
+    // setMyCommands адресує чат через scope.chat_id: без цього меню чату
+    // ставилося б і забороненому ID (синк співробітників, 04.12.2026).
+    it("setMyCommands / deleteMyCommands to a blocked chat scope are blocked", async () => {
+        for (const method of ["setMyCommands", "deleteMyCommands"]) {
+            const { prev, run } = call({ commands: [], scope: { type: "chat", chat_id: 838713502 } }, method);
+            await expect(run()).rejects.toBeInstanceOf(BlockedRecipientError);
+            expect(prev).not.toHaveBeenCalled();
+        }
+    });
+
+    it("default-scope setMyCommands passes through", async () => {
+        const { prev, run } = call({ commands: [] }, "setMyCommands");
+        await run();
+        expect(prev).toHaveBeenCalledTimes(1);
+    });
+
     it("not blocked passes through", async () => {
         const { prev, run } = call({ chat_id: 1, text: "x" });
         await run();

@@ -16,6 +16,7 @@ import { Api } from "grammy";
 import prisma from "../db/core.js";
 import { BOT_TOKEN } from "../config.js";
 import { applyStaffCommands, setCommandsApi } from "../utils/command-manager.js";
+import { installBlocklistOutgoingGuard } from "../services/telegram-blocklist-outgoing.js";
 
 const apply = process.argv.includes("--apply");
 const PAUSE_MS = 100;
@@ -33,7 +34,10 @@ async function main() {
         return;
     }
 
-    setCommandsApi(new Api(BOT_TOKEN as string));
+    const api = new Api(BOT_TOKEN as string);
+    // Як у боті: заблокованим Telegram ID нічого не шлемо.
+    installBlocklistOutgoingGuard(api);
+    setCommandsApi(api);
     for (const telegramId of telegramIds) {
         await applyStaffCommands(telegramId, true);
         await new Promise((resolve) => setTimeout(resolve, PAUSE_MS));
