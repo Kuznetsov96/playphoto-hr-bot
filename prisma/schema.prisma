@@ -592,6 +592,14 @@ model Parcel {
   shiftEndReminderSentAt DateTime? // When the shift-end pickup reminder was sent
   staleAlertSentAt       DateTime? // When the "parcel delayed" support alert was sent
 
+  // Ручне доручення: повідомлення підтримці й нагадування (06.12.2026). До цього
+  // запит жив одним повідомленням у чаті: 8 із 30 так і не підтвердили кнопкою, двічі
+  // посилка пролежала в поштоматі три дні.
+  proxySupportMessageId  Int? // Message in the support chat with «Proxy Created»
+  proxyReminderSentAt    DateTime? // Reminder 1 h after the request
+  proxyUrgentSentAt      DateTime? // Reminder 2 h before the shift ends
+  proxyStaffNudgedAt     DateTime? // Photographer tapped «Доручення досі немає»
+
   // Мить входу в DELIVERED / VERIFYING: від неї рахується 3-денний сигнал
   // підтримці (updatedAt рухає будь-яка правка рядка).
   deliveredAt    DateTime?

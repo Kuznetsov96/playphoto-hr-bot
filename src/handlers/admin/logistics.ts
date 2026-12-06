@@ -14,6 +14,7 @@ import { buildParcelLocationChoices } from "./parcel-location-picker.js";
 import { buildParcelReviewKeyboard, buildParcelReviewSecondStepKeyboard } from "../../utils/parcel-review-keyboard.js";
 import { npFactLineForSupport, supportConfirmNeedsSecondStep, supportSecondStepAlert } from "../../services/parcel-pickup-gate.js";
 import { fetchNpPickupFact } from "../../services/parcel-np-check.js";
+import { MANUAL_PROXY_REQUESTED, parcelSourceLabelEn } from "../../services/parcel-proxy-followup-rules.js";
 
 export const adminLogisticsHandlers = new Composer<MyContext>();
 
@@ -253,33 +254,46 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_pickup_(.+)$/, async 
 
 adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_proxy_done_(.+)$/, async (ctx) => {
     const parcelId = ctx.match[1] as string;
-    const { logisticsService } = await import("../../services/logistics-service.js");
-    const updated = await logisticsService.notifyManualProxyReady(parcelId);
-
-    if (!updated) {
+    const parcel = await prisma.parcel.findUnique({ where: { id: parcelId } });
+    if (!parcel) {
         await ctx.answerCallbackQuery("Parcel not found.").catch(() => { });
         return;
     }
 
-    await prisma.parcel.update({
-        where: { id: parcelId },
-        data: {
-            npTrusteeError: null,
-            npTrusteeLastAttemptAt: new Date()
-        }
+    // Кнопка живе в запиті й у кожному нагадуванні. Повторний натиск не шле
+    // фотографині друге «Доручення оформлено» і не відкриває закритий запит.
+    const claimed = await prisma.parcel.updateMany({
+        where: { id: parcelId, npTrusteeError: MANUAL_PROXY_REQUESTED },
+        data: { npTrusteeError: null, npTrusteeLastAttemptAt: new Date() },
     });
+    if (claimed.count === 0) {
+        const already = parcel.npTrusteeError === null
+            ? "Already confirmed."
+            : "No proxy needed anymore: the parcel was handed out or passed on.";
+        await ctx.answerCallbackQuery({ text: already, show_alert: parcel.npTrusteeError !== null }).catch(() => { });
+        await ctx.editMessageReplyMarkup().catch(() => { });
+        return;
+    }
 
-    audit({ event: "parcel_manual_proxy_done", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id });
+    const { logisticsService } = await import("../../services/logistics-service.js");
+    const notified = await logisticsService.notifyManualProxyReady(parcelId);
 
-    await ctx.answerCallbackQuery("Manual proxy confirmed.").catch(() => { });
+    audit({ event: "parcel_manual_proxy_done", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { photographerNotified: Boolean(notified) } });
+
+    await ctx.answerCallbackQuery(notified ? "Manual proxy confirmed." : "Confirmed, but nobody is picking this parcel up now.").catch(() => { });
+
+    const text = notified
+        ? `<b>Manual proxy confirmed.</b>\n\nTTN <code>${parcel.ttn}</code>. The photographer was told she can pick it up.`
+        : `<b>Manual proxy confirmed.</b>\n\nTTN <code>${parcel.ttn}</code>. Nobody is picking it up right now, so nobody was told.`;
+
+    // Натиснули в нагадуванні — закриваємо й сам запит, щоб у чаті не лишилось живої кнопки.
+    const currentMessageId = ctx.callbackQuery.message?.message_id;
+    if (parcel.proxySupportMessageId && parcel.proxySupportMessageId !== currentMessageId) {
+        await ctx.api.editMessageText(TEAM_CHATS.SUPPORT, parcel.proxySupportMessageId, text, { parse_mode: 'HTML' }).catch(() => { });
+    }
 
     if (ctx.chat?.id === TEAM_CHATS.SUPPORT) {
-        const text = `<b>Manual proxy confirmed.</b>\n\nPhotographer can continue with the content photo flow.`;
-        if (ctx.callbackQuery.message?.photo) {
-            await ctx.editMessageCaption({ caption: text, parse_mode: 'HTML' });
-        } else {
-            await ctx.editMessageText(text, { parse_mode: 'HTML' });
-        }
+        await replaceReviewMessage(ctx, text);
         return;
     }
 
@@ -400,6 +414,7 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_view_(.+)$/, async (ctx) => 
             location: formatLogisticsLocation(parcel.location),
             sender: formatLogisticsPhotographerName(parcel.responsibleStaff),
             npLine: npFactLineForSupport(await fetchNpPickupFact(parcel.ttn)),
+            source: escapeHtml(parcelSourceLabelEn(parcel)),
         });
 
         const chatId = ctx.chat!.id;

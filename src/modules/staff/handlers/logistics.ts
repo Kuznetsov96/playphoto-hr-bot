@@ -13,6 +13,7 @@ import { canAcceptParcel } from "../../../services/parcel-status-transition.js";
 import { deliveredEntryData, verifyingEntryData } from "../../../services/parcel-followup-rules.js";
 import { escapeHtml, npFactLineForSupport, photoFlowEntry, type NpPickupFact } from "../../../services/parcel-pickup-gate.js";
 import { fetchNpPickupFact } from "../../../services/parcel-np-check.js";
+import { MANUAL_PROXY_REQUESTED, kyivClock, parcelSourceLabelEn, parcelSourceLabelUk } from "../../../services/parcel-proxy-followup-rules.js";
 import { buildParcelReviewKeyboard } from "../../../utils/parcel-review-keyboard.js";
 import {
     getManualProxyConfirmationText,
@@ -248,6 +249,7 @@ async function sendParcelPhotosToSupport(ctx: MyContext, parcelId: string, photo
         location: formatLogisticsLocation(parcel.location),
         sender: formatLogisticsPhotographerName(parcel.responsibleStaff),
         npLine: npFactLineForSupport(npFact),
+        source: escapeHtml(parcelSourceLabelEn(parcel)),
         selfConfirmed: options.pickupSelfConfirmed === true,
     });
 
@@ -654,12 +656,51 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
         });
 
         audit({ event: "parcel_phone_confirm", result: "success", actorType: "staff", telegramId, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { duplicateTap: Boolean(result?.duplicate) } });
-        await editOrReplyText(ctx, getManualProxyConfirmationText(Boolean(result?.duplicate)));
+        await editOrReplyText(ctx, getManualProxyConfirmationText(Boolean(result?.duplicate)), buildProxyWaitingKeyboard(parcelId));
         return;
     }
 
     audit({ event: "parcel_phone_confirm", result: "failed", actorType: "staff", telegramId, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, error: "INVALID_PHONE" });
     await editOrReplyText(ctx, "⚠️ Не вдалося використати цей номер для доручення. Обери «Інший номер» і введи коректний телефон у форматі 380...");
+});
+
+function buildProxyWaitingKeyboard(parcelId: string) {
+    return new InlineKeyboard().text(LOGISTICS_TEXTS_STAFF.btn_proxy_still_missing, buildSignedCallback("ppw", parcelId));
+}
+
+// «Доручення досі немає»: нагадування підтримці замість повідомлення в порожнечу.
+staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
+    const parcelId = readCallbackPayload(ctx.callbackQuery.data, { code: "ppw" });
+    if (!parcelId) return next();
+    const access = await getAuthorizedParcelForStaff(ctx, parcelId);
+    if (!access) return;
+    await ctx.answerCallbackQuery().catch(() => { });
+
+    const { logisticsService } = await import("../../../services/logistics-service.js");
+    const { decision, nudgedAt } = await logisticsService.nudgeManualProxyFromStaff(parcelId);
+    audit({ event: "parcel_proxy_nudge", result: "success", actorType: "staff", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { decision } });
+
+    switch (decision) {
+        case "NUDGE":
+            await ctx.reply(LOGISTICS_TEXTS_STAFF.proxy_nudge_sent, { reply_markup: buildProxyWaitingKeyboard(parcelId) });
+            return;
+        case "TOO_SOON":
+            await ctx.reply(LOGISTICS_TEXTS_STAFF.proxy_nudge_too_soon, { reply_markup: buildProxyWaitingKeyboard(parcelId) });
+            return;
+        case "ALREADY_NUDGED":
+            await ctx.reply(LOGISTICS_TEXTS_STAFF.proxy_nudge_already(nudgedAt ? kyivClock(nudgedAt) : "—"));
+            return;
+        case "PROXY_READY":
+            await clearCallbackKeyboard(ctx);
+            await ctx.reply(LOGISTICS_TEXTS_STAFF.proxy_ready_already(access.parcel.ttn), {
+                parse_mode: 'HTML',
+                reply_markup: buildParcelPhotoRestartKeyboard(parcelId),
+            });
+            return;
+        default:
+            await clearCallbackKeyboard(ctx);
+            await ctx.reply(LOGISTICS_TEXTS_STAFF.proxy_request_closed);
+    }
 });
 
 // 4. Change Phone
@@ -680,7 +721,12 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
 /**
  * Відкриває чернетку фото. Спільна для «Сфотографувати вміст» і «Посилка вже в мене».
  */
-async function startParcelPhotoDraft(ctx: MyContext, parcelId: string, options: { pickupSelfConfirmed?: boolean } = {}) {
+async function startParcelPhotoDraft(
+    ctx: MyContext,
+    parcel: { id: string; ttn: string; deliveryType: string | null; npAddress: string | null },
+    options: { pickupSelfConfirmed?: boolean } = {},
+) {
+    const parcelId = parcel.id;
     ctx.session.step = `awaiting_parcel_photo_${parcelId}`;
     delete ctx.session.parcelPhotoCancelledDraft;
     ctx.session.parcelPhotoDraft = {
@@ -700,17 +746,20 @@ async function startParcelPhotoDraft(ctx: MyContext, parcelId: string, options: 
         safeContext: { parcelId, pickupSelfConfirmed: options.pickupSelfConfirmed === true },
     });
     scheduleParcelPhotoReminder(ctx, parcelId);
-    const prompt = await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_upload_prompt, {
+    const prompt = await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_upload_prompt_for(parcel.ttn, escapeHtml(parcelSourceLabelUk(parcel))), {
         parse_mode: 'HTML',
         reply_markup: buildParcelPhotoDraftKeyboard(parcelId)
     });
     rememberParcelPhotoPrompt(ctx, prompt.message_id);
 }
 
-function buildPickupNotConfirmedKeyboard(parcelId: string) {
-    return new InlineKeyboard()
+function buildPickupNotConfirmedKeyboard(parcelId: string, proxyPending: boolean) {
+    const kb = new InlineKeyboard()
         .text(LOGISTICS_TEXTS_STAFF.btn_pickup_self_confirm, buildSignedCallback("ppy", parcelId)).row()
         .text(LOGISTICS_TEXTS_STAFF.btn_pickup_not_yet, buildSignedCallback("ppn", parcelId));
+    // Чекає доручення — дія, яка її розблокує, поруч, а не в старому повідомленні.
+    if (proxyPending) kb.row().text(LOGISTICS_TEXTS_STAFF.btn_proxy_still_missing, buildSignedCallback("ppw", parcelId));
+    return kb;
 }
 
 function pickupNotConfirmedText(ttn: string, fact: Exclude<NpPickupFact, { kind: "PICKED_UP" }>, proxyPending: boolean) {
@@ -779,15 +828,15 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
             safeContext: { parcelId, npFact: fact.kind },
         });
         if (fact.kind !== "PICKED_UP") {
-            const proxyPending = parcel.npTrusteeError === 'MANUAL_PROXY_REQUESTED';
+            const proxyPending = parcel.npTrusteeError === MANUAL_PROXY_REQUESTED;
             await ctx.reply(pickupNotConfirmedText(parcel.ttn, fact, proxyPending), {
                 parse_mode: 'HTML',
-                reply_markup: buildPickupNotConfirmedKeyboard(parcelId),
+                reply_markup: buildPickupNotConfirmedKeyboard(parcelId, proxyPending),
             });
             return;
         }
         await markPickedUpByLiveNpCheck(ctx, parcelId);
-        await startParcelPhotoDraft(ctx, parcelId);
+        await startParcelPhotoDraft(ctx, parcel);
         return;
     }
 
@@ -819,7 +868,7 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
         }
     }
 
-    await startParcelPhotoDraft(ctx, parcelId);
+    await startParcelPhotoDraft(ctx, parcel);
     await ctx.answerCallbackQuery().catch(() => { });
 });
 
@@ -841,7 +890,7 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
         await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_flow_not_accepted(access.parcel.ttn), { parse_mode: 'HTML' });
         return;
     }
-    await startParcelPhotoDraft(ctx, parcelId, { pickupSelfConfirmed: entry === "CHECK_NP" });
+    await startParcelPhotoDraft(ctx, access.parcel, { pickupSelfConfirmed: entry === "CHECK_NP" });
 });
 
 // «Ще не забрала»: прибираємо вибір, лишаємо одну кнопку на потім.
@@ -948,7 +997,7 @@ staffLogisticsHandlers.on("message", async (ctx, next) => {
                     telegramId,
                     requestedPhone: phone,
                 });
-                await ctx.reply(getManualProxyConfirmationText(Boolean(result?.duplicate)));
+                await ctx.reply(getManualProxyConfirmationText(Boolean(result?.duplicate)), { reply_markup: buildProxyWaitingKeyboard(parcelId) });
             } else {
                 await ctx.reply(getManualProxyConfirmationText(false));
             }

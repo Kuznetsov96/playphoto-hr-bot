@@ -7,7 +7,14 @@ const parcelFindMany = vi.fn();
 vi.mock("../../db/core.js", () => ({
     default: { parcel: { findMany: (...a: unknown[]) => parcelFindMany(...a), update: vi.fn() } },
 }));
-vi.mock("../../core/bot.js", () => ({ bot: { api: { sendMessage: vi.fn().mockResolvedValue({}) } } }));
+// Сервіс створює власний Bot: без підміни тест справді йде в Telegram.
+vi.mock("grammy", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("grammy")>();
+    class Bot {
+        api = { config: { use: () => undefined }, sendMessage: vi.fn().mockResolvedValue({}) };
+    }
+    return { ...actual, Bot };
+});
 vi.mock("../nova-poshta-service.js", () => ({ novaPoshtaService: {} }));
 vi.mock("../parcel-canonical-read.js", () => ({ parcelCanonicalReadService: {} }));
 

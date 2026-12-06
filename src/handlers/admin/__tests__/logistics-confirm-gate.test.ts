@@ -13,6 +13,10 @@ const parcelUpdateMany = vi.fn();
 const fetchNpPickupFact = vi.fn();
 const audit = vi.fn();
 const renderScreen = vi.fn();
+const notifyManualProxyReady = vi.fn();
+vi.mock("../../../services/logistics-service.js", () => ({
+    logisticsService: { notifyManualProxyReady: (...a: unknown[]) => notifyManualProxyReady(...a) },
+}));
 
 vi.mock("../../../db/core.js", () => ({
     default: {
@@ -52,6 +56,7 @@ function supportPhotoCtx(data: string) {
         editMessageCaption: vi.fn().mockResolvedValue(true),
         editMessageText: vi.fn().mockResolvedValue(true),
         editMessageReplyMarkup: vi.fn().mockResolvedValue(true),
+        api: { editMessageText: vi.fn().mockResolvedValue(true) },
     } as any;
 }
 
@@ -119,5 +124,31 @@ describe("support confirmation of a content photo", () => {
         expect(fetchNpPickupFact).not.toHaveBeenCalled();
         expect(parcelUpdateMany).not.toHaveBeenCalled();
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith("Already confirmed.");
+    });
+});
+
+describe("«Proxy Created»", () => {
+    it("pressed in a reminder: the photographer is told once, and the original request loses its button too", async () => {
+        parcelFindUnique.mockResolvedValue({ id: PARCEL_ID, ttn: TTN, npTrusteeError: "MANUAL_PROXY_REQUESTED", proxySupportMessageId: 9001 });
+        notifyManualProxyReady.mockResolvedValue({ id: PARCEL_ID });
+
+        const ctx = await tap(`admin_parcel_manual_proxy_done_${PARCEL_ID}`);
+
+        expect(parcelUpdateMany).toHaveBeenCalledWith({
+            where: { id: PARCEL_ID, npTrusteeError: "MANUAL_PROXY_REQUESTED" },
+            data: { npTrusteeError: null, npTrusteeLastAttemptAt: expect.any(Date) },
+        });
+        expect(notifyManualProxyReady).toHaveBeenCalledTimes(1);
+        expect(ctx.api.editMessageText).toHaveBeenCalledWith(-100999, 9001, expect.stringContaining("Manual proxy confirmed"), { parse_mode: "HTML" });
+    });
+
+    it("a second press does not message the photographer again", async () => {
+        parcelFindUnique.mockResolvedValue({ id: PARCEL_ID, ttn: TTN, npTrusteeError: null, proxySupportMessageId: 9001 });
+        parcelUpdateMany.mockResolvedValue({ count: 0 });
+
+        const ctx = await tap(`admin_parcel_manual_proxy_done_${PARCEL_ID}`);
+
+        expect(notifyManualProxyReady).not.toHaveBeenCalled();
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Already confirmed.", show_alert: false });
     });
 });

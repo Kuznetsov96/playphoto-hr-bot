@@ -4,6 +4,12 @@ import logger from "../core/logger.js";
 import { logBusinessEvent } from "../core/log-events.js";
 
 const SYNC_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+/**
+ * Ручне доручення перевіряється частіше за решту циклу: годинний цикл рахує годину від
+ * старту бота, і нагадування «через годину» приходило б через годину-дві. Тут лише
+ * база й Telegram (НП питаємо тільки перед нагадуванням), тож 10 хвилин — дешево.
+ */
+const PROXY_FOLLOWUP_INTERVAL_MS = 10 * 60 * 1000;
 
 export function startLogisticsLoop(bot: Bot) {
     logBusinessEvent({
@@ -60,4 +66,10 @@ export function startLogisticsLoop(bot: Bot) {
             });
         }
     }, SYNC_INTERVAL_MS);
+
+    setInterval(() => {
+        logisticsService.followUpManualProxies().catch(err => {
+            logger.error({ err }, "Logistics manual proxy follow-up failed");
+        });
+    }, PROXY_FOLLOWUP_INTERVAL_MS);
 }

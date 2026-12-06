@@ -31,6 +31,10 @@ vi.mock("../../../../config.js", () => ({ TEAM_CHATS: { SUPPORT: 999, LOGISTICS:
 vi.mock("../../../../core/logger.js", () => ({ default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() } }));
 vi.mock("../../../../core/audit-logger.js", () => ({ audit: vi.fn() }));
 vi.mock("../../../../core/log-events.js", () => ({ logBusinessEvent: vi.fn() }));
+const nudgeManualProxyFromStaff = vi.fn();
+vi.mock("../../../../services/logistics-service.js", () => ({
+    logisticsService: { nudgeManualProxyFromStaff: (...a: unknown[]) => nudgeManualProxyFromStaff(...a) },
+}));
 
 const { buildSignedCallback } = await import("../../../../utils/signed-callback.js");
 const { staffLogisticsHandlers } = await import("../logistics.js");
@@ -47,6 +51,8 @@ function parcel(overrides: Record<string, unknown> = {}) {
         status: "PICKUP_IN_PROGRESS",
         responsibleStaffId: STAFF_ID,
         npTrusteeError: "MANUAL_PROXY_REQUESTED",
+        deliveryType: "Warehouse",
+        npAddress: `м. Рівне, ${LOCKER}`,
         contentPhotoIds: [],
         location: { name: "Fly Kids", city: "Rivne" },
         responsibleStaff: { id: STAFF_ID, fullName: "Лобач Юлія Олегівна" },
@@ -107,7 +113,7 @@ describe("photo button on a parcel that was only taken on", () => {
         expect(replies[0]!.text).toContain("Нова Пошта ще не видала посилку");
         expect(replies[0]!.text).toContain("№55207");
         expect(replies[0]!.text).toContain("Доручення ще оформлює підтримка");
-        expect(buttons(replies[0]!.markup)).toEqual(["✅ Посилка вже в мене", "Ще не забрала"]);
+        expect(buttons(replies[0]!.markup)).toEqual(["✅ Посилка вже в мене", "Ще не забрала", "Доручення досі немає"]);
         expect(parcelUpdateMany).not.toHaveBeenCalled();
     });
 
@@ -123,7 +129,9 @@ describe("photo button on a parcel that was only taken on", () => {
         expect(ctx.session.parcelPhotoDraft).toMatchObject({ parcelId: PARCEL_ID, fileIds: [] });
         expect(ctx.session.parcelPhotoDraft.pickupSelfConfirmed).toBeUndefined();
         expect(ctx.session.step).toBe(`awaiting_parcel_photo_${PARCEL_ID}`);
-        expect(replies.at(-1)!.text).toContain("Надішли 1 або кілька фото");
+        // Яка саме посилка: у Рівному фото кур’єрської пішло до поштоматної.
+        expect(replies.at(-1)!.text).toContain(`Посилка <code>${TTN}</code> · поштомат №55207`);
+        expect(replies.at(-1)!.text).toContain("саме цієї посилки");
     });
 
     it("Nova Poshta unreachable — the photographer is asked, not stuck", async () => {
@@ -189,5 +197,33 @@ describe("photo button in other states", () => {
 
         expect(ctx.session.parcelPhotoDraft).toBeUndefined();
         expect(replies[0]!.text).toContain("Посилка вже неактуальна");
+    });
+});
+
+describe("«Доручення досі немає»", () => {
+    it("reaches support and tells her so", async () => {
+        nudgeManualProxyFromStaff.mockResolvedValue({ decision: "NUDGE", nudgedAt: new Date() });
+
+        const { replies } = await tap(buildSignedCallback("ppw", PARCEL_ID));
+
+        expect(nudgeManualProxyFromStaff).toHaveBeenCalledWith(PARCEL_ID);
+        expect(replies[0]!.text).toBe("✅ Нагадала підтримці. Щойно доручення буде готове, я напишу.");
+    });
+
+    it("a proxy that is already confirmed says she can go, with the photo button", async () => {
+        nudgeManualProxyFromStaff.mockResolvedValue({ decision: "PROXY_READY", nudgedAt: null });
+
+        const { replies } = await tap(buildSignedCallback("ppw", PARCEL_ID));
+
+        expect(replies[0]!.text).toContain("Доручення вже оформлено");
+        expect(buttons(replies[0]!.markup)).toEqual(["📸 Сфотографувати вміст"]);
+    });
+
+    it("a repeat tap names when support was reminded instead of pinging again", async () => {
+        nudgeManualProxyFromStaff.mockResolvedValue({ decision: "ALREADY_NUDGED", nudgedAt: new Date("2026-12-02T13:09:00Z") });
+
+        const { replies } = await tap(buildSignedCallback("ppw", PARCEL_ID));
+
+        expect(replies[0]!.text).toBe("Підтримці вже нагадано о 15:09. Щойно доручення буде готове, я напишу.");
     });
 });
