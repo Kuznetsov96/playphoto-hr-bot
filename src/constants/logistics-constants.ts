@@ -63,7 +63,29 @@ export const LOGISTICS_TEXTS_STAFF = {
     // Кур'єрська посилка без відповідальної: раніше зміні приходило одне
     // повідомлення без адресата, і посилка тижнями висіла «для всіх».
     'courier_assigned': (ttn: string, loc: string) => `🚚 <b>Кур'єр доставив посилку на ${loc}.</b>\n\nТТН <code>${ttn}</code> закріплено за тобою. Розпакуй посилку й сфотографуй вміст — кнопка нижче.`,
-    'courier_claim_prompt': (ttn: string, loc: string) => `🚚 <b>Кур'єр доставив посилку на ${loc}.</b>\n\nТТН <code>${ttn}</code>. Розпакуй посилку й сфотографуй вміст. Посилка закріпиться за тією, хто перша натисне кнопку нижче.`
+    'courier_claim_prompt': (ttn: string, loc: string) => `🚚 <b>Кур'єр доставив посилку на ${loc}.</b>\n\nТТН <code>${ttn}</code>. Розпакуй посилку й сфотографуй вміст. Посилка закріпиться за тією, хто перша натисне кнопку нижче.`,
+    // Кнопку «Сфотографувати вміст» натиснули, а Нова Пошта видачі не показує. Бот
+    // питає НП у ту ж мить (06.12.2026, Fly Kids Рівне: фото й підтвердження за три дні
+    // до того, як коробку забрали з поштомату). Аргумент place уже екранований.
+    'pickup_not_confirmed': (p: { ttn: string; where: 'AT_POINT' | 'ON_THE_WAY' | 'UNKNOWN'; place: string | null; proxyPending: boolean }) => {
+        const head = p.where === 'UNKNOWN'
+            ? `⚠️ <b>Не вдалося перевірити посилку в Новій Пошті.</b>\n\nТТН <code>${p.ttn}</code>.`
+            : p.where === 'ON_THE_WAY'
+                ? `⚠️ <b>Посилка ще в дорозі.</b>\n\nТТН <code>${p.ttn}</code> Нова Пошта ще не доставила.`
+                : `⚠️ <b>Нова Пошта ще не видала посилку.</b>\n\nТТН <code>${p.ttn}</code> зараз тут: ${p.place ?? 'відділення чи поштомат'}.`;
+        const proxy = p.proxyPending
+            ? `\n\nДоручення ще оформлює підтримка. Я напишу, щойно воно буде готове.`
+            : '';
+        return `${head}${proxy}\n\nФото вмісту надсилай, коли посилка вже в тебе. Якщо вона вже в тебе, натисни «Посилка вже в мене».`;
+    },
+    'btn_pickup_self_confirm': '✅ Посилка вже в мене',
+    'btn_pickup_not_yet': 'Ще не забрала',
+    'pickup_not_yet_ack': (ttn: string) => `Добре. Коли забереш посилку <code>${ttn}</code>, натисни «Сфотографувати вміст» нижче.`,
+    // Стара кнопка з нагадування: посилку передали іншій зміні або її ще ніхто не брав.
+    'photo_flow_not_accepted': (ttn: string) => `ℹ️ <b>Посилку ще не закріплено за тобою.</b>\n\nТТН <code>${ttn}</code>. Відкрий «📦 Посилки локації» і натисни «Забрати», якщо збираєшся її забрати.`,
+    'list_status_picking_up_self': 'Забираєш ти',
+    'list_status_picking_up_other': (name: string) => `Забирає ${name}`,
+    'list_status_proxy_pending': 'чекає доручення від підтримки'
 };
 
 export const LOGISTICS_TEXTS_ADMIN = {
@@ -85,11 +107,16 @@ export const LOGISTICS_TEXTS_ADMIN = {
         `Tap the button below once it's done to unlock the photographer's next step.`,
     'manual_proxy_marked': '✅ Proxy confirmed. The photographer can move on to the content photo.',
     'new_photo_alert': (ttn: string, loc: string) => `📸 <b>New Content Photo Received!</b>\n\nParcel: <code>${ttn}</code>\nLocation: ${loc}\n\nPlease verify the contents.`,
-    'new_photo_caption': (p: { ttn: string, location: string, sender: string }) =>
+    // npLine — що каже Нова Пошта про видачу (parcel-pickup-gate.npFactLineForSupport):
+    // до 06.12.2026 картка не казала нічого, і фото посилки, що лежала в поштоматі,
+    // підтвердили одним натиском.
+    'new_photo_caption': (p: { ttn: string, location: string, sender: string, npLine?: string, selfConfirmed?: boolean }) =>
         `📸 <b>Content Photo for TTN:</b> <code>${p.ttn}</code>\n` +
         `📍 <b>Location:</b> ${p.location}\n` +
-        `👤 <b>Photographer:</b> ${p.sender}\n\n` +
-        `<i>Please verify the contents and confirm receipt.</i> ✨`,
+        `👤 <b>Photographer:</b> ${p.sender}\n` +
+        (p.npLine ? `${p.npLine}\n` : '') +
+        (p.selfConfirmed ? `✋ The photographer says the parcel is with her, before Nova Poshta showed the pick-up.\n` : '') +
+        `\n<i>Please verify the contents and confirm receipt.</i>`,
     // Сигнали підтримці (англійською — вимога власника). Аргументи вже
     // екрановані: ТТН цифрами, локація й ім'я через форматери.
     'outside_pickup_alert': (p: { ttn: string; loc: string; deliveredOn: string }) =>

@@ -10,7 +10,10 @@ import { sanitizeCallbackData } from "../../../core/log-sanitizer.js";
 import { formatLogisticsLocation, formatLogisticsPhotographerName } from "../../../utils/logistics-formatters.js";
 import { buildSignedCallback, readCallbackPayload } from "../../../utils/signed-callback.js";
 import { canAcceptParcel } from "../../../services/parcel-status-transition.js";
-import { verifyingEntryData } from "../../../services/parcel-followup-rules.js";
+import { deliveredEntryData, verifyingEntryData } from "../../../services/parcel-followup-rules.js";
+import { escapeHtml, npFactLineForSupport, photoFlowEntry, type NpPickupFact } from "../../../services/parcel-pickup-gate.js";
+import { fetchNpPickupFact } from "../../../services/parcel-np-check.js";
+import { buildParcelReviewKeyboard } from "../../../utils/parcel-review-keyboard.js";
 import {
     getManualProxyConfirmationText,
     getParcelPhotoAlreadySubmittedText,
@@ -213,7 +216,7 @@ async function claimParcelForPhotoFlow(parcelId: string, staffId: string) {
     });
 }
 
-async function sendParcelPhotosToSupport(ctx: MyContext, parcelId: string, photoFileIds: string[]) {
+async function sendParcelPhotosToSupport(ctx: MyContext, parcelId: string, photoFileIds: string[], options: { pickupSelfConfirmed?: boolean } = {}) {
     const parcel = await prisma.parcel.findUnique({
         where: { id: parcelId },
         include: {
@@ -236,14 +239,16 @@ async function sendParcelPhotosToSupport(ctx: MyContext, parcelId: string, photo
         throw new Error(`Parcel ${parcelId} not found after photo upload`);
     }
 
-    const kb = new InlineKeyboard()
-        .text("✅ Everything is fine", `apc_${parcelId}`)
-        .text("🗑 Delete", `apd_${parcelId}`);
+    const kb = buildParcelReviewKeyboard(parcelId);
 
+    // Підтримка бачить, що каже НП про видачу, ще до натиску «Everything is fine».
+    const npFact = await fetchNpPickupFact(parcel.ttn);
     const caption = LOGISTICS_TEXTS_ADMIN.new_photo_caption({
         ttn: parcel.ttn,
         location: formatLogisticsLocation(parcel.location),
-        sender: formatLogisticsPhotographerName(parcel.responsibleStaff)
+        sender: formatLogisticsPhotographerName(parcel.responsibleStaff),
+        npLine: npFactLineForSupport(npFact),
+        selfConfirmed: options.pickupSelfConfirmed === true,
     });
 
     const threadOptions: Record<string, unknown> = {};
@@ -405,11 +410,12 @@ async function finalizeParcelPhotoDraft(ctx: MyContext, parcelId: string) {
         });
 
         // Раньше сброса черновика: список сообщений с кнопками живёт в нём.
+        const pickupSelfConfirmed = draft.pickupSelfConfirmed === true;
         await clearParcelPhotoPromptKeyboards(ctx);
         resetParcelPhotoDraft(ctx);
 
         await editOrReplyText(ctx, LOGISTICS_TEXTS_STAFF.photo_received(mergedPhotoIds.length));
-        await sendParcelPhotosToSupport(ctx, parcelId, mergedPhotoIds);
+        await sendParcelPhotosToSupport(ctx, parcelId, mergedPhotoIds, { pickupSelfConfirmed });
 
         logBusinessEvent({
             event: "logistics.parcel.photo_upload_finalized",
@@ -670,6 +676,74 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
 
 // 5. Trigger Photo Upload
 // Exclude the "done" and "cancel" callbacks so they reach their dedicated handlers.
+
+/**
+ * Відкриває чернетку фото. Спільна для «Сфотографувати вміст» і «Посилка вже в мене».
+ */
+async function startParcelPhotoDraft(ctx: MyContext, parcelId: string, options: { pickupSelfConfirmed?: boolean } = {}) {
+    ctx.session.step = `awaiting_parcel_photo_${parcelId}`;
+    delete ctx.session.parcelPhotoCancelledDraft;
+    ctx.session.parcelPhotoDraft = {
+        parcelId,
+        fileIds: [],
+        startedAt: Date.now(),
+        ...(options.pickupSelfConfirmed ? { pickupSelfConfirmed: true } : {}),
+    };
+    logBusinessEvent({
+        event: "logistics.parcel.photo_upload_started",
+        actorType: "staff",
+        actorRole: "staff",
+        telegramId: ctx.from?.id,
+        result: "started",
+        module: "staff-logistics-handler",
+        operation: "parcel_photo_callback",
+        safeContext: { parcelId, pickupSelfConfirmed: options.pickupSelfConfirmed === true },
+    });
+    scheduleParcelPhotoReminder(ctx, parcelId);
+    const prompt = await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_upload_prompt, {
+        parse_mode: 'HTML',
+        reply_markup: buildParcelPhotoDraftKeyboard(parcelId)
+    });
+    rememberParcelPhotoPrompt(ctx, prompt.message_id);
+}
+
+function buildPickupNotConfirmedKeyboard(parcelId: string) {
+    return new InlineKeyboard()
+        .text(LOGISTICS_TEXTS_STAFF.btn_pickup_self_confirm, buildSignedCallback("ppy", parcelId)).row()
+        .text(LOGISTICS_TEXTS_STAFF.btn_pickup_not_yet, buildSignedCallback("ppn", parcelId));
+}
+
+function pickupNotConfirmedText(ttn: string, fact: Exclude<NpPickupFact, { kind: "PICKED_UP" }>, proxyPending: boolean) {
+    // Переадресовану накладну трекінг закриє сам; людині досить «ще в дорозі».
+    const where = fact.kind === "UNKNOWN" ? "UNKNOWN" : fact.where === "AT_POINT" ? "AT_POINT" : "ON_THE_WAY";
+    const place = fact.kind === "NOT_PICKED_UP" && fact.place ? escapeHtml(fact.place) : null;
+    return LOGISTICS_TEXTS_STAFF.pickup_not_confirmed({ ttn, where, place, proxyPending });
+}
+
+/**
+ * Посилку щойно забрали, і НП це вже показує, а годинний цикл ще не дійшов:
+ * той самий перехід, що зробив би трекінг (resolveParcelStatusTransition).
+ */
+async function markPickedUpByLiveNpCheck(ctx: MyContext, parcelId: string) {
+    const now = new Date();
+    const updated = await prisma.parcel.updateMany({
+        where: { id: parcelId, status: 'PICKUP_IN_PROGRESS' },
+        data: { status: 'DELIVERED', staleAlertSentAt: null, ...deliveredEntryData('PICKUP_IN_PROGRESS', now) },
+    });
+    if (updated.count > 0) {
+        logBusinessEvent({
+            event: "logistics.parcel.status_updated",
+            actorType: "staff",
+            actorRole: "staff",
+            telegramId: ctx.from?.id,
+            result: "success",
+            module: "staff-logistics-handler",
+            operation: "parcel_photo_callback",
+            safeContext: { parcelId, oldStatus: 'PICKUP_IN_PROGRESS', newStatus: 'DELIVERED', statusSource: "nova_poshta_live_check" },
+        });
+    }
+}
+
 staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
     const parcelId = readCallbackPayload(ctx.callbackQuery.data, { code: "pph" });
     if (!parcelId) return next();
@@ -677,6 +751,45 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
     if (!access) return;
     const { user, parcel } = access;
     const staffProfile = user.staffProfile!;
+
+    // Фото вмісту — тільки коли коробка на точці. До 06.12.2026 кнопка статусу не
+    // дивилась зовсім, і фото приходило по посилці, що лежала в поштоматі.
+    const entry = photoFlowEntry(parcel.status);
+    if (entry === "CLOSED") {
+        await ctx.answerCallbackQuery().catch(() => { });
+        await ctx.reply(LOGISTICS_TEXTS_STAFF.parcel_no_longer_active(parcel.ttn), { parse_mode: 'HTML' });
+        return;
+    }
+    if (entry === "NOT_ACCEPTED") {
+        await ctx.answerCallbackQuery().catch(() => { });
+        await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_flow_not_accepted(parcel.ttn), { parse_mode: 'HTML' });
+        return;
+    }
+    if (entry === "CHECK_NP") {
+        await ctx.answerCallbackQuery({ text: "Перевіряю посилку в Новій Пошті…" }).catch(() => { });
+        const fact = await fetchNpPickupFact(parcel.ttn);
+        logBusinessEvent({
+            event: "logistics.parcel.photo_pickup_checked",
+            actorType: "staff",
+            actorRole: "staff",
+            telegramId: ctx.from?.id,
+            result: fact.kind === "PICKED_UP" ? "success" : "ignored",
+            module: "staff-logistics-handler",
+            operation: "parcel_photo_callback",
+            safeContext: { parcelId, npFact: fact.kind },
+        });
+        if (fact.kind !== "PICKED_UP") {
+            const proxyPending = parcel.npTrusteeError === 'MANUAL_PROXY_REQUESTED';
+            await ctx.reply(pickupNotConfirmedText(parcel.ttn, fact, proxyPending), {
+                parse_mode: 'HTML',
+                reply_markup: buildPickupNotConfirmedKeyboard(parcelId),
+            });
+            return;
+        }
+        await markPickedUpByLiveNpCheck(ctx, parcelId);
+        await startParcelPhotoDraft(ctx, parcelId);
+        return;
+    }
 
     if (!parcel.responsibleStaffId && parcel.status === 'DELIVERED') {
         try {
@@ -706,30 +819,39 @@ staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
         }
     }
 
-    ctx.session.step = `awaiting_parcel_photo_${parcelId}`;
-    delete ctx.session.parcelPhotoCancelledDraft;
-    ctx.session.parcelPhotoDraft = {
-        parcelId,
-        fileIds: [],
-        startedAt: Date.now()
-    };
-    logBusinessEvent({
-        event: "logistics.parcel.photo_upload_started",
-        actorType: "staff",
-        actorRole: "staff",
-        telegramId: ctx.from?.id,
-        result: "started",
-        module: "staff-logistics-handler",
-        operation: "parcel_photo_callback",
-        safeContext: { parcelId },
-    });
-    scheduleParcelPhotoReminder(ctx, parcelId);
-    const prompt = await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_upload_prompt, {
-        parse_mode: 'HTML',
-        reply_markup: buildParcelPhotoDraftKeyboard(parcelId)
-    });
-    rememberParcelPhotoPrompt(ctx, prompt.message_id);
-    await ctx.answerCallbackQuery();
+    await startParcelPhotoDraft(ctx, parcelId);
+    await ctx.answerCallbackQuery().catch(() => { });
+});
+
+// «Посилка вже в мене»: НП ще не показує видачу, але коробка в руках. Не блокуємо —
+// статус НП буває пізнім; картка підтримки скаже, що видачу підтвердила людина, а не НП.
+staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
+    const parcelId = readCallbackPayload(ctx.callbackQuery.data, { code: "ppy" });
+    if (!parcelId) return next();
+    const access = await getAuthorizedParcelForStaff(ctx, parcelId);
+    if (!access) return;
+    await ctx.answerCallbackQuery().catch(() => { });
+    await clearCallbackKeyboard(ctx);
+    const entry = photoFlowEntry(access.parcel.status);
+    if (entry === "CLOSED") {
+        await ctx.reply(LOGISTICS_TEXTS_STAFF.parcel_no_longer_active(access.parcel.ttn), { parse_mode: 'HTML' });
+        return;
+    }
+    if (entry === "NOT_ACCEPTED") {
+        await ctx.reply(LOGISTICS_TEXTS_STAFF.photo_flow_not_accepted(access.parcel.ttn), { parse_mode: 'HTML' });
+        return;
+    }
+    await startParcelPhotoDraft(ctx, parcelId, { pickupSelfConfirmed: entry === "CHECK_NP" });
+});
+
+// «Ще не забрала»: прибираємо вибір, лишаємо одну кнопку на потім.
+staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {
+    const parcelId = readCallbackPayload(ctx.callbackQuery.data, { code: "ppn" });
+    if (!parcelId) return next();
+    const access = await getAuthorizedParcelForStaff(ctx, parcelId);
+    if (!access) return;
+    await ctx.answerCallbackQuery().catch(() => { });
+    await editOrReplyText(ctx, LOGISTICS_TEXTS_STAFF.pickup_not_yet_ack(access.parcel.ttn), buildParcelPhotoRestartKeyboard(parcelId));
 });
 
 staffLogisticsHandlers.on("callback_query:data", async (ctx, next) => {

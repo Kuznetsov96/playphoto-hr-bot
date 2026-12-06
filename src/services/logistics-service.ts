@@ -1072,18 +1072,27 @@ export class LogisticsService {
     }
 
     /**
-     * Reminds staff to upload content photo 2h after picking up a parcel
+     * Нагадування завантажити фото — через 2 години після того, як посилку забрали.
+     *
+     * Лише DELIVERED. До 06.12.2026 сюди потрапляв і PICKUP_IN_PROGRESS — посилка,
+     * яку тільки погодились забрати: Fly Kids (Рівне) о 14:50 отримала «завантаж фото
+     * вмісту» через дві години після «Так, заберу», коли доручення ще не було, а
+     * коробка лежала в поштоматі. Фото прийшло, підтримка його підтвердила, і
+     * посилка закрилась за три дні до видачі. Про незабрану посилку нагадує
+     * remindBeforeShiftEnd.
      */
     private async remindPhotoUpload() {
         const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
 
         const parcels = await prisma.parcel.findMany({
             where: {
-                status: { in: ['PICKUP_IN_PROGRESS', 'DELIVERED'] },
+                status: 'DELIVERED',
                 contentPhotoIds: { isEmpty: true },
                 photoReminderSentAt: null,
                 responsibleStaffId: { not: null },
-                acceptedAt: { not: null, lt: twoHoursAgo }
+                acceptedAt: { not: null, lt: twoHoursAgo },
+                // Взяли зранку, забрали щойно: дві години рахуються від видачі.
+                OR: [{ deliveredAt: null }, { deliveredAt: { lt: twoHoursAgo } }],
             },
             include: { responsibleStaff: { include: { user: true } }, location: true }
         });
