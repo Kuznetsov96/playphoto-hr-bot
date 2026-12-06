@@ -136,7 +136,7 @@ describe("«Proxy Created»", () => {
 
         expect(parcelUpdateMany).toHaveBeenCalledWith({
             where: { id: PARCEL_ID, npTrusteeError: "MANUAL_PROXY_REQUESTED" },
-            data: { npTrusteeError: null, npTrusteeLastAttemptAt: expect.any(Date) },
+            data: { npTrusteeError: null, npTrusteeLastAttemptAt: expect.any(Date), proxyConfirmedAt: expect.any(Date) },
         });
         expect(notifyManualProxyReady).toHaveBeenCalledTimes(1);
         expect(ctx.api.editMessageText).toHaveBeenCalledWith(-100999, 9001, expect.stringContaining("Manual proxy confirmed"), { parse_mode: "HTML" });

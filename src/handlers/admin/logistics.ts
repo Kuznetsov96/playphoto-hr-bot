@@ -264,7 +264,7 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_proxy_done_(.+)$/, as
     // фотографині друге «Доручення оформлено» і не відкриває закритий запит.
     const claimed = await prisma.parcel.updateMany({
         where: { id: parcelId, npTrusteeError: MANUAL_PROXY_REQUESTED },
-        data: { npTrusteeError: null, npTrusteeLastAttemptAt: new Date() },
+        data: { npTrusteeError: null, npTrusteeLastAttemptAt: new Date(), proxyConfirmedAt: new Date() },
     });
     if (claimed.count === 0) {
         const already = parcel.npTrusteeError === null

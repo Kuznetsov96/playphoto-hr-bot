@@ -482,6 +482,7 @@ export class LogisticsService {
                 proxyReminderSentAt: null,
                 proxyUrgentSentAt: null,
                 proxyStaffNudgedAt: null,
+                proxyConfirmedAt: null,
             },
             include: { location: true, responsibleStaff: true }
         });
@@ -912,14 +913,21 @@ export class LogisticsService {
                 continue;
             }
 
+            // Займаємо нагадування до відправки: два прогони, що наклались, не надішлють його двічі.
+            const field = action === 'URGENT' ? 'proxyUrgentSentAt' : 'proxyReminderSentAt';
+            const claimed = await prisma.parcel.updateMany({
+                where: { id: parcel.id, npTrusteeError: MANUAL_PROXY_REQUESTED, [field]: null },
+                data: { [field]: now },
+            });
+            if (claimed.count === 0) continue;
+
             const sent = await this.sendProxyReminder(parcel, action, { shiftEnd, now });
-            if (sent) {
-                await prisma.parcel.update({
-                    where: { id: parcel.id },
-                    data: action === 'URGENT'
-                        ? { proxyUrgentSentAt: now, proxyReminderSentAt: parcel.proxyReminderSentAt ?? now }
-                        : { proxyReminderSentAt: now },
-                });
+            if (!sent) {
+                await prisma.parcel.updateMany({ where: { id: parcel.id, [field]: now }, data: { [field]: null } });
+                continue;
+            }
+            if (action === 'URGENT') {
+                await prisma.parcel.updateMany({ where: { id: parcel.id, proxyReminderSentAt: null }, data: { proxyReminderSentAt: now } });
             }
         }
     }
@@ -939,16 +947,36 @@ export class LogisticsService {
             npTrusteeError: parcel.npTrusteeError,
             requestedAt: parcel.npTrusteeLastAttemptAt,
             nudgedAt: parcel.proxyStaffNudgedAt,
+            confirmedAt: parcel.proxyConfirmedAt,
         }, now);
         if (decision !== 'NUDGE') return { decision, nudgedAt: parcel.proxyStaffNudgedAt };
 
+        // Спершу займаємо натиск у самому UPDATE, потім шлемо: два швидкі натиски
+        // пройшли б перевірку вище обидва і дали б підтримці два нагадування.
+        const claimed = await prisma.parcel.updateMany({
+            where: {
+                id: parcel.id,
+                npTrusteeError: MANUAL_PROXY_REQUESTED,
+                proxyStaffNudgedAt: parcel.proxyStaffNudgedAt,
+            },
+            data: { proxyStaffNudgedAt: now },
+        });
+        if (claimed.count === 0) return { decision: 'ALREADY_NUDGED', nudgedAt: parcel.proxyStaffNudgedAt ?? now };
+
         const shiftEnd = parcel.locationId ? await this.getShiftEndTime(parcel.locationId, now) : null;
         const sent = await this.sendProxyReminder(parcel, 'STAFF_WAITING', { shiftEnd, now });
-        if (!sent) return { decision: 'NOT_PENDING', nudgedAt: null };
-        await prisma.parcel.update({
-            where: { id: parcel.id },
-            // Автоматичне перше нагадування після цього вже зайве.
-            data: { proxyStaffNudgedAt: now, proxyReminderSentAt: parcel.proxyReminderSentAt ?? now },
+        if (!sent) {
+            // Не дійшло — повертаємо позначку, щоб наступний натиск спробував знову.
+            await prisma.parcel.updateMany({
+                where: { id: parcel.id, proxyStaffNudgedAt: now },
+                data: { proxyStaffNudgedAt: parcel.proxyStaffNudgedAt },
+            });
+            return { decision: 'NOT_PENDING', nudgedAt: null };
+        }
+        // Автоматичне перше нагадування після цього вже зайве.
+        await prisma.parcel.updateMany({
+            where: { id: parcel.id, proxyReminderSentAt: null },
+            data: { proxyReminderSentAt: now },
         });
         return { decision, nudgedAt: now };
     }

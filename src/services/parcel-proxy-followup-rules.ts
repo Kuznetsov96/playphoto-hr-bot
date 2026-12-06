@@ -74,12 +74,13 @@ export function proxyFollowupAction(
 export type StaffProxyNudge = "NUDGE" | "TOO_SOON" | "ALREADY_NUDGED" | "PROXY_READY" | "NOT_PENDING";
 
 export function staffProxyNudge(
-    parcel: { status: ParcelStatus; npTrusteeError: string | null; requestedAt: Date | null; nudgedAt: Date | null },
+    parcel: { status: ParcelStatus; npTrusteeError: string | null; requestedAt: Date | null; nudgedAt: Date | null; confirmedAt: Date | null },
     now: Date,
 ): StaffProxyNudge {
     if (parcel.status !== "PICKUP_IN_PROGRESS") return "NOT_PENDING";
-    // Кнопка «Proxy Created» знімає позначку запиту (null) — доручення є.
-    if (parcel.npTrusteeError === null) return "PROXY_READY";
+    // «Готово» — лише за явною позначкою підтримки. Порожня помилка буває й тоді,
+    // коли доручення для цієї посилки ще ніхто не просив (стара кнопка з минулого запиту).
+    if (parcel.confirmedAt !== null && parcel.npTrusteeError === null) return "PROXY_READY";
     if (parcel.npTrusteeError !== MANUAL_PROXY_REQUESTED) return "NOT_PENDING";
     if (parcel.requestedAt && now.getTime() - parcel.requestedAt.getTime() < PROXY_STAFF_NUDGE_MIN_AGE_MS) return "TOO_SOON";
     if (parcel.nudgedAt && now.getTime() - parcel.nudgedAt.getTime() < PROXY_STAFF_NUDGE_COOLDOWN_MS) return "ALREADY_NUDGED";
@@ -101,10 +102,15 @@ export interface ParcelSourceParts {
 export function parcelSource(parcel: { deliveryType: string | null; npAddress: string | null }): ParcelSourceParts {
     if (parcel.deliveryType === "Address") return { kind: "COURIER", number: null };
     const address = parcel.npAddress ?? "";
-    const number = /№\s*(\d+)/.exec(address)?.[1] ?? null;
-    if (/поштомат/i.test(address)) return { kind: "LOCKER", number };
-    if (/відділення|пункт/i.test(address)) return { kind: "BRANCH", number };
-    return { kind: "UNKNOWN", number };
+    // Номер беремо лише поруч зі словом пункту («Поштомат "Нова Пошта" №55207»), а не
+    // перший «№» в адресі: інакше номер будинку став би номером поштомату.
+    const locker = /поштомат[^№]{0,40}№\s*(\d+)/i.exec(address);
+    if (locker) return { kind: "LOCKER", number: locker[1] ?? null };
+    const branch = /(?:відділення|пункт)[^№]{0,40}№\s*(\d+)/i.exec(address);
+    if (branch) return { kind: "BRANCH", number: branch[1] ?? null };
+    if (/поштомат/i.test(address)) return { kind: "LOCKER", number: null };
+    if (/відділення|пункт/i.test(address)) return { kind: "BRANCH", number: null };
+    return { kind: "UNKNOWN", number: null };
 }
 
 export function parcelSourceLabelUk(parcel: { deliveryType: string | null; npAddress: string | null }): string {

@@ -599,6 +599,7 @@ model Parcel {
   proxyReminderSentAt    DateTime? // Reminder 1 h after the request
   proxyUrgentSentAt      DateTime? // Reminder 2 h before the shift ends
   proxyStaffNudgedAt     DateTime? // Photographer tapped «Доручення досі немає»
+  proxyConfirmedAt       DateTime? // Support tapped «Proxy Created» for the current request
 
   // Мить входу в DELIVERED / VERIFYING: від неї рахується 3-денний сигнал
   // підтримці (updatedAt рухає будь-яка правка рядка).

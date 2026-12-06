@@ -67,9 +67,13 @@ export function startLogisticsLoop(bot: Bot) {
         }
     }, SYNC_INTERVAL_MS);
 
+    // Прогін, що затягнувся (НП відповідає до 6 с на посилку), не накладається на наступний.
+    let proxyFollowupRunning = false;
     setInterval(() => {
-        logisticsService.followUpManualProxies().catch(err => {
-            logger.error({ err }, "Logistics manual proxy follow-up failed");
-        });
+        if (proxyFollowupRunning) return;
+        proxyFollowupRunning = true;
+        logisticsService.followUpManualProxies()
+            .catch(err => logger.error({ err }, "Logistics manual proxy follow-up failed"))
+            .finally(() => { proxyFollowupRunning = false; });
     }, PROXY_FOLLOWUP_INTERVAL_MS);
 }

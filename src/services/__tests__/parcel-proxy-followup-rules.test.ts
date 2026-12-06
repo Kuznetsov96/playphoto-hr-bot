@@ -56,7 +56,7 @@ describe("proxyRequestOutcome", () => {
 });
 
 describe("staffProxyNudge", () => {
-    const pending = { status: "PICKUP_IN_PROGRESS" as const, npTrusteeError: "MANUAL_PROXY_REQUESTED", requestedAt: REQUESTED, nudgedAt: null };
+    const pending = { status: "PICKUP_IN_PROGRESS" as const, npTrusteeError: "MANUAL_PROXY_REQUESTED" as string | null, requestedAt: REQUESTED, nudgedAt: null, confirmedAt: null as Date | null };
 
     it("Rivne at 15:09: «доручення немає» — now a button that reaches support", () => {
         expect(staffProxyNudge(pending, at("2026-12-02T13:09:00Z"))).toBe("NUDGE");
@@ -72,7 +72,11 @@ describe("staffProxyNudge", () => {
     });
 
     it("a confirmed proxy says so instead of pinging", () => {
-        expect(staffProxyNudge({ ...pending, npTrusteeError: null }, at("2026-12-02T13:09:00Z"))).toBe("PROXY_READY");
+        expect(staffProxyNudge({ ...pending, npTrusteeError: null, confirmedAt: at("2026-12-02T12:00:00Z") }, at("2026-12-02T13:09:00Z"))).toBe("PROXY_READY");
+    });
+
+    it("no request and no confirmation is not «ready» — an old button must not say the proxy exists", () => {
+        expect(staffProxyNudge({ ...pending, npTrusteeError: null, confirmedAt: null }, at("2026-12-02T13:09:00Z"))).toBe("NOT_PENDING");
     });
 
     it("a closed request or a parcel no longer hers is not pending", () => {
@@ -91,6 +95,11 @@ describe("parcel source", () => {
         expect(parcelSourceLabelUk(courier)).toBe("кур’єр на точку");
         expect(parcelSourceLabelEn(locker)).toBe("parcel locker №55207");
         expect(parcelSourceLabelEn(courier)).toBe("courier to the location");
+    });
+
+    it("takes the number next to the facility, not the first «№» in the address", () => {
+        expect(parcelSourceLabelUk({ deliveryType: "Warehouse", npAddress: "буд. №5, Поштомат \"Нова Пошта\" №55207: вул. Київська" })).toBe("поштомат №55207");
+        expect(parcelSourceLabelUk({ deliveryType: "Warehouse", npAddress: "Поштомат на вул. Київська, буд. 7" })).toBe("поштомат");
     });
 
     it("names a branch and falls back without inventing a number", () => {

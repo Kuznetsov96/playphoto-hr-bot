@@ -61,6 +61,7 @@ function request(overrides: Record<string, unknown> = {}) {
         proxyReminderSentAt: null,
         proxyUrgentSentAt: null,
         proxyStaffNudgedAt: null,
+        proxyConfirmedAt: null,
         location: { name: "Fly Kids", city: "Rivne" },
         responsibleStaff: { fullName: "Лобач Юлія Олегівна" },
         ...overrides,
@@ -92,7 +93,32 @@ describe("followUpManualProxies", () => {
         expect(text).toContain("tap it anyway");
         expect(options.reply_parameters).toEqual({ message_id: 9001, allow_sending_without_reply: true });
         expect(options.reply_markup.inline_keyboard.flat().map((b: any) => b.text)).toContain("✅ Proxy Created");
-        expect(parcelUpdate).toHaveBeenCalledWith({ where: { id: "parcel-rivne" }, data: { proxyReminderSentAt: now } });
+        expect(parcelUpdateMany).toHaveBeenCalledWith({
+            where: { id: "parcel-rivne", npTrusteeError: "MANUAL_PROXY_REQUESTED", proxyReminderSentAt: null },
+            data: { proxyReminderSentAt: now },
+        });
+    });
+
+    it("two overlapping runs send the reminder once: the second finds it already claimed", async () => {
+        parcelFindMany.mockResolvedValue([request()]);
+        parcelUpdateMany.mockResolvedValue({ count: 0 });
+
+        await service.followUpManualProxies(new Date("2026-12-02T11:20:00Z"));
+
+        expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("a reminder Telegram refused is released for the next run", async () => {
+        parcelFindMany.mockResolvedValue([request()]);
+        sendMessage.mockRejectedValue(new Error("Too Many Requests"));
+        const now = new Date("2026-12-02T11:20:00Z");
+
+        await service.followUpManualProxies(now);
+
+        expect(parcelUpdateMany).toHaveBeenLastCalledWith({
+            where: { id: "parcel-rivne", proxyReminderSentAt: now },
+            data: { proxyReminderSentAt: null },
+        });
     });
 
     it("Nova Poshta already handed it out — no reminder, the request closes and its button goes away", async () => {
@@ -134,9 +160,9 @@ describe("followUpManualProxies", () => {
         await service.followUpManualProxies(now);
 
         expect(sendMessage.mock.calls[0]![1]).toContain("Proxy needed before the shift ends at 21:00");
-        expect(parcelUpdate).toHaveBeenCalledWith({
-            where: { id: "parcel-rivne" },
-            data: { proxyUrgentSentAt: now, proxyReminderSentAt: new Date("2026-12-02T11:20:00Z") },
+        expect(parcelUpdateMany).toHaveBeenCalledWith({
+            where: { id: "parcel-rivne", npTrusteeError: "MANUAL_PROXY_REQUESTED", proxyUrgentSentAt: null },
+            data: { proxyUrgentSentAt: now },
         });
     });
 });
@@ -150,10 +176,20 @@ describe("nudgeManualProxyFromStaff", () => {
 
         expect(result).toEqual({ decision: "NUDGE", nudgedAt: now });
         expect(sendMessage.mock.calls[0]![1]).toContain("The photographer is still waiting for the proxy");
-        expect(parcelUpdate).toHaveBeenCalledWith({
-            where: { id: "parcel-rivne" },
-            data: { proxyStaffNudgedAt: now, proxyReminderSentAt: now },
+        expect(parcelUpdateMany).toHaveBeenNthCalledWith(1, {
+            where: { id: "parcel-rivne", npTrusteeError: "MANUAL_PROXY_REQUESTED", proxyStaffNudgedAt: null },
+            data: { proxyStaffNudgedAt: now },
         });
+    });
+
+    it("a double tap: the second tap loses the claim and support gets one message", async () => {
+        parcelFindUnique.mockResolvedValue(request());
+        parcelUpdateMany.mockResolvedValueOnce({ count: 0 });
+
+        const result = await service.nudgeManualProxyFromStaff("parcel-rivne", new Date("2026-12-02T13:09:00Z"));
+
+        expect(result.decision).toBe("ALREADY_NUDGED");
+        expect(sendMessage).not.toHaveBeenCalled();
     });
 
     it("too soon after the request nothing is sent", async () => {
