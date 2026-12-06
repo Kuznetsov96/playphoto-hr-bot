@@ -14,6 +14,7 @@ import { STAFF_TEXTS } from "../constants/staff-texts.js";
 import { redis } from "../core/redis.js";
 import { escapeHtml } from "../handlers/admin/utils.js";
 import { formatShiftLocationLabel } from "../utils/logistics-formatters.js";
+import { STAFF_ACTIVE_PARCEL_FILTER } from "./parcel-pickup-gate.js";
 import { readShootsToday, shootOnlyMorningText, shootTodayLines, type ShootsToday } from "./shoot-today.js";
 import {
     classifyAcceptedReplacement,
@@ -314,10 +315,7 @@ export async function sendDailyShiftReminders(bot: Bot<MyContext>) {
                 const pendingParcelsCount = await prisma.parcel.count({
                     where: {
                         locationId: shift.locationId,
-                        OR: [
-                            { status: { in: ['EXPECTED', 'ARRIVED'] } },
-                            { status: 'DELIVERED', contentPhotoIds: { isEmpty: true } }
-                        ]
+                        OR: STAFF_ACTIVE_PARCEL_FILTER
                     }
                 });
 

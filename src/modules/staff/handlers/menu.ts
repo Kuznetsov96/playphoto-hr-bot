@@ -34,6 +34,9 @@ import {
     replacementBlockedReason
 } from "../services/replacement-shift-picker-view.js";
 import { getStaffShiftToday } from "../services/staff-today-shift.js";
+import { STAFF_ACTIVE_PARCEL_FILTER } from "../../../services/parcel-pickup-gate.js";
+import { parcelSourceLabelUk } from "../../../services/parcel-proxy-followup-rules.js";
+import { LOGISTICS_TEXTS_STAFF } from "../../../constants/logistics-constants.js";
 import { clearStaffMoneyRevert } from "./money.js";
 
 export const staffHandlers = new Composer<MyContext>();
@@ -410,11 +413,9 @@ export async function showStaffLogistics(ctx: MyContext) {
     const parcels = await prisma.parcel.findMany({
         where: {
             locationId: shift.locationId,
-            OR: [
-                { status: { in: ['EXPECTED', 'ARRIVED'] } },
-                { status: 'DELIVERED', contentPhotoIds: { isEmpty: true } }
-            ]
+            OR: STAFF_ACTIVE_PARCEL_FILTER
         },
+        include: { responsibleStaff: { select: { id: true, fullName: true } } },
         orderBy: { createdAt: 'desc' }
     });
 
@@ -430,6 +431,17 @@ export async function showStaffLogistics(ctx: MyContext) {
         let statusEmoji = "📦";
         let statusText = "Очікується";
         if (parcel.status === 'ARRIVED') { statusEmoji = "🏢"; statusText = "У відділенні/поштоматі"; }
+        // Взята посилка лишається в списку: до 06.12.2026 вона зникала одразу після
+        // «Так, заберу», і ніде не було видно, хто її забирає і чого вона чекає.
+        if (parcel.status === 'PICKUP_IN_PROGRESS') {
+            statusEmoji = "🚶";
+            statusText = parcel.responsibleStaffId === user.staffProfile!.id
+                ? LOGISTICS_TEXTS_STAFF.list_status_picking_up_self
+                : LOGISTICS_TEXTS_STAFF.list_status_picking_up_other(escapeHtml(parcel.responsibleStaff?.fullName ?? '—'));
+            if (parcel.npTrusteeError === 'MANUAL_PROXY_REQUESTED') {
+                statusText += ` · ${LOGISTICS_TEXTS_STAFF.list_status_proxy_pending}`;
+            }
+        }
         if (parcel.status === 'DELIVERED') {
             statusEmoji = parcel.deliveryType === 'Address' ? "🚚" : "📬";
             statusText = parcel.deliveryType === 'Address' ? "Доставлено кур'єром" : "Вже видано Новою Поштою";
@@ -437,6 +449,7 @@ export async function showStaffLogistics(ctx: MyContext) {
 
         text += `${index + 1}. ${statusEmoji} <b>ТТН:</b> <code>${parcel.ttn}</code>\n`;
         text += `   <b>Статус:</b> ${statusText}\n`;
+        text += `   <b>Звідки:</b> ${escapeHtml(parcelSourceLabelUk(parcel))}\n`;
         if (parcel.description) text += `   <b>Вміст:</b> ${parcel.description}\n`;
         if (parcel.rejectionCount > 0) text += `   ⚠️ <i>Відмов: ${parcel.rejectionCount}</i>\n`;
         text += `\n`;
@@ -445,6 +458,9 @@ export async function showStaffLogistics(ctx: MyContext) {
             kb.text(`✅ Забрати #${index + 1}`, `parcel_accept_${parcel.id}`)
                 .text(`❌ Відмовитись`, buildSignedCallback("prj", parcel.id)).danger().row();
         } else if (parcel.status === 'DELIVERED') {
+            kb.text(`📸 Додати фото вмісту #${index + 1}`, buildSignedCallback("pph", parcel.id)).row();
+        } else if (parcel.status === 'PICKUP_IN_PROGRESS' && parcel.responsibleStaffId === user.staffProfile!.id) {
+            // Кнопка та сама, що в нагадуваннях: перш ніж відкрити фото, бот спитає НП.
             kb.text(`📸 Додати фото вмісту #${index + 1}`, buildSignedCallback("pph", parcel.id)).row();
         }
     });

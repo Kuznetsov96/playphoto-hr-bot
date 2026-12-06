@@ -198,6 +198,11 @@ export interface SessionData {
          * сданной посылки.
          */
         promptMessageIds?: number[];
+        /**
+         * Фотографиня натиснула «Посилка вже в мене», хоча Нова Пошта видачі ще не
+         * показувала. Картка підтримки каже про це окремим рядком.
+         */
+        pickupSelfConfirmed?: boolean;
     };
     parcelPhotoCancelledDraft?: {
         parcelId: string;

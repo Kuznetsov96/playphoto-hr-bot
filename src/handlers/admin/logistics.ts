@@ -11,6 +11,10 @@ import { audit } from "../../core/audit-logger.js";
 import { formatLogisticsLocation, formatLogisticsPhotographerName } from "../../utils/logistics-formatters.js";
 import { escapeHtml } from "./utils.js";
 import { buildParcelLocationChoices } from "./parcel-location-picker.js";
+import { buildParcelReviewKeyboard, buildParcelReviewSecondStepKeyboard } from "../../utils/parcel-review-keyboard.js";
+import { npFactLineForSupport, supportConfirmNeedsSecondStep, supportSecondStepAlert } from "../../services/parcel-pickup-gate.js";
+import { fetchNpPickupFact } from "../../services/parcel-np-check.js";
+import { MANUAL_PROXY_REQUESTED, parcelSourceLabelEn } from "../../services/parcel-proxy-followup-rules.js";
 
 export const adminLogisticsHandlers = new Composer<MyContext>();
 
@@ -19,6 +23,20 @@ function buildParcelSetLocationCallback(parcelId: string, locationId: string): s
 }
 
 // --- Logistics Admin Menu ---
+/**
+ * Підпис статусу в списку підтримки. До 06.12.2026 усе, крім ARRIVED і VERIFYING,
+ * показувалось як «in transit» — і посилка, яку вже забирають, і та, що лежить на
+ * точці без фото.
+ */
+const ADMIN_PARCEL_STATUS_LABEL: Partial<Record<string, string>> = {
+    EXPECTED: 'expected',
+    IN_TRANSIT: 'in transit',
+    ARRIVED: 'at NP point',
+    PICKUP_IN_PROGRESS: 'being picked up',
+    DELIVERED: 'on site, no photo',
+    VERIFYING: 'photo to review',
+};
+
 export const adminLogisticsMenu = new Menu<MyContext>("admin-logistics");
 menuRegistry.register(adminLogisticsMenu);
 
@@ -36,7 +54,7 @@ adminLogisticsMenu.dynamic(async (ctx, range) => {
         range.text("No active parcels", (ctx) => ctx.answerCallbackQuery("Everything is up to date!").catch(() => { }));
     } else {
         activeParcels.forEach(p => {
-            const statusText = p.status === 'VERIFYING' ? 'verifying' : (p.status === 'ARRIVED' ? 'arrived' : 'in transit');
+            const statusText = ADMIN_PARCEL_STATUS_LABEL[p.status] ?? p.status;
             const label = `${p.ttn} (${formatLogisticsLocation(p.location)}) · ${statusText}`;
             range.text(label, async (ctx) => {
                 await showParcelDetails(ctx, p.id);
@@ -127,31 +145,90 @@ adminLogisticsHandlers.callbackQuery("admin_logistics_nav", async (ctx) => {
     await ctx.answerCallbackQuery().catch(() => { });
 });
 
+/** Підсумок у тому ж повідомленні з фото: підпис, якщо це фото, інакше текст. */
+async function replaceReviewMessage(ctx: MyContext, text: string) {
+    if (ctx.callbackQuery?.message && 'photo' in ctx.callbackQuery.message) {
+        await ctx.editMessageCaption({ caption: text, parse_mode: 'HTML' });
+    } else {
+        await ctx.editMessageText(text, { parse_mode: 'HTML' });
+    }
+}
+
+async function confirmParcel(ctx: MyContext, parcelId: string, options: { isDirect: boolean; force: boolean }) {
+    const parcel = await prisma.parcel.findUnique({ where: { id: parcelId } });
+    if (!parcel) {
+        await ctx.answerCallbackQuery("Parcel not found.").catch(() => { });
+        return;
+    }
+    // Повторний натиск або стара кнопка: закриту посилку не переписуємо.
+    if (parcel.status === 'COMPLETED' || parcel.status === 'CANCELLED') {
+        await ctx.answerCallbackQuery(parcel.status === 'COMPLETED' ? "Already confirmed." : "Parcel was deleted.").catch(() => { });
+        return;
+    }
+
+    // Нова Пошта видачі не підтверджує — пояснюємо й просимо обрати явно.
+    // 02.12.2026 «Everything is fine» закрив посилку, яка ще три дні лежала в поштоматі.
+    let npLine: string | null = null;
+    if (!options.force) {
+        const fact = await fetchNpPickupFact(parcel.ttn);
+        npLine = npFactLineForSupport(fact);
+        if (supportConfirmNeedsSecondStep(fact)) {
+            audit({ event: "parcel_confirm_needs_second_step", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { npFact: fact.kind } });
+            await ctx.answerCallbackQuery({ text: supportSecondStepAlert(fact), show_alert: true }).catch(() => { });
+            await ctx.editMessageReplyMarkup({ reply_markup: buildParcelReviewSecondStepKeyboard(parcelId) }).catch(() => { });
+            return;
+        }
+    }
+
+    const closed = await prisma.parcel.updateMany({
+        where: { id: parcelId, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+        data: { status: 'COMPLETED' }
+    });
+    if (closed.count === 0) {
+        await ctx.answerCallbackQuery("Already confirmed.").catch(() => { });
+        return;
+    }
+
+    audit({ event: "parcel_confirm", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { forcedAgainstNp: options.force } });
+
+    await ctx.answerCallbackQuery("Parcel confirmed!").catch(() => { });
+
+    if (options.isDirect || ctx.chat?.id === TEAM_CHATS.SUPPORT) {
+        // Safety: if triggered from support chat (even via old menu), stay silent
+        const how = options.force ? `\n⚠️ Closed without a Nova Poshta pick-up.` : (npLine ? `\n${npLine}` : '');
+        await replaceReviewMessage(ctx, `<b>Parcel confirmed and archived.</b>\n\n<b>TTN:</b> <code>${parcel.ttn}</code>${how}`);
+    } else {
+        await ScreenManager.renderScreen(ctx, LOGISTICS_TEXTS_ADMIN.confirmed, "admin-logistics");
+    }
+}
+
 // Confirm Parcel - supports legacy admin_parcel_confirm_* and short apc_* callbacks.
 adminLogisticsHandlers.callbackQuery(/^(?:admin_parcel_confirm_(?:direct_)?|apc_)(.+)$/, async (ctx) => {
     const parcelId = ctx.match[1] as string;
     const isDirect = ctx.callbackQuery.data.includes('_direct_') || ctx.callbackQuery.data.startsWith('apc_');
+    await confirmParcel(ctx, parcelId, { isDirect, force: false });
+});
 
-    const parcel = await prisma.parcel.update({
-        where: { id: parcelId },
-        data: { status: 'COMPLETED' }
-    });
+// Другий крок живе в тому ж повідомленні, де був перший: під фото в чаті підтримки
+// або в картці «Parcel Details» в особистому чаті з ботом.
+function isReviewPhotoMessage(ctx: MyContext): boolean {
+    return Boolean(ctx.callbackQuery?.message && 'photo' in ctx.callbackQuery.message) || ctx.chat?.id === TEAM_CHATS.SUPPORT;
+}
 
-    audit({ event: "parcel_confirm", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id });
+// «Close anyway»: другий крок, коли НП видачі не підтверджує.
+adminLogisticsHandlers.callbackQuery(/^apcf_(.+)$/, async (ctx) => {
+    await confirmParcel(ctx, ctx.match[1] as string, { isDirect: isReviewPhotoMessage(ctx), force: true });
+});
 
-    await ctx.answerCallbackQuery("Parcel confirmed!").catch(() => { });
-
-    if (isDirect || ctx.chat?.id === TEAM_CHATS.SUPPORT) {
-        // Safety: if triggered from support chat (even via old menu), stay silent
-        const text = `<b>Parcel confirmed and archived.</b>\n\n<b>TTN:</b> <code>${parcel.ttn}</code>`;
-        if (ctx.callbackQuery.message?.photo) {
-            await ctx.editMessageCaption({ caption: text, parse_mode: 'HTML' });
-        } else {
-            await ctx.editMessageText(text, { parse_mode: 'HTML' });
-        }
-    } else {
-        await ScreenManager.renderScreen(ctx, LOGISTICS_TEXTS_ADMIN.confirmed, "admin-logistics");
+// «Keep open»: повертаємо попередні кнопки, нічого не змінюючи.
+adminLogisticsHandlers.callbackQuery(/^apck_(.+)$/, async (ctx) => {
+    const parcelId = ctx.match[1] as string;
+    await ctx.answerCallbackQuery("Kept open.").catch(() => { });
+    if (isReviewPhotoMessage(ctx)) {
+        await ctx.editMessageReplyMarkup({ reply_markup: buildParcelReviewKeyboard(parcelId) }).catch(() => { });
+        return;
     }
+    await showParcelDetails(ctx, parcelId);
 });
 
 adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_pickup_(.+)$/, async (ctx) => {
@@ -177,33 +254,46 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_pickup_(.+)$/, async 
 
 adminLogisticsHandlers.callbackQuery(/^admin_parcel_manual_proxy_done_(.+)$/, async (ctx) => {
     const parcelId = ctx.match[1] as string;
-    const { logisticsService } = await import("../../services/logistics-service.js");
-    const updated = await logisticsService.notifyManualProxyReady(parcelId);
-
-    if (!updated) {
+    const parcel = await prisma.parcel.findUnique({ where: { id: parcelId } });
+    if (!parcel) {
         await ctx.answerCallbackQuery("Parcel not found.").catch(() => { });
         return;
     }
 
-    await prisma.parcel.update({
-        where: { id: parcelId },
-        data: {
-            npTrusteeError: null,
-            npTrusteeLastAttemptAt: new Date()
-        }
+    // Кнопка живе в запиті й у кожному нагадуванні. Повторний натиск не шле
+    // фотографині друге «Доручення оформлено» і не відкриває закритий запит.
+    const claimed = await prisma.parcel.updateMany({
+        where: { id: parcelId, npTrusteeError: MANUAL_PROXY_REQUESTED },
+        data: { npTrusteeError: null, npTrusteeLastAttemptAt: new Date(), proxyConfirmedAt: new Date() },
     });
+    if (claimed.count === 0) {
+        const already = parcel.npTrusteeError === null
+            ? "Already confirmed."
+            : "No proxy needed anymore: the parcel was handed out or passed on.";
+        await ctx.answerCallbackQuery({ text: already, show_alert: parcel.npTrusteeError !== null }).catch(() => { });
+        await ctx.editMessageReplyMarkup().catch(() => { });
+        return;
+    }
 
-    audit({ event: "parcel_manual_proxy_done", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id });
+    const { logisticsService } = await import("../../services/logistics-service.js");
+    const notified = await logisticsService.notifyManualProxyReady(parcelId);
 
-    await ctx.answerCallbackQuery("Manual proxy confirmed.").catch(() => { });
+    audit({ event: "parcel_manual_proxy_done", result: "success", actorType: "admin", telegramId: ctx.from?.id, entityType: "parcel", entityId: parcelId, updateId: ctx.update.update_id, context: { photographerNotified: Boolean(notified) } });
+
+    await ctx.answerCallbackQuery(notified ? "Manual proxy confirmed." : "Confirmed, but nobody is picking this parcel up now.").catch(() => { });
+
+    const text = notified
+        ? `<b>Manual proxy confirmed.</b>\n\nTTN <code>${parcel.ttn}</code>. The photographer was told she can pick it up.`
+        : `<b>Manual proxy confirmed.</b>\n\nTTN <code>${parcel.ttn}</code>. Nobody is picking it up right now, so nobody was told.`;
+
+    // Натиснули в нагадуванні — закриваємо й сам запит, щоб у чаті не лишилось живої кнопки.
+    const currentMessageId = ctx.callbackQuery.message?.message_id;
+    if (parcel.proxySupportMessageId && parcel.proxySupportMessageId !== currentMessageId) {
+        await ctx.api.editMessageText(TEAM_CHATS.SUPPORT, parcel.proxySupportMessageId, text, { parse_mode: 'HTML' }).catch(() => { });
+    }
 
     if (ctx.chat?.id === TEAM_CHATS.SUPPORT) {
-        const text = `<b>Manual proxy confirmed.</b>\n\nPhotographer can continue with the content photo flow.`;
-        if (ctx.callbackQuery.message?.photo) {
-            await ctx.editMessageCaption({ caption: text, parse_mode: 'HTML' });
-        } else {
-            await ctx.editMessageText(text, { parse_mode: 'HTML' });
-        }
+        await replaceReviewMessage(ctx, text);
         return;
     }
 
@@ -312,9 +402,7 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_view_(.+)$/, async (ctx) => 
     });
 
     if (parcel && parcel.contentPhotoIds.length > 0) {
-        const kb = new InlineKeyboard()
-            .text("Everything is fine", `apc_${parcel.id}`)
-            .text("Delete", `apd_${parcel.id}`).danger();
+        const kb = buildParcelReviewKeyboard(parcel.id);
 
         // Only show navigation in private bot chat
         if (ctx.chat?.type === 'private') {
@@ -324,7 +412,9 @@ adminLogisticsHandlers.callbackQuery(/^admin_parcel_view_(.+)$/, async (ctx) => 
         const caption = LOGISTICS_TEXTS_ADMIN.new_photo_caption({
             ttn: parcel.ttn,
             location: formatLogisticsLocation(parcel.location),
-            sender: formatLogisticsPhotographerName(parcel.responsibleStaff)
+            sender: formatLogisticsPhotographerName(parcel.responsibleStaff),
+            npLine: npFactLineForSupport(await fetchNpPickupFact(parcel.ttn)),
+            source: escapeHtml(parcelSourceLabelEn(parcel)),
         });
 
         const chatId = ctx.chat!.id;

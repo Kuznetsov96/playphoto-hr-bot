@@ -5,6 +5,7 @@ import { getStaffShiftToday } from "../modules/staff/services/staff-today-shift.
 import { BUSINESS_DATA_SOURCE } from "../config.js";
 import { STAFF_TEXTS } from "../constants/staff-texts.js";
 import logger from "../core/logger.js";
+import { STAFF_ACTIVE_PARCEL_FILTER } from "../services/parcel-pickup-gate.js";
 
 /**
  * Показывать ли кнопку «Побажання»: сбор идёт с 23-го и до тех пор, пока
@@ -251,10 +252,7 @@ staffHubMenu.dynamic(async (ctx, range) => {
                 const pendingParcelsCount = await prisma.parcel.count({
                     where: {
                         locationId: shift.locationId,
-                        OR: [
-                            { status: { in: ['EXPECTED', 'ARRIVED'] } },
-                            { status: 'DELIVERED', contentPhotoIds: { isEmpty: true } }
-                        ]
+                        OR: STAFF_ACTIVE_PARCEL_FILTER
                     }
                 });
 

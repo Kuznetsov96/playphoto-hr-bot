@@ -4,7 +4,7 @@ import logger from '../core/logger.js';
 import { ParcelStatus } from '@prisma/client';
 import { Bot, InlineKeyboard } from 'grammy';
 import { BOT_TOKEN, TEAM_CHATS, AWS_PARCELS_CANONICAL_READ_ENABLED, NP_RECIPIENT_PHONE } from '../config.js';
-import { LOGISTICS_TEXTS_STAFF } from '../constants/logistics-constants.js';
+import { LOGISTICS_TEXTS_ADMIN, LOGISTICS_TEXTS_STAFF } from '../constants/logistics-constants.js';
 import { logBusinessEvent } from '../core/log-events.js';
 import { buildSignedCallback } from '../utils/signed-callback.js';
 import { isDuplicateManualProxyRequest } from '../modules/staff/handlers/logistics-rejection.js';
@@ -15,13 +15,26 @@ import {
     resolveParcelStatusTransition,
     selectTtnsClosedForTracking,
 } from './parcel-status-transition.js';
-import { formatLogisticsLocation } from "../utils/logistics-formatters.js";
+import { formatLogisticsLocation, formatLogisticsPhotographerName } from "../utils/logistics-formatters.js";
 import { escapeHtml } from "../handlers/admin/utils.js";
 import { parcelCanonicalReadService, type CanonicalParcel } from './parcel-canonical-read.js';
 import { isoDayOfWeekInKyiv } from '../utils/location-opening-hours.js';
 import { deliveredEntryData, kyivShiftDateRange } from './parcel-followup-rules.js';
 import { parcelFollowupService } from './parcel-followup-service.js';
 import { installBlocklistOutgoingGuard } from "./telegram-blocklist-outgoing.js";
+import { isQuietHour } from "../utils/quiet-hours.js";
+import { fetchNpPickupFact } from "./parcel-np-check.js";
+import {
+    MANUAL_PROXY_NOT_NEEDED,
+    MANUAL_PROXY_REQUESTED,
+    kyivClock,
+    parcelSourceLabelEn,
+    proxyFollowupAction,
+    proxyRequestOutcome,
+    staffProxyNudge,
+    type ProxyRequestOutcome,
+    type StaffProxyNudge,
+} from "./parcel-proxy-followup-rules.js";
 
 const bot = new Bot(BOT_TOKEN);
 installBlocklistOutgoingGuard(bot.api);
@@ -402,7 +415,7 @@ export class LogisticsService {
             case 'MANUAL_PROXY':
                 text =
                     `📝 <b>Manual NP Proxy Required</b>\n\n` +
-                    `Parcel ${ttn} for ${loc} needs a manual trustee/proxy assignment in Nova Poshta.\n\n` +
+                    `Parcel ${ttn} for ${loc} (${escapeHtml(parcelSourceLabelEn(parcel))}) needs a manual trustee/proxy assignment in Nova Poshta.\n\n` +
                     `<b>Photographer:</b> ${parcel.responsibleStaff?.fullName || 'Unknown'}\n` +
                     `<b>Phone:</b> ${parcel.recipientPhone || parcel.responsibleStaff?.npPhone || parcel.responsibleStaff?.phone || 'Unknown'}\n` +
                     `<b>Status:</b> ${parcel.status}\n\n` +
@@ -427,7 +440,17 @@ export class LogisticsService {
             options.message_thread_id = threadId;
         }
 
-        await bot.api.sendMessage(targetChat, text, options).catch(err => logger.error({ err, parcelId, type }, 'Logistics support notification failed'));
+        const sent = await bot.api.sendMessage(targetChat, text, options).catch(err => {
+            logger.error({ err, parcelId, type }, 'Logistics support notification failed');
+            return null;
+        });
+
+        // Нагадування відповідають на це повідомлення, а «Proxy Created» з нагадування
+        // закриває і його — інакше в чаті лишається жива кнопка вже зробленої справи.
+        if (type === 'MANUAL_PROXY' && sent) {
+            await prisma.parcel.update({ where: { id: parcelId }, data: { proxySupportMessageId: sent.message_id } })
+                .catch(err => logger.warn({ err, parcelId }, 'Logistics proxy support message id was not saved'));
+        }
     }
 
     async requestManualProxy(parcelId: string, params: { telegramId?: number; requestedPhone: string }) {
@@ -452,8 +475,14 @@ export class LogisticsService {
                 recipientPhone: params.requestedPhone,
                 npTrusteeOrderRef: null,
                 npTrusteeOrderNumber: null,
-                npTrusteeError: 'MANUAL_PROXY_REQUESTED',
-                npTrusteeLastAttemptAt: new Date()
+                npTrusteeError: MANUAL_PROXY_REQUESTED,
+                npTrusteeLastAttemptAt: new Date(),
+                // Новий запит — нові нагадування: попередні належали іншому запиту.
+                proxySupportMessageId: null,
+                proxyReminderSentAt: null,
+                proxyUrgentSentAt: null,
+                proxyStaffNudgedAt: null,
+                proxyConfirmedAt: null,
             },
             include: { location: true, responsibleStaff: true }
         });
@@ -851,6 +880,187 @@ export class LogisticsService {
     }
 
     /**
+     * Нагадування підтримці про ручне доручення і закриття запитів, які вже не потрібні.
+     * Крутиться окремо від годинного циклу (раз на 10 хвилин, logistics-worker): годинний
+     * цикл рахує годину від старту бота, і «через годину» перетворилось би на «через дві».
+     */
+    async followUpManualProxies(now: Date = new Date()) {
+        const requests = await prisma.parcel.findMany({
+            where: { npTrusteeError: MANUAL_PROXY_REQUESTED },
+            include: { location: true, responsibleStaff: true },
+        });
+
+        for (const parcel of requests) {
+            const outcome = proxyRequestOutcome(parcel.status, parcel.responsibleStaffId);
+            if (outcome !== 'PENDING') {
+                await this.closeManualProxyRequest(parcel, outcome);
+                continue;
+            }
+            if (isQuietHour(now) || !parcel.npTrusteeLastAttemptAt) continue;
+
+            const shiftEnd = parcel.locationId ? await this.getShiftEndTime(parcel.locationId, now) : null;
+            const action = proxyFollowupAction({
+                requestedAt: parcel.npTrusteeLastAttemptAt,
+                reminderSentAt: parcel.proxyReminderSentAt,
+                urgentSentAt: parcel.proxyUrgentSentAt,
+            }, shiftEnd, now);
+            if (action === 'NONE') continue;
+
+            // Годинний трекінг міг ще не побачити видачу: питаємо НП перед тим, як турбувати.
+            const fact = await fetchNpPickupFact(parcel.ttn);
+            if (fact.kind === 'PICKED_UP') {
+                await this.closeManualProxyRequest(parcel, 'PICKED_UP');
+                continue;
+            }
+
+            // Займаємо нагадування до відправки: два прогони, що наклались, не надішлють його двічі.
+            const field = action === 'URGENT' ? 'proxyUrgentSentAt' : 'proxyReminderSentAt';
+            const claimed = await prisma.parcel.updateMany({
+                where: { id: parcel.id, npTrusteeError: MANUAL_PROXY_REQUESTED, [field]: null },
+                data: { [field]: now },
+            });
+            if (claimed.count === 0) continue;
+
+            const sent = await this.sendProxyReminder(parcel, action, { shiftEnd, now });
+            if (!sent) {
+                await prisma.parcel.updateMany({ where: { id: parcel.id, [field]: now }, data: { [field]: null } });
+                continue;
+            }
+            if (action === 'URGENT') {
+                await prisma.parcel.updateMany({ where: { id: parcel.id, proxyReminderSentAt: null }, data: { proxyReminderSentAt: now } });
+            }
+        }
+    }
+
+    /**
+     * «Доручення досі немає» від фотографині. Повертає, що відповісти їй.
+     */
+    async nudgeManualProxyFromStaff(parcelId: string, now: Date = new Date()): Promise<{ decision: StaffProxyNudge; nudgedAt: Date | null }> {
+        const parcel = await prisma.parcel.findUnique({
+            where: { id: parcelId },
+            include: { location: true, responsibleStaff: true },
+        });
+        if (!parcel) return { decision: 'NOT_PENDING', nudgedAt: null };
+
+        const decision = staffProxyNudge({
+            status: parcel.status,
+            npTrusteeError: parcel.npTrusteeError,
+            requestedAt: parcel.npTrusteeLastAttemptAt,
+            nudgedAt: parcel.proxyStaffNudgedAt,
+            confirmedAt: parcel.proxyConfirmedAt,
+        }, now);
+        if (decision !== 'NUDGE') return { decision, nudgedAt: parcel.proxyStaffNudgedAt };
+
+        // Спершу займаємо натиск у самому UPDATE, потім шлемо: два швидкі натиски
+        // пройшли б перевірку вище обидва і дали б підтримці два нагадування.
+        const claimed = await prisma.parcel.updateMany({
+            where: {
+                id: parcel.id,
+                npTrusteeError: MANUAL_PROXY_REQUESTED,
+                proxyStaffNudgedAt: parcel.proxyStaffNudgedAt,
+            },
+            data: { proxyStaffNudgedAt: now },
+        });
+        if (claimed.count === 0) return { decision: 'ALREADY_NUDGED', nudgedAt: parcel.proxyStaffNudgedAt ?? now };
+
+        const shiftEnd = parcel.locationId ? await this.getShiftEndTime(parcel.locationId, now) : null;
+        const sent = await this.sendProxyReminder(parcel, 'STAFF_WAITING', { shiftEnd, now });
+        if (!sent) {
+            // Не дійшло — повертаємо позначку, щоб наступний натиск спробував знову.
+            await prisma.parcel.updateMany({
+                where: { id: parcel.id, proxyStaffNudgedAt: now },
+                data: { proxyStaffNudgedAt: parcel.proxyStaffNudgedAt },
+            });
+            return { decision: 'NOT_PENDING', nudgedAt: null };
+        }
+        // Автоматичне перше нагадування після цього вже зайве.
+        await prisma.parcel.updateMany({
+            where: { id: parcel.id, proxyReminderSentAt: null },
+            data: { proxyReminderSentAt: now },
+        });
+        return { decision, nudgedAt: now };
+    }
+
+    private async sendProxyReminder(
+        parcel: { id: string; ttn: string; npTrusteeLastAttemptAt: Date | null; proxySupportMessageId: number | null; deliveryType: string | null; npAddress: string | null; location: any; responsibleStaff: any },
+        kind: 'REMINDER' | 'URGENT' | 'STAFF_WAITING',
+        context: { shiftEnd: Date | null; now: Date },
+    ): Promise<boolean> {
+        const minutes = parcel.npTrusteeLastAttemptAt
+            ? Math.max(1, Math.round((context.now.getTime() - parcel.npTrusteeLastAttemptAt.getTime()) / 60000))
+            : null;
+        const text = LOGISTICS_TEXTS_ADMIN.manual_proxy_reminder({
+            kind,
+            ttn: parcel.ttn,
+            loc: escapeHtml(formatLogisticsLocation(parcel.location)),
+            source: escapeHtml(parcelSourceLabelEn(parcel)),
+            staff: escapeHtml(formatLogisticsPhotographerName(parcel.responsibleStaff)),
+            waitedMinutes: minutes,
+            shiftEndsAt: context.shiftEnd ? kyivClock(context.shiftEnd) : null,
+        });
+        const kb = new InlineKeyboard()
+            .text("✅ Proxy Created", `admin_parcel_manual_proxy_done_${parcel.id}`).row()
+            .text("⚙️ Manage Parcel", `admin_parcel_view_details_${parcel.id}`);
+        const options: any = { parse_mode: 'HTML', reply_markup: kb };
+        if (TEAM_CHATS.LOGISTICS !== undefined) options.message_thread_id = TEAM_CHATS.LOGISTICS;
+        if (parcel.proxySupportMessageId) {
+            options.reply_parameters = { message_id: parcel.proxySupportMessageId, allow_sending_without_reply: true };
+        }
+
+        const sent = await bot.api.sendMessage(TEAM_CHATS.SUPPORT, text, options).then(() => true).catch(err => {
+            logger.error({ err, parcelId: parcel.id, kind }, 'Logistics manual proxy reminder failed');
+            return false;
+        });
+        if (sent) {
+            logBusinessEvent({
+                event: 'logistics.parcel.manual_proxy_reminder_sent',
+                actorType: kind === 'STAFF_WAITING' ? 'staff' : 'system',
+                actorRole: kind === 'STAFF_WAITING' ? 'staff' : 'system',
+                result: 'success',
+                module: 'logistics-service',
+                operation: 'sendProxyReminder',
+                safeContext: { parcelId: parcel.id, kind, waitedMinutes: minutes },
+            });
+        }
+        return sent;
+    }
+
+    /**
+     * Запит більше не потрібен: посилку видали, передали наступній зміні або закрили.
+     * Повідомлення в чаті підтримки втрачає кнопку й каже чому — жива кнопка вже
+     * непотрібної справи і є та плутанина, яку ми прибираємо.
+     */
+    private async closeManualProxyRequest(
+        parcel: { id: string; ttn: string; proxySupportMessageId: number | null },
+        outcome: Exclude<ProxyRequestOutcome, 'PENDING'>,
+    ) {
+        const closed = await prisma.parcel.updateMany({
+            where: { id: parcel.id, npTrusteeError: MANUAL_PROXY_REQUESTED },
+            data: { npTrusteeError: MANUAL_PROXY_NOT_NEEDED },
+        });
+        if (closed.count === 0) return;
+
+        logBusinessEvent({
+            event: 'logistics.parcel.manual_proxy_closed',
+            actorType: 'system',
+            actorRole: 'system',
+            result: 'success',
+            module: 'logistics-service',
+            operation: 'closeManualProxyRequest',
+            safeContext: { parcelId: parcel.id, outcome },
+        });
+
+        if (parcel.proxySupportMessageId) {
+            await bot.api.editMessageText(
+                TEAM_CHATS.SUPPORT,
+                parcel.proxySupportMessageId,
+                LOGISTICS_TEXTS_ADMIN.manual_proxy_not_needed(parcel.ttn, outcome),
+                { parse_mode: 'HTML' },
+            ).catch(err => logger.warn({ err, parcelId: parcel.id }, 'Logistics proxy support message was not updated'));
+        }
+    }
+
+    /**
      * Sends a reminder to staff who accepted a parcel but haven't picked it up yet,
      * when 2 hours remain before their shift ends.
      */
@@ -1072,18 +1282,27 @@ export class LogisticsService {
     }
 
     /**
-     * Reminds staff to upload content photo 2h after picking up a parcel
+     * Нагадування завантажити фото — через 2 години після того, як посилку забрали.
+     *
+     * Лише DELIVERED. До 06.12.2026 сюди потрапляв і PICKUP_IN_PROGRESS — посилка,
+     * яку тільки погодились забрати: Fly Kids (Рівне) о 14:50 отримала «завантаж фото
+     * вмісту» через дві години після «Так, заберу», коли доручення ще не було, а
+     * коробка лежала в поштоматі. Фото прийшло, підтримка його підтвердила, і
+     * посилка закрилась за три дні до видачі. Про незабрану посилку нагадує
+     * remindBeforeShiftEnd.
      */
     private async remindPhotoUpload() {
         const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
 
         const parcels = await prisma.parcel.findMany({
             where: {
-                status: { in: ['PICKUP_IN_PROGRESS', 'DELIVERED'] },
+                status: 'DELIVERED',
                 contentPhotoIds: { isEmpty: true },
                 photoReminderSentAt: null,
                 responsibleStaffId: { not: null },
-                acceptedAt: { not: null, lt: twoHoursAgo }
+                acceptedAt: { not: null, lt: twoHoursAgo },
+                // Взяли зранку, забрали щойно: дві години рахуються від видачі.
+                OR: [{ deliveredAt: null }, { deliveredAt: { lt: twoHoursAgo } }],
             },
             include: { responsibleStaff: { include: { user: true } }, location: true }
         });
