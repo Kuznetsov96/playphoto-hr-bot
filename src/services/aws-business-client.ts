@@ -6,6 +6,8 @@ import {
     AWS_BUSINESS_API_URL,
 } from "../config.js";
 
+const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
+
 /**
  * Thrown for a non-2xx response whose body could be parsed as the backend's
  * RFC 9457 problem-details shape, carrying the machine-readable `code` a
@@ -16,8 +18,6 @@ import {
  * Error and every existing `catch` that just logs `error.message` sees a
  * sensible message.
  */
-const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
-
 export class AwsBusinessApiError extends Error {
     /**
      * Set only on REPLACEMENT_WAVE_NOT_DUE: when the backend says the next wave

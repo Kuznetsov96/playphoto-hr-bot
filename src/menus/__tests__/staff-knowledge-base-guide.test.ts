@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { Api, Context } from "grammy";
+import { Api, Context, GrammyError } from "grammy";
 import { Menu } from "@grammyjs/menu";
 import type { Update, UserFromGetMe } from "grammy/types";
 
@@ -37,11 +37,16 @@ const { STAFF_TEXTS } = await import("../../constants/staff-texts.js");
 const ME = { id: 1, is_bot: true, first_name: "bot", username: "bot" } as UserFromGetMe;
 type Call = { method: string; payload: Record<string, unknown> };
 
+let failGuideSend = false;
+
 function makeCtx(data: string) {
     const calls: Call[] = [];
     const api = new Api("123:abc");
     api.config.use(async (_prev, method, payload) => {
         calls.push({ method, payload: payload as Record<string, unknown> });
+        if (failGuideSend && method === "sendMessage" && JSON.stringify(payload).includes("guide.playphoto")) {
+            throw new GrammyError("Bad Request: wrong url", { ok: false, error_code: 400, description: "Bad Request" } as never, method, payload as never);
+        }
         return { ok: true, result: true } as never;
     });
     const update = {
@@ -83,6 +88,7 @@ function urlButtons(calls: Call[]): Array<{ text: string; url: string }> {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    failGuideSend = false;
     findWithStaffProfileByTelegramId.mockResolvedValue({
         id: "u1",
         staffProfile: { id: "sp1", isActive: true, awsEmployeePublicId: "emp-1" },
@@ -136,5 +142,41 @@ describe("staff hub → «📚 База знань» з гідом", () => {
         await pressKnowledgeBase();
         expect(warn).toHaveBeenCalledTimes(1);
         expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET-TOKEN");
+    });
+
+    it.each([
+        ["http://", "http://guide.playphoto.com.ua/g/x"],
+        ["чужий хост", "https://evil.example.com/g/x"],
+        ["сміття", "not a url"],
+    ])("небезпечна ланка (%s) → лише канал", async (_n, url) => {
+        getGuideLink.mockResolvedValue({ url, expiresAt: "2026-12-20T00:00:00Z" });
+        const calls = await pressKnowledgeBase();
+        expect(urlButtons(calls)).toEqual([{ text: STAFF_TEXTS["channel-btn-join"], url: "https://t.me/+invite" }]);
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(url);
+    });
+
+    it("Telegram 400 на клавіатурі з гідом → повтор лише з каналом", async () => {
+        failGuideSend = true;
+        const calls = await pressKnowledgeBase();
+        const sends = calls.filter((c) => c.method === "sendMessage");
+        expect(sends).toHaveLength(2);
+        expect(urlButtons([sends[1]!])).toEqual([{ text: STAFF_TEXTS["channel-btn-join"], url: "https://t.me/+invite" }]);
+    });
+
+    it("без awsEmployeePublicId → лише канал, API не викликається", async () => {
+        findWithStaffProfileByTelegramId.mockResolvedValue({
+            id: "u1",
+            staffProfile: { id: "sp1", isActive: true, awsEmployeePublicId: null },
+        });
+        const calls = await pressKnowledgeBase();
+        expect(getGuideLink).not.toHaveBeenCalled();
+        expect(urlButtons(calls)).toEqual([{ text: STAFF_TEXTS["channel-btn-join"], url: "https://t.me/+invite" }]);
+    });
+
+    it("лише гід → текст без «посилання на базу знань»", async () => {
+        createInviteLink.mockResolvedValue(null);
+        const calls = await pressKnowledgeBase();
+        const send = calls.find((c) => c.method === "sendMessage");
+        expect(send?.payload.text).toBe(STAFF_TEXTS["guide-link-note"]);
     });
 });
