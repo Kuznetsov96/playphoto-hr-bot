@@ -138,6 +138,29 @@ async function staffHubFingerprint(ctx: MyContext): Promise<string> {
     return `${prefix}:${preferencesVisible}:${hasShiftToday ? "shift" : "no-shift"}`;
 }
 
+/**
+ * Особиста ланка гіда фотографа. Збій гіда не повинен ламати «Базу знань»:
+ * без гіда лишається кнопка каналу. Саму ланку (особистий секрет) у лог не пишемо.
+ */
+async function fetchGuideUrl(telegramId: number): Promise<string | null> {
+    try {
+        const { userRepository } = await import("../repositories/user-repository.js");
+        const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
+        const employeePublicId = user?.staffProfile?.awsEmployeePublicId;
+        if (!user?.staffProfile?.isActive || !employeePublicId) return null;
+        const { awsBusinessClient } = await import("../services/aws-business-client.js");
+        const guide = await awsBusinessClient.getGuideLink(employeePublicId);
+        return guide?.url ?? null;
+    } catch (error) {
+        const status = (error as { status?: unknown } | null)?.status;
+        logger.warn(
+            { status: typeof status === "number" ? status : undefined, errorName: (error as Error | null)?.name },
+            "Guide link unavailable; knowledge base shown without it",
+        );
+        return null;
+    }
+}
+
 staffHubMenu.dynamic(async (ctx, range) => {
     const now = new Date();
     const kyivNow = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Kyiv" }));
@@ -203,8 +226,9 @@ staffHubMenu.dynamic(async (ctx, range) => {
     range.text(STAFF_TEXTS["channel-btn-get-link"], async (ctx) => {
         const { accessService } = await import("../services/access-service.js");
         const link = await accessService.createInviteLink(BigInt(ctx.from.id));
+        const guideUrl = await fetchGuideUrl(ctx.from.id);
 
-        if (!link) {
+        if (!link && !guideUrl) {
             await ctx.answerCallbackQuery({
                 text: STAFF_TEXTS["channel-invite-denied"],
                 show_alert: true,
@@ -212,12 +236,17 @@ staffHubMenu.dynamic(async (ctx, range) => {
             return;
         }
 
+        const buttons: Array<{ text: string; url: string }> = [];
+        if (link) buttons.push({ text: STAFF_TEXTS["channel-btn-join"], url: link });
+        if (guideUrl) buttons.push({ text: STAFF_TEXTS["guide-btn-open"], url: guideUrl });
+
         await ctx.answerCallbackQuery();
-        await ctx.reply(STAFF_TEXTS["channel-invite-link"], {
-            reply_markup: {
-                inline_keyboard: [[{ text: STAFF_TEXTS["channel-btn-join"], url: link }]],
-            },
-        });
+        await ctx.reply(
+            guideUrl
+                ? `${STAFF_TEXTS["channel-invite-link"]}\n\n${STAFF_TEXTS["guide-link-note"]}`
+                : STAFF_TEXTS["channel-invite-link"],
+            { reply_markup: { inline_keyboard: [buttons] } },
+        );
     }).row();
 
     // 3. Support / Care Service

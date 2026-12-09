@@ -16,6 +16,8 @@ import {
  * Error and every existing `catch` that just logs `error.message` sees a
  * sensible message.
  */
+const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
+
 export class AwsBusinessApiError extends Error {
     /**
      * Set only on REPLACEMENT_WAVE_NOT_DUE: when the backend says the next wave
@@ -1363,6 +1365,25 @@ export class AwsBusinessClient {
             undefined,
             { expectsBody: false },
         );
+    }
+
+    /**
+     * Персональная ссылка на гид фотографа. API сам отдаёт ту же ссылку, пока до
+     * конца срока больше двух суток, иначе выпускает новую — кэшировать в боте
+     * не нужно. 404 (не активна / неизвестна) — не ошибка, а «ссылки нет».
+     */
+    async getGuideLink(employeePublicId: string): Promise<{ url: string; expiresAt: string } | null> {
+        try {
+            const body = await this.request(
+                "/guide/links",
+                { method: "POST", body: JSON.stringify({ employeePublicId }) },
+                10_000,
+            );
+            return guideLinkSchema.parse(body);
+        } catch (error) {
+            if (error instanceof AwsBusinessApiError && error.status === 404) return null;
+            throw error;
+        }
     }
 
     /** Очередь команд рекрутёра: старые вперёд, с Telegram-идентичностью кандидата. */
