@@ -6,6 +6,8 @@ import {
     AWS_BUSINESS_API_URL,
 } from "../config.js";
 
+const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
+
 /**
  * Thrown for a non-2xx response whose body could be parsed as the backend's
  * RFC 9457 problem-details shape, carrying the machine-readable `code` a
@@ -1363,6 +1365,25 @@ export class AwsBusinessClient {
             undefined,
             { expectsBody: false },
         );
+    }
+
+    /**
+     * Персональная ссылка на гид фотографа. API сам отдаёт ту же ссылку, пока до
+     * конца срока больше двух суток, иначе выпускает новую — кэшировать в боте
+     * не нужно. 404 (не активна / неизвестна) — не ошибка, а «ссылки нет».
+     */
+    async getGuideLink(employeePublicId: string): Promise<{ url: string; expiresAt: string } | null> {
+        try {
+            const body = await this.request(
+                "/guide/links",
+                { method: "POST", body: JSON.stringify({ employeePublicId }) },
+                10_000,
+            );
+            return guideLinkSchema.parse(body);
+        } catch (error) {
+            if (error instanceof AwsBusinessApiError && error.status === 404) return null;
+            throw error;
+        }
     }
 
     /** Очередь команд рекрутёра: старые вперёд, с Telegram-идентичностью кандидата. */

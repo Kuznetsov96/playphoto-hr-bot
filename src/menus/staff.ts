@@ -138,6 +138,47 @@ async function staffHubFingerprint(ctx: MyContext): Promise<string> {
     return `${prefix}:${preferencesVisible}:${hasShiftToday ? "shift" : "no-shift"}`;
 }
 
+const GUIDE_HOSTNAME = "guide.playphoto.com.ua";
+
+/** Кнопка з чужим хостом не має потрапити в клавіатуру, навіть якщо API помилиться. */
+function isTrustedGuideUrl(raw: string): boolean {
+    if (raw.length > 2048) return false;
+    try {
+        const url = new URL(raw);
+        return url.protocol === "https:" && url.hostname === GUIDE_HOSTNAME;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Особиста ланка гіда фотографа. Збій гіда не повинен ламати «Базу знань»:
+ * без гіда лишається кнопка каналу. Саму ланку (особистий секрет) у лог не пишемо.
+ */
+async function fetchGuideUrl(telegramId: number): Promise<string | null> {
+    try {
+        const { userRepository } = await import("../repositories/user-repository.js");
+        const user = await userRepository.findWithStaffProfileByTelegramId(BigInt(telegramId));
+        const employeePublicId = user?.staffProfile?.awsEmployeePublicId;
+        if (!user?.staffProfile?.isActive || !employeePublicId) return null;
+        const { awsBusinessClient } = await import("../services/aws-business-client.js");
+        const guide = await awsBusinessClient.getGuideLink(employeePublicId);
+        if (!guide) return null;
+        if (!isTrustedGuideUrl(guide.url)) {
+            logger.warn("Guide link rejected: unexpected shape or host; knowledge base shown without it");
+            return null;
+        }
+        return guide.url;
+    } catch (error) {
+        const status = (error as { status?: unknown } | null)?.status;
+        logger.warn(
+            { status: typeof status === "number" ? status : undefined, errorName: (error as Error | null)?.name },
+            "Guide link unavailable; knowledge base shown without it",
+        );
+        return null;
+    }
+}
+
 staffHubMenu.dynamic(async (ctx, range) => {
     const now = new Date();
     const kyivNow = new Date(now.toLocaleString("en-US", { timeZone: "Europe/Kyiv" }));
@@ -202,9 +243,12 @@ staffHubMenu.dynamic(async (ctx, range) => {
      */
     range.text(STAFF_TEXTS["channel-btn-get-link"], async (ctx) => {
         const { accessService } = await import("../services/access-service.js");
-        const link = await accessService.createInviteLink(BigInt(ctx.from.id));
+        const [link, guideUrl] = await Promise.all([
+            accessService.createInviteLink(BigInt(ctx.from.id)),
+            fetchGuideUrl(ctx.from.id),
+        ]);
 
-        if (!link) {
+        if (!link && !guideUrl) {
             await ctx.answerCallbackQuery({
                 text: STAFF_TEXTS["channel-invite-denied"],
                 show_alert: true,
@@ -212,12 +256,29 @@ staffHubMenu.dynamic(async (ctx, range) => {
             return;
         }
 
+        const channelButton = { text: STAFF_TEXTS["channel-btn-join"], url: link ?? "" };
+        const guideButton = { text: STAFF_TEXTS["guide-btn-open"], url: guideUrl ?? "" };
+        const buttons = [...(link ? [channelButton] : []), ...(guideUrl ? [guideButton] : [])];
+        const text = !guideUrl
+            ? STAFF_TEXTS["channel-invite-link"]
+            : link
+                ? `${STAFF_TEXTS["channel-invite-link"]}\n\n${STAFF_TEXTS["guide-link-note"]}`
+                : STAFF_TEXTS["guide-link-note"];
+
         await ctx.answerCallbackQuery();
-        await ctx.reply(STAFF_TEXTS["channel-invite-link"], {
-            reply_markup: {
-                inline_keyboard: [[{ text: STAFF_TEXTS["channel-btn-join"], url: link }]],
-            },
-        });
+        try {
+            await ctx.reply(text, { reply_markup: { inline_keyboard: [buttons] } });
+        } catch (error) {
+            // Telegram відхилив клавіатуру (напр. 400 на ланку гіда): канал не губимо.
+            if (!guideUrl || !link) throw error;
+            logger.warn(
+                { errorCode: (error as { error_code?: unknown } | null)?.error_code },
+                "Knowledge base reply rejected with guide button; retrying with channel only",
+            );
+            await ctx.reply(STAFF_TEXTS["channel-invite-link"], {
+                reply_markup: { inline_keyboard: [[channelButton]] },
+            });
+        }
     }).row();
 
     // 3. Support / Care Service
