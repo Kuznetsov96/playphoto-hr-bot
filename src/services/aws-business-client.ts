@@ -383,6 +383,54 @@ const parcelsSchema = z.object({
 });
 export type AwsParcels = z.infer<typeof parcelsSchema>;
 
+/** Живий стан точки фотографа для AI-чернетки підтримки (вебапп GET /support/live-state). Невідомі поля відкидаються. */
+const supportLiveStateSchema = z.object({
+    generatedAt: z.string(),
+    location: z.object({ publicId: z.string(), name: z.string(), city: z.string() }).nullable(),
+    notOnShiftToday: z.boolean(),
+    today: z.object({
+        shiftStartsAt: z.string().nullable(),
+        shiftEndsAt: z.string().nullable(),
+        tillShiftOpen: z.boolean(),
+        tillShiftOpenedAt: z.string().nullable(),
+        colleaguesOnShift: z.number(),
+    }),
+    devices: z.array(
+        z.object({
+            kind: z.enum(["LAPTOP", "STATION", "PHOTO_WINDOW"]),
+            online: z.boolean(),
+            minutesSinceHeartbeat: z.number().nullable(),
+            agentVersion: z.string().nullable(),
+            photoWindowVersion: z.string().nullable(),
+            usbRead: z.enum(["ACTIVE", "PAUSED", "OFF"]).nullable(),
+            photoWindowUpdateState: z.string().nullable(),
+        }),
+    ),
+    issues: z.array(z.object({ code: z.string(), since: z.string(), detail: z.string().nullable() })),
+    printer: z
+        .object({
+            model: z.string(),
+            boxPercent: z.number().nullable(),
+            platenPercent: z.number().nullable(),
+            state: z.enum(["now", "soon", "ok"]).nullable(),
+            failedJobsToday: z.number(),
+            notReady: z.boolean(),
+        })
+        .nullable(),
+    till: z.object({ pendingSales: z.number(), oldestPendingAt: z.string().nullable() }),
+    deliveries: z.object({ stuckUploading: z.number(), returned: z.number() }),
+    parcels: z.object({ inTransit: z.number(), arrivedAwaitingReceipt: z.number() }),
+    replacement: z.array(z.object({ status: z.string(), shiftDate: z.string() })),
+    deviceLogin: z.object({
+        lastSuccessAt: z.string().nullable(),
+        failuresLastHour: z.number(),
+        lastFailureReason: z
+            .enum(["ALREADY_USED", "EXPIRED", "DEVICE_INACTIVE", "KEY_EXPIRED", "LOCATION_INACTIVE"])
+            .nullable(),
+    }),
+});
+export type SupportLiveState = z.infer<typeof supportLiveStateSchema>;
+
 /**
  * Mirrors the backend's exported `ScheduleNotificationShiftSnapshot`.
  *
@@ -1525,6 +1573,21 @@ export class AwsBusinessClient {
             options.timeoutMs,
         );
         return botMoneySchema.parse(value);
+    }
+
+    /** Живий стан точки для AI-підтримки. 404 BOT_SUPPORT_EMPLOYEE_NOT_FOUND, 403 BOT_SUPPORT_IDENTITY_MISMATCH (і для деактивованого). */
+    async supportLiveState(
+        employeePublicId: string,
+        telegramId: number,
+        options: { timeoutMs?: number } = {}
+    ): Promise<SupportLiveState> {
+        const query = new URLSearchParams({ employeePublicId, telegramId: String(telegramId) });
+        const value = await this.request(
+            `/support/live-state?${query.toString()}`,
+            { method: "GET" },
+            options.timeoutMs,
+        );
+        return supportLiveStateSchema.parse(value);
     }
 
     async parcels(options: { timeoutMs?: number } = {}): Promise<AwsParcels> {
