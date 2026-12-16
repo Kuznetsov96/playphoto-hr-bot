@@ -18,7 +18,7 @@ const TOPIC_CHAT = -1001234;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-function setup(opts: { lastStaffAt?: Date | null; status?: string; isAutopilotNow?: () => Promise<boolean> } = {}) {
+function setup(opts: { lastStaffAt?: Date | null; status?: string; queued?: () => Promise<"COPILOT" | "AUTOPILOT" | null> } = {}) {
     let now = new Date("2026-10-08T12:00:00Z");
     const thread: Any = {
         id: "t1", userId: "u1", chatId: BigInt(TOPIC_CHAT), topicId: 77, status: opts.status ?? "ANSWERED",
@@ -55,8 +55,8 @@ function setup(opts: { lastStaffAt?: Date | null; status?: string; isAutopilotNo
         albums: new AlbumBuffer(),
         now: () => now,
         albumDelayMs: 0,
-        ...(opts.isAutopilotNow ? {
-            supportAi: { onStaffQuestion: vi.fn(async () => undefined), onHumanReply: vi.fn(), onStaffEdited: vi.fn(), isAutopilotNow: vi.fn(opts.isAutopilotNow) },
+        ...(opts.queued ? {
+            supportAi: { onStaffQuestion: vi.fn(opts.queued), onHumanReply: vi.fn(), onStaffEdited: vi.fn() },
         } : {}),
     } as Any);
     return { service, api, thread, links, repo, threads, timeline, setNow: (d: Date) => { now = d; } };
@@ -369,17 +369,32 @@ describe("помічник: тригер на питання фотографи�
 });
 
 describe("6 год підтвердження і автопілот помічника", () => {
-    const run = (isAutopilotNow: () => Promise<boolean>) => {
-        const { service, api } = setup({ isAutopilotNow });
+    const run = (queued: () => Promise<"COPILOT" | "AUTOPILOT" | null>) => {
+        const { service, api } = setup({ queued });
         return service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(11, "Принтер не друкує"), contexts: [] }).then(() => api);
     };
 
-    it("6 h ack suppressed on autopilot days", async () => {
-        expect((await run(async () => true)).sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "ACK");
-        expect((await run(async () => false)).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    it("6 h ack suppressed only when a job was queued in AUTOPILOT mode", async () => {
+        expect((await run(async () => "AUTOPILOT")).sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+        expect((await run(async () => "COPILOT")).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
     });
 
-    it("налаштування не прочитались — підтвердження краще за тишу", async () => {
-        expect((await run(async () => { throw new Error("db down"); })).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    it("no job queued (inactive person, no staff profile, hourly cap, flag off) — ack as before", async () => {
+        expect((await run(async () => null)).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    });
+
+    it("Redis or settings error while queueing — ack is better than silence", async () => {
+        expect((await run(async () => { throw new Error("redis down"); })).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    });
+
+    it("queueing that hangs does not hold the ack forever", async () => {
+        vi.useFakeTimers();
+        try {
+            const pending = run(() => new Promise(() => undefined));
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect((await pending).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

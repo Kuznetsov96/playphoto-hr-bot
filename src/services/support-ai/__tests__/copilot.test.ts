@@ -155,6 +155,23 @@ describe("showCopilotDraft", () => {
         expect(d.attachMessage).not.toHaveBeenCalled();
     });
 
+    it("recording the message id throws after the post → row FAILED, posted message collapsed without buttons", async () => {
+        const d = deps({ attachMessage: vi.fn(async () => { throw new Error("db down"); }) });
+        await expect(showCopilotDraft(row, result(), thread, d)).resolves.toBeUndefined();
+        expect(d.markFailed).toHaveBeenCalledWith(DRAFT_ID, new Date("2026-12-16T10:00:00Z"));
+        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft failed", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+    });
+
+    it("…and marking FAILED or collapsing failing too is swallowed", async () => {
+        const d = deps({
+            attachMessage: vi.fn(async () => { throw new Error("db down"); }),
+            markFailed: vi.fn(async () => { throw new Error("db still down"); }),
+        });
+        d.api.editMessageText.mockRejectedValueOnce(new Error("Too Many Requests"));
+        await expect(showCopilotDraft(row, result(), thread, d)).resolves.toBeUndefined();
+        expect(d.api.editMessageText).toHaveBeenCalledTimes(1);
+    });
+
     it("hint-only draft is still posted (no buttons)", async () => {
         const d = deps();
         await showCopilotDraft(row, result({ reply: null }), thread, d);

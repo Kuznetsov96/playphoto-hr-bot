@@ -98,7 +98,15 @@ describe("support ai admin button", () => {
 
     it("weekday toggle persists", async () => {
         await press("sai:a:wd:0", 111);
-        expect((await loadSettings()).autopilotWeekdays).toEqual([0, 5, 6]);
+        expect((await loadSettings()).autopilotWeekdays).toEqual([0]);
+    });
+
+    it("no autopilot days by default — the screen says Copilot every day", async () => {
+        const { text, reply_markup } = await renderSupportAiScreen(new Date("2026-12-18T10:00:00Z"));
+        expect(text).toContain("Autopilot days: none — Copilot every day");
+        expect(text).toContain("Mode now: COPILOT");
+        const days = reply_markup.inline_keyboard.flat().filter((b: any) => String(b.callback_data).startsWith("sai:a:wd:"));
+        expect(days.map((b: any) => b.text).every((t: string) => t.startsWith("▫️"))).toBe(true);
     });
 
     it("stats count outcomes for 7 days", async () => {

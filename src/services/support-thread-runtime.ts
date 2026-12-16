@@ -77,10 +77,6 @@ function supportAiHooks(): SupportAiHooks {
         onStaffQuestion: async (threadId, topicMessageIds, at) => (await scheduler()).onStaffQuestion(threadId, topicMessageIds, at),
         onHumanReply: async (threadId, text) => (await scheduler()).onHumanReply(threadId, text),
         onStaffEdited: async threadId => (await scheduler()).onStaffEdited(threadId),
-        async isAutopilotNow(at) {
-            const { loadSettings, resolveMode } = await import("./support-ai/settings.js");
-            return resolveMode(at, await loadSettings()) === "AUTOPILOT";
-        },
     };
 }
 

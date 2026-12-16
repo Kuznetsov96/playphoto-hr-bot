@@ -7,7 +7,7 @@ vi.mock("../../../repositories/support-thread-repository.js", () => ({ supportTh
 vi.mock("../../support-thread-runtime.js", () => ({ threadPeople: {} }));
 vi.mock("../../aws-business-client.js", () => ({ awsBusinessClient: {} }));
 
-const { processSupportAiJob, STALE_MS, VOICE_HINT } = await import("../worker.js");
+const { processSupportAiJob, STALE_MS, MAX_AGE_MS, VOICE_HINT } = await import("../worker.js");
 const { ThreadNotFound } = await import("../context.js");
 const { DEFAULT_SETTINGS } = await import("../settings.js");
 type WorkerDeps = import("../worker.js").WorkerDeps;
@@ -18,7 +18,7 @@ type Any = any;
 
 const NOW = new Date("2026-12-16T12:00:30Z"); // середа: за розкладом — Copilot
 const TRIGGERED = new Date("2026-12-16T12:00:05Z");
-const job = (over: Partial<{ triggeredAt: string; topicMessageIds: number[] }> = {}) => ({
+const job = (over: Partial<{ triggeredAt: string; topicMessageIds: number[]; mode: "COPILOT" | "AUTOPILOT" }> = {}) => ({
     threadId: "t1",
     triggeredAt: TRIGGERED.toISOString(),
     topicMessageIds: [101, 102],
@@ -242,6 +242,52 @@ describe("stale job >2 min goes to hold in autopilot and is dropped in copilot",
         const { deps } = setup();
         await processSupportAiJob(job({ triggeredAt: new Date(NOW.getTime() - STALE_MS).toISOString() }), deps);
         expect(deps.draft).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("mode fixed when the job was queued", () => {
+    it("queued on an autopilot day, runs on a copilot day — still Autopilot (hold or auto-reply, never silence)", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job({ mode: "AUTOPILOT" }), deps);
+        expect(rows[0].mode).toBe("AUTOPILOT");
+        expect(deps.buildContext).toHaveBeenCalledWith("t1", "AUTOPILOT", deps.api, NOW);
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], { ...result, flagged: [] }, expect.objectContaining({ id: "t1" }), "drafted");
+        expect(deps.loadSettings).not.toHaveBeenCalled();
+    });
+
+    it("queued as Copilot — Copilot even if autopilot was switched on since", async () => {
+        const { deps, rows } = setup({ settings: autopilotToday });
+        await processSupportAiJob(job({ mode: "COPILOT" }), deps);
+        expect(rows[0].mode).toBe("COPILOT");
+        expect(deps.onCopilot).toHaveBeenCalledTimes(1);
+    });
+
+    it("stale autopilot job after midnight still holds", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job({ mode: "AUTOPILOT", triggeredAt: new Date(NOW.getTime() - STALE_MS - 1_000).toISOString() }), deps);
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "stale");
+    });
+});
+
+describe("message older than 60 min (worker was down, queue backlog)", () => {
+    const old = { triggeredAt: new Date(NOW.getTime() - MAX_AGE_MS - 1_000).toISOString() };
+
+    it("dropped as OUTDATED in both modes: no model, no hold, nothing shown", async () => {
+        expect(MAX_AGE_MS).toBe(60 * 60_000);
+        for (const mode of ["AUTOPILOT", "COPILOT"] as const) {
+            const { deps, rows } = setup();
+            await processSupportAiJob(job({ ...old, mode }), deps);
+            expect(deps.draft).not.toHaveBeenCalled();
+            expect(rows).toEqual([expect.objectContaining({ mode, outcome: "OUTDATED", model: "none", resolvedAt: NOW })]);
+            expect(deps.onAutopilot).not.toHaveBeenCalled();
+            expect(deps.onCopilot).not.toHaveBeenCalled();
+        }
+    });
+
+    it("exactly 60 min old is still a stale hold, not dropped", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job({ mode: "AUTOPILOT", triggeredAt: new Date(NOW.getTime() - MAX_AGE_MS).toISOString() }), deps);
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "stale");
     });
 });
 

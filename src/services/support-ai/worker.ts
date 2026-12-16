@@ -23,6 +23,11 @@ import { DEFAULT_SETTINGS, loadSettings, resolveMode, type SupportAiSettings } f
 
 /** Job старша за це від останнього IN: Autopilot — утримання без моделі, Copilot — відкинути. */
 export const STALE_MS = 2 * 60_000;
+/**
+ * Повідомлення старше за годину (worker лежав, черга після вмикання прапорця): job
+ * відкидається як OUTDATED у будь-якому режимі — утримання через годину тиші вже не до речі.
+ */
+export const MAX_AGE_MS = 60 * 60_000;
 /** Контекст і модель разом, від початку job. */
 export const BUDGET_MS = 30_000;
 export { VOICE_HINT };
@@ -83,7 +88,9 @@ export function defaultWorkerDeps(api: Api): WorkerDeps {
         buildContext: (threadId, mode, contextApi, now) => buildContext(threadId, mode, contextApi, now),
         draft: async (ctx, signal) => draft(ctx, { client: supportAiClient(), model: SUPPORT_AI.model, knowledge: await loadKnowledge(), signal }),
         teamNames: loadTeamNames,
-        reschedule: (threadId, topicMessageIds, at) => onStaffQuestion(threadId, topicMessageIds, at),
+        reschedule: async (threadId, topicMessageIds, at) => {
+            await onStaffQuestion(threadId, topicMessageIds, at);
+        },
         noteMassEvent: async (type, threadId, city, now) => noteMassEvent(type, threadId, city, now, await defaultMassEventDeps(api)),
         onCopilot: (row, result, thread) => showCopilotDraft(row, result, thread, defaultCopilotDeps(api, (id, next) => claimPending(id, next))),
         async onAutopilot(row, result, thread, reason) {
@@ -149,11 +156,11 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
     const { threadId, topicMessageIds } = job;
     const now = deps.now();
     const triggeredAt = new Date(job.triggeredAt);
-    const settings = await deps.loadSettings().catch(error => {
+    // Режим — з моменту повідомлення (scheduler); job без нього — режим зараз.
+    const mode = job.mode ?? resolveMode(now, await deps.loadSettings().catch(error => {
         logger.warn({ err: error, threadId }, "Support AI settings unreadable; using defaults");
         return DEFAULT_SETTINGS;
-    });
-    const mode = resolveMode(now, settings);
+    }));
 
     const thread = await deps.findThread(threadId);
     if (!thread || thread.status === "ARCHIVED") return;
@@ -173,6 +180,12 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
     }
 
     const base = { threadId, mode, triggerTopicMessageIds: topicMessageIds };
+
+    if (now.getTime() - triggeredAt.getTime() > MAX_AGE_MS) {
+        logger.warn({ threadId, triggeredAt: job.triggeredAt, mode }, "Support AI job older than an hour; dropped as outdated");
+        await deps.createDraft({ ...base, outcome: "OUTDATED", model: NO_MODEL, resolvedAt: now });
+        return;
+    }
 
     if (now.getTime() - triggeredAt.getTime() > STALE_MS) {
         if (mode === "COPILOT") {

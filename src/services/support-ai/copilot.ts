@@ -148,7 +148,21 @@ export async function showCopilotDraft(
         return;
     }
 
-    if (await deps.attachMessage(row.id, topicMessageId)) return;
+    let attached: boolean;
+    try {
+        attached = await deps.attachMessage(row.id, topicMessageId);
+    } catch (error) {
+        // Повідомлення в темі є, а рядок без його номера: Send не спрацює, згортання не знайде.
+        // Рядок — FAILED, кнопки прибираємо самі.
+        logger.error({ err: error, draftId: row.id, threadId: row.threadId }, "Support AI draft posted but its message id was not recorded");
+        await deps.markFailed(row.id, deps.now()).catch(markError => {
+            logger.error({ err: markError, draftId: row.id }, "Support AI draft could not be marked failed");
+        });
+        // collapseMessage сам ковтає й журналює помилки Telegram.
+        await collapseMessage(deps.api, Number(thread.chatId), topicMessageId, ADMIN_TEXTS["support-ai-collapsed-failed"]);
+        return;
+    }
+    if (attached) return;
     // Людина відповіла чи фотографиня дописала між claim і записом номера: закривач
     // повідомлення ще не бачив — згортаємо самі.
     const outcome = await deps.outcomeOf(row.id);

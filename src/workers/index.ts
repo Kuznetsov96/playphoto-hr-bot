@@ -1,5 +1,5 @@
 import { Worker } from 'bullmq';
-import { QUEUES, defaultQueue } from '../core/queue.js';
+import { QUEUES, defaultQueue, supportAiQueue } from '../core/queue.js';
 import { redis } from '../core/redis.js';
 import logger from '../core/logger.js';
 import { broadcastService } from '../services/broadcast.js';
@@ -13,6 +13,20 @@ import { SUPPORT_AI } from "../config.js";
 
 /** Bedrock дає 10 запитів/хв на модель: черга тримає 8, із запасом. */
 export const SUPPORT_AI_LIMITER = { max: 8, duration: 60_000 } as const;
+/** Дві теми одночасно: одна повільна модель (до 30 с) не тримає решту. Ліміт вище — спільний. */
+export const SUPPORT_AI_CONCURRENCY = 2;
+
+/**
+ * Прапорець вимкнено: черга помічника спорожняється, щоб після вмикання не прийшли
+ * відповіді на старі повідомлення. Збій лише журналюється — старт бота не зупиняється.
+ */
+export async function clearSupportAiQueue(queue: Pick<typeof supportAiQueue, 'obliterate'> = supportAiQueue): Promise<void> {
+    try {
+        await queue.obliterate({ force: true });
+    } catch (err) {
+        logger.error({ err }, 'support-ai queue could not be cleared');
+    }
+}
 
 const connection = redis;
 
@@ -116,7 +130,9 @@ export const startWorkers = () => {
         workers.push(new Worker(QUEUES.SUPPORT_AI, async job => {
             const { processSupportAiJob, defaultWorkerDeps } = await import('../services/support-ai/worker.js');
             await processSupportAiJob(job.data, defaultWorkerDeps(supportAiBot.api));
-        }, { connection, limiter: SUPPORT_AI_LIMITER }));
+        }, { connection, limiter: SUPPORT_AI_LIMITER, concurrency: SUPPORT_AI_CONCURRENCY }));
+    } else {
+        void clearSupportAiQueue();
     }
 
     workers.forEach(worker => {

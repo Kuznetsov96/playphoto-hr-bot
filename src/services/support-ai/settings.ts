@@ -36,8 +36,12 @@ export const ALL_CATEGORIES: readonly SupportAiCategory[] = [
   "digital_photos", "resignation_terms", "complaint_conflict", "other",
 ];
 
+/**
+ * Перший випуск — лише Copilot: днів автопілота немає. Пт (5) і сб (6) власник відмічає
+ * сам у «Support AI» після 2–3 тижнів щотижневих звітів (docs/support-ai-release.md).
+ */
 export const DEFAULT_SETTINGS: SupportAiSettings = {
-  autopilotWeekdays: [5, 6],
+  autopilotWeekdays: [],
   autopilotToday: null,
   allowedCategories: ["camera", "printer", "card_reader_import", "digital_photos", "materials_parcels", "late_absent_sick"],
   onCallTelegramId: ADMIN_IDS[0] ?? null,

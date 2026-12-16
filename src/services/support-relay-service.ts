@@ -90,12 +90,17 @@ export type DraftDelivery =
     | { kind: "failed"; text: string };
 
 export type SupportAiHooks = {
-    onStaffQuestion(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
+    /**
+     * Режим поставленої job; null — нічого не поставлено. Лише "AUTOPILOT" знімає
+     * 6-годинне «Передали в підтримку»: його замінює утримання чи автовідповідь помічника.
+     */
+    onStaffQuestion(threadId: string, topicMessageIds: number[], at: Date): Promise<"COPILOT" | "AUTOPILOT" | null>;
     onHumanReply(threadId: string, text: string | null): Promise<void>;
     onStaffEdited(threadId: string): Promise<void>;
-    /** Зараз дні автопілота: 6-годинне «Передали в підтримку» замінює утримання помічника. */
-    isAutopilotNow?(at: Date): Promise<boolean>;
 };
+
+/** Скільки підтвердження чекає на постановку job помічника; далі — підтвердження як без нього. */
+export const SUPPORT_AI_QUEUE_WAIT_MS = 3_000;
 
 /** Від імені групи Telegram підставляє цей службовий акаунт. */
 const ANONYMOUS_ADMIN_ID = 1087968824;
@@ -830,7 +835,9 @@ export class SupportRelayService {
             lastAckMessageId: acked ? message.message_id : null,
         });
         const quiet = !quietSince || now.getTime() - quietSince.getTime() >= ACK_QUIET_MS;
-        if (quiet && !isAck && !(await this.autopilotNow(now))) {
+        // Альбом — один тригер: сюди він приходить уже зібраним.
+        const queued = isAck ? null : await this.queueSupportAi(thread.id, topicMessageIds, now);
+        if (quiet && !isAck && queued !== "AUTOPILOT") {
             await api.sendMessage(chatId, STAFF_TEXTS["support-thread-ack"]).catch(error => {
                 logger.warn({ err: error, userId }, "Support acknowledgement could not be sent");
             });
@@ -838,18 +845,33 @@ export class SupportRelayService {
         await this.deps.timeline(userId, "USER", messagePreview(message), { threadId: thread.id }).catch(error => {
             logger.warn({ err: error, userId }, "Support timeline event failed");
         });
-        // Альбом — один тригер: сюди він приходить уже зібраним.
-        if (!isAck) this.notifySupportAi(thread.id, ai => ai.onStaffQuestion(thread.id, topicMessageIds, now));
     }
 
-    /** Збій читання налаштувань — як Copilot: підтвердження краще за тишу. */
-    private async autopilotNow(at: Date): Promise<boolean> {
-        const check = this.deps.supportAi?.isAutopilotNow;
-        if (!check) return false;
-        return check(at).catch(error => {
-            logger.warn({ err: error }, "Support AI mode could not be resolved; acknowledgement kept");
-            return false;
+    /**
+     * Job помічника на питання. Збій чи повільний Redis — null: підтвердження краще за тишу,
+     * пересилання вже відбулось. Job, поставлена після тайм-ауту, однаково спрацює.
+     */
+    private async queueSupportAi(threadId: string, topicMessageIds: number[], at: Date): Promise<"COPILOT" | "AUTOPILOT" | null> {
+        const ai = this.deps.supportAi;
+        if (!ai) return null;
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<null>(resolve => {
+            timer = setTimeout(() => {
+                logger.warn({ threadId }, "Support AI job queueing is slow; acknowledgement kept");
+                resolve(null);
+            }, SUPPORT_AI_QUEUE_WAIT_MS);
         });
+        const queued = Promise.resolve()
+            .then(() => ai.onStaffQuestion(threadId, topicMessageIds, at))
+            .catch(error => {
+                logger.warn({ err: error, threadId }, "Support AI hook failed");
+                return null;
+            });
+        try {
+            return await Promise.race([queued, timeout]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** Без await: пересилання не чекає Redis і не падає разом із помічником. */

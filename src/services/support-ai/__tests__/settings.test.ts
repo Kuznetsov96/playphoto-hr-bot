@@ -18,17 +18,26 @@ const FRIDAY_0005_KYIV = new Date("2026-12-17T22:05:00Z");
 const THURSDAY_2359_KYIV = new Date("2026-12-17T21:59:00Z");
 const SATURDAY_NOON_KYIV = new Date("2026-12-19T10:00:00Z");
 
+// Після 2–3 тижнів Copilot власник сам відмічає пт і сб.
+const FRI_SAT = { ...DEFAULT_SETTINGS, autopilotWeekdays: [5, 6] };
+
 describe("resolveMode", () => {
-  it("Friday 00:05 Kyiv is AUTOPILOT", () => {
-    expect(resolveMode(FRIDAY_0005_KYIV, DEFAULT_SETTINGS)).toBe("AUTOPILOT");
+  it("defaults: no autopilot days — Friday and Saturday are COPILOT", () => {
+    expect(DEFAULT_SETTINGS.autopilotWeekdays).toEqual([]);
+    expect(resolveMode(FRIDAY_0005_KYIV, DEFAULT_SETTINGS)).toBe("COPILOT");
+    expect(resolveMode(SATURDAY_NOON_KYIV, DEFAULT_SETTINGS)).toBe("COPILOT");
   });
 
-  it("Thursday 23:59 Kyiv is COPILOT", () => {
-    expect(resolveMode(THURSDAY_2359_KYIV, DEFAULT_SETTINGS)).toBe("COPILOT");
+  it("Fri+Sat ticked: Friday 00:05 Kyiv is AUTOPILOT", () => {
+    expect(resolveMode(FRIDAY_0005_KYIV, FRI_SAT)).toBe("AUTOPILOT");
+  });
+
+  it("Fri+Sat ticked: Thursday 23:59 Kyiv is COPILOT", () => {
+    expect(resolveMode(THURSDAY_2359_KYIV, FRI_SAT)).toBe("COPILOT");
   });
 
   it("override off for today on Saturday gives COPILOT", () => {
-    const s = { ...DEFAULT_SETTINGS, autopilotToday: { day: "2026-12-19", on: false } };
+    const s = { ...FRI_SAT, autopilotToday: { day: "2026-12-19", on: false } };
     expect(resolveMode(SATURDAY_NOON_KYIV, s)).toBe("COPILOT");
   });
 
@@ -38,7 +47,7 @@ describe("resolveMode", () => {
   });
 
   it("override from yesterday is ignored", () => {
-    const s = { ...DEFAULT_SETTINGS, autopilotToday: { day: "2026-12-18", on: false } };
+    const s = { ...FRI_SAT, autopilotToday: { day: "2026-12-18", on: false } };
     expect(resolveMode(SATURDAY_NOON_KYIV, s)).toBe("AUTOPILOT");
   });
 });

@@ -17,7 +17,7 @@ const HOUR_MS = 3_600_000;
 type OpenDraft = import("../scheduler.js").OpenDraft;
 const shownDraft = (over: Partial<OpenDraft> = {}): OpenDraft => ({ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101], outcome: "SHOWN", ...over });
 
-function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null } = {}) {
+function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null; mode?: "COPILOT" | "AUTOPILOT" } = {}) {
     const queue = {
         add: vi.fn(async () => undefined),
         getDeduplicationJobId: vi.fn(async () => opts.pendingJobId ?? null),
@@ -36,8 +36,9 @@ function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent
         recordHeldReply: vi.fn(async () => true),
     };
     const collapse = vi.fn(async () => undefined);
-    const deps: Partial<SchedulerDeps> = { enabled: () => opts.enabled ?? true, now: () => NOW, queue, threads, drafts, collapse };
-    return { deps, queue, threads, drafts, collapse };
+    const mode = vi.fn(async (_at: Date): Promise<"COPILOT" | "AUTOPILOT"> => opts.mode ?? "COPILOT");
+    const deps: Partial<SchedulerDeps> = { enabled: () => opts.enabled ?? true, now: () => NOW, queue, threads, drafts, collapse, mode };
+    return { deps, queue, threads, drafts, collapse, mode };
 }
 
 beforeEach(() => vi.clearAllMocks());
@@ -74,7 +75,7 @@ describe("one job per burst incl. album", () => {
         expect(delayed).toHaveLength(1);
         const job = delayed[0]!;
         expect(job.name).toBe(SUPPORT_AI_JOB);
-        expect(job.data).toEqual({ threadId: "t1", triggeredAt: "2026-12-16T12:00:09.000Z", topicMessageIds: [101, 102, 103, 104, 105] });
+        expect(job.data).toEqual({ threadId: "t1", triggeredAt: "2026-12-16T12:00:09.000Z", topicMessageIds: [101, 102, 103, 104, 105], mode: "COPILOT" });
         expect(job.opts.delay).toBe(DEBOUNCE_MS);
         // Таймер від останнього повідомлення, а не від першого.
         expect(job.timestamp).toBeGreaterThanOrEqual(beforeLast);
@@ -95,7 +96,7 @@ describe("one job per burst incl. album", () => {
         expect(await forThread("waiting")).toHaveLength(0);
         const delayed = await forThread("delayed");
         expect(delayed).toHaveLength(1);
-        expect(delayed[0]!.data).toEqual({ threadId: "t3", triggeredAt: "2026-12-16T12:00:30.000Z", topicMessageIds: [301, 302] });
+        expect(delayed[0]!.data).toEqual({ threadId: "t3", triggeredAt: "2026-12-16T12:00:30.000Z", topicMessageIds: [301, 302], mode: "COPILOT" });
         await onHumanReply("t3", null, real);
     });
 
@@ -106,11 +107,52 @@ describe("one job per burst incl. album", () => {
         expect(threads).toEqual(["t1", "t2"]);
     });
 
+    it("mode is fixed at enqueue: a burst that started on an autopilot day stays AUTOPILOT after midnight", async () => {
+        const { deps, mode } = doubles();
+        const real = { ...deps, queue: queue as unknown as SchedulerDeps["queue"] };
+        mode.mockResolvedValueOnce("AUTOPILOT").mockResolvedValueOnce("COPILOT");
+        expect(await onStaffQuestion("t4", [401], new Date("2026-12-19T21:59:50Z"), real)).toBe("AUTOPILOT");
+        expect(await onStaffQuestion("t4", [402], new Date("2026-12-19T22:00:05Z"), real)).toBe("AUTOPILOT");
+        const job = (await queue.getDelayed()).find(j => j.data.threadId === "t4")!;
+        expect(job.data).toMatchObject({ topicMessageIds: [401, 402], mode: "AUTOPILOT" });
+        await onHumanReply("t4", null, real);
+    });
+
     it("a human reply removes the pending job", async () => {
         const { deps } = doubles();
         await onHumanReply("t2", "Зараз гляну", { ...deps, queue: queue as unknown as SchedulerDeps["queue"] });
         const threads = (await queue.getDelayed()).map(job => job.data.threadId);
         expect(threads).toEqual(["t1"]);
+    });
+});
+
+describe("what was queued (the 6 h ack depends on it)", () => {
+    it("returns the mode the job was queued in", async () => {
+        const auto = doubles({ mode: "AUTOPILOT" });
+        expect(await onStaffQuestion("t1", [101], NOW, auto.deps)).toBe("AUTOPILOT");
+        expect(auto.mode).toHaveBeenCalledWith(NOW);
+        expect(auto.queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT" }), expect.anything());
+        expect(await onStaffQuestion("t1", [101], NOW, doubles().deps)).toBe("COPILOT");
+    });
+
+    it("nothing queued — null: flag off, archived, inactive person, hourly cap", async () => {
+        for (const opts of [{ enabled: false }, { status: "ARCHIVED" }, { active: false }, { recent: 6 }]) {
+            const { deps, queue } = doubles({ ...opts, mode: "AUTOPILOT" });
+            expect(await onStaffQuestion("t1", [101], NOW, deps)).toBeNull();
+            expect(queue.add).not.toHaveBeenCalled();
+        }
+    });
+
+    it("settings unreadable — queued as COPILOT (the ack stays)", async () => {
+        const { deps, mode } = doubles();
+        mode.mockRejectedValueOnce(new Error("db down"));
+        expect(await onStaffQuestion("t1", [101], NOW, deps)).toBe("COPILOT");
+    });
+
+    it("queue error propagates (the relay falls back to the ack)", async () => {
+        const { deps, queue } = doubles({ mode: "AUTOPILOT" });
+        queue.add.mockRejectedValueOnce(new Error("redis down"));
+        await expect(onStaffQuestion("t1", [101], NOW, deps)).rejects.toThrow("redis down");
     });
 });
 
@@ -287,7 +329,7 @@ describe("photographer edited her message", () => {
         await onStaffEdited("t1", deps);
         expect(drafts.resolve).toHaveBeenCalledWith("d1", "SHOWN", { outcome: "OUTDATED", resolvedAt: NOW });
         expect(collapse).toHaveBeenCalledWith(shown, "OUTDATED");
-        expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, { threadId: "t1", triggeredAt: NOW.toISOString(), topicMessageIds: [101, 102] }, expect.objectContaining({ delay: DEBOUNCE_MS }));
+        expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, { threadId: "t1", triggeredAt: NOW.toISOString(), topicMessageIds: [101, 102], mode: "COPILOT" }, expect.objectContaining({ delay: DEBOUNCE_MS }));
     });
 
     it("no open draft — an edit of an old message does not start a draft", async () => {

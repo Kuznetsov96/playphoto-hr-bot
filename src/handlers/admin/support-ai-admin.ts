@@ -54,9 +54,8 @@ export async function renderSupportAiScreen(now = new Date()): Promise<{ text: s
     const lines: string[] = [`<b>${ADMIN_TEXTS["admin-sai-title"]}</b>`];
     if (!SUPPORT_AI.enabled) lines.push(ADMIN_TEXTS["admin-sai-off-flag"]);
     lines.push(ADMIN_TEXTS["admin-sai-mode"]({ mode: resolveMode(now, s) }));
-    lines.push(ADMIN_TEXTS["admin-sai-days"]({
-        days: WEEKDAY_ORDER.filter((d) => s.autopilotWeekdays.includes(d)).map((d) => WEEKDAY_NAMES[d]).join(", ") || "none",
-    }));
+    const days = WEEKDAY_ORDER.filter((d) => s.autopilotWeekdays.includes(d)).map((d) => WEEKDAY_NAMES[d]).join(", ");
+    lines.push(days ? ADMIN_TEXTS["admin-sai-days"]({ days }) : ADMIN_TEXTS["admin-sai-days-none"]);
     lines.push(ADMIN_TEXTS["admin-sai-today"]({ state: override === null ? "default" : override ? "on" : "off" }));
     lines.push(ADMIN_TEXTS["admin-sai-oncall"]({ who: onCallLabel(s.onCallTelegramId) }));
     const statLine = OUTCOMES.filter((o) => stats[o]).map((o) => `${o} ${stats[o]}`).join(", ") || "no drafts";

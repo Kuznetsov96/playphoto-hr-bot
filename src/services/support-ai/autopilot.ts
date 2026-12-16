@@ -23,6 +23,12 @@ export const REVERT_CALLBACK = "sai:r:";
 export const HUMAN_ACTIVE_MS = 30 * 60_000;
 /** Утримання фотографині — не частіше разу на 2 год на тему. */
 export const HOLD_COOLDOWN_MS = 7_200_000;
+/**
+ * Автовідповідь у темі за ці 12 год: наступне питання — вже «не допомогло». Друга
+ * автовідповідь не йде, а черговий отримує сповіщення, як обіцяє підпис
+ * «Якщо не допомогло — напиши, передамо черговому».
+ */
+export const FOLLOW_UP_WINDOW_MS = 12 * 3_600_000;
 
 export type AutopilotResult = DraftResult & { flagged: string[] };
 export type AutopilotReason = "drafted" | "stale" | "voice" | "failed";
@@ -48,7 +54,10 @@ export type AutopilotDeps = {
      * звичайного ще раз дозволене, а звичайне після термінового — ні. false — вже було.
      */
     acquireHold(threadId: string, urgent: boolean): Promise<boolean>;
+    /** Утримання не дійшло: термінове звільняє і свій, і звичайний ключ, який поставило. */
     releaseHold(threadId: string, urgent: boolean): Promise<void>;
+    /** У темі є AUTO_SENT, створена після `since`. */
+    hasRecentAutoReply(threadId: string, since: Date): Promise<boolean>;
     /** Номер повідомлення в темі для рядка; false — рядок уже не в `outcome`. */
     attachMessage(id: string, outcome: "AUTO_SENT" | "HELD", topicMessageId: number): Promise<boolean>;
     /** Автовідповідь не дійшла: AUTO_SENT → FAILED. */
@@ -91,7 +100,11 @@ export function defaultAutopilotDeps(api: Api, claim: AutopilotDeps["claimPendin
         },
         async releaseHold(threadId, urgent) {
             const { redis } = await import("../../core/redis.js");
-            await redis.del(urgent ? urgentHoldKey(threadId) : holdKey(threadId));
+            if (urgent) await redis.del(urgentHoldKey(threadId), holdKey(threadId));
+            else await redis.del(holdKey(threadId));
+        },
+        async hasRecentAutoReply(threadId, since) {
+            return (await prisma.supportAiDraft.count({ where: { threadId, outcome: "AUTO_SENT", createdAt: { gte: since } } })) > 0;
         },
         async attachMessage(id, outcome, topicMessageId) {
             const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome }, data: { topicMessageId } });
@@ -173,6 +186,16 @@ async function sendToPhotographer(api: Api, deps: AutopilotDeps, thread: Thread,
     return { staffChatId, messageId: sent.message_id };
 }
 
+/** Чи була автовідповідь у темі за 12 год; збій перевірки — як була: краще сповіщення, ніж друга автовідповідь. */
+async function isFollowUp(deps: AutopilotDeps, threadId: string, now: Date): Promise<boolean> {
+    try {
+        return await deps.hasRecentAutoReply(threadId, new Date(now.getTime() - FOLLOW_UP_WINDOW_MS));
+    } catch (error) {
+        logger.warn({ err: error, threadId }, "Support AI could not check for a recent auto-reply; treating as a follow-up");
+        return true;
+    }
+}
+
 function onCall(settings: SupportAiSettings): EscalationPerson | null {
     return settings.onCallTelegramId ? { telegramId: settings.onCallTelegramId, label: ADMIN_TEXTS["support-ai-oncall-label"] } : null;
 }
@@ -235,12 +258,18 @@ async function autoSend(api: Api, deps: AutopilotDeps, thread: Thread, draft: Dr
 async function sendHold(api: Api, deps: AutopilotDeps, thread: Thread, draft: DraftRow, urgent: boolean): Promise<boolean> {
     if (!(await deps.acquireHold(thread.id, urgent))) return false;
     const text = STAFF_TEXTS[urgent ? "support-ai-hold-urgent" : "support-ai-hold-normal"];
+    let delivered: { staffChatId: number; messageId: number } | null;
     try {
-        if (!(await sendToPhotographer(api, deps, thread, draft, text))) return false;
+        delivered = await sendToPhotographer(api, deps, thread, draft, text);
     } catch (error) {
         logger.warn({ err: error, threadId: thread.id }, "Support AI hold message could not reach the photographer");
-        // Не дійшло — наступне питання спробує ще раз.
-        await deps.releaseHold(thread.id, urgent).catch(() => undefined);
+        delivered = null;
+    }
+    if (!delivered) {
+        // Не дійшло (чи немає куди слати) — наступне питання спробує ще раз.
+        await deps.releaseHold(thread.id, urgent).catch(error => {
+            logger.warn({ err: error, threadId: thread.id }, "Support AI hold slot could not be released");
+        });
         return false;
     }
     await deps.timeline(thread.userId, text, { threadId: thread.id, ...BOT_META, draftId: draft.id }).catch(error => {
@@ -275,8 +304,9 @@ async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, 
 }
 
 /**
- * Порядок (spec «Autopilot: правила»): людина в розмові → як Copilot; дозволена тема з
- * упевненою відповіддю → автовідповідь; інакше утримання. Перед будь-яким надсиланням —
+ * Порядок (spec «Autopilot: правила»): людина в розмові → як Copilot; автовідповідь у темі
+ * за 12 год → термінове утримання і черговий; дозволена тема з упевненою відповіддю →
+ * автовідповідь; інакше утримання. Перед будь-яким надсиланням —
  * `claimPending`: false означає, що відповіла людина чи прийшло нове, — нічого не шлемо.
  * `r` null — без моделі: застаріла job, голосове чи збій (рядок уже FAILED).
  */
@@ -296,7 +326,8 @@ export async function applyAutopilot(
     if (reason === "failed") {
         // Рядок уже FAILED (worker): claim не потрібен; людина в розмові — тиша.
         if (humanActive) return "COPILOT";
-        await hold(api, deps, settings, fresh, draft, null, { urgent: false, page: false });
+        const followUp = await isFollowUp(deps, fresh.id, now);
+        await hold(api, deps, settings, fresh, draft, null, { urgent: followUp, page: followUp });
         return "FAILED";
     }
 
@@ -311,13 +342,20 @@ export async function applyAutopilot(
         return "COPILOT";
     }
 
+    const view = r ?? (reason === "voice" ? VOICE_VIEW : null);
+    if (await isFollowUp(deps, fresh.id, now)) {
+        // Після автовідповіді вона пише знову — значить, не допомогло: до чергового.
+        if (!(await deps.claimPending(draft.id, "HELD"))) return "CLOSED";
+        await hold(api, deps, settings, fresh, draft, view, { urgent: true, page: true });
+        return "HELD";
+    }
+
     if (r && canAutoSend(r, settings)) {
         if (!(await deps.claimPending(draft.id, "AUTO_SENT"))) return "CLOSED";
         return autoSend(api, deps, fresh, draft, r, now);
     }
 
     if (!(await deps.claimPending(draft.id, "HELD"))) return "CLOSED";
-    const view = r ?? (reason === "voice" ? VOICE_VIEW : null);
     const urgent = r?.urgency === "urgent";
     await hold(api, deps, settings, fresh, draft, view, { urgent, page: urgent || Boolean(r?.sensitive) || reason === "voice" });
     return "HELD";

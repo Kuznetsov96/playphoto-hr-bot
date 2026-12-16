@@ -5,8 +5,10 @@ vi.mock("../../../db/core.js", () => ({ default: {} }));
 vi.mock("../../../core/queue.js", () => ({ supportAiQueue: {} }));
 const createEvent = vi.fn(async () => undefined);
 vi.mock("../../../repositories/timeline-repository.js", () => ({ timelineRepository: { createEvent } }));
+const redisDel = vi.fn(async (..._keys: string[]) => 1);
+vi.mock("../../../core/redis.js", () => ({ redis: { del: redisDel, set: vi.fn() } }));
 
-const { applyAutopilot, defaultAutopilotDeps, revertAutoReply, HOLD_COOLDOWN_MS } = await import("../autopilot.js");
+const { applyAutopilot, defaultAutopilotDeps, revertAutoReply, HOLD_COOLDOWN_MS, FOLLOW_UP_WINDOW_MS } = await import("../autopilot.js");
 const { DEFAULT_SETTINGS } = await import("../settings.js");
 type AutopilotDeps = import("../autopilot.js").AutopilotDeps;
 
@@ -40,7 +42,7 @@ function result(over: Any = {}): Any {
 
 const draft = { id: DRAFT_ID, threadId: "t1", triggerTopicMessageIds: [501, 503] };
 
-function setup(opts: { thread?: Any; claim?: boolean } = {}) {
+function setup(opts: { thread?: Any; claim?: boolean; recentAutoReply?: boolean } = {}) {
     const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, status: "WAITING", escalatedToTelegramId: null, lastSupportAt: new Date("2026-12-17T15:00:00Z"), ...opts.thread };
     let messageId = 7000;
     const api: Any = { sendMessage: vi.fn(async () => ({ message_id: ++messageId })) };
@@ -66,7 +68,12 @@ function setup(opts: { thread?: Any; claim?: boolean } = {}) {
             if (urgent) holds.add(id);
             return true;
         }),
-        releaseHold: vi.fn(async (id: string, urgent: boolean) => { holds.delete(urgent ? `u:${id}` : id); }),
+        // Як справжній: термінове звільняє й звичайний ключ, який саме воно поставило.
+        releaseHold: vi.fn(async (id: string, urgent: boolean) => {
+            holds.delete(id);
+            if (urgent) holds.delete(`u:${id}`);
+        }),
+        hasRecentAutoReply: vi.fn(async () => opts.recentAutoReply ?? false),
         attachMessage: vi.fn(async () => true),
         markSendFailed: vi.fn(async () => undefined),
         page: vi.fn(async () => undefined),
@@ -210,6 +217,27 @@ describe("applyAutopilot", () => {
         expect(toTopic(api)[0][1]).not.toContain("⏸ Hold sent");
     });
 
+    it("hold with no Telegram chat for her frees the 2 h slot", async () => {
+        const { api, thread, deps } = setup();
+        (deps.getStaffChatId as Any).mockResolvedValueOnce(null);
+        await applyAutopilot(api, thread, result({ category: "money_salary" }), draft, NOW, "drafted", deps);
+        expect(deps.releaseHold).toHaveBeenCalledWith("t1", false);
+        expect(toPhotographer(api)).toHaveLength(0);
+        // Наступне питання — утримання вже дійде.
+        await applyAutopilot(api, thread, result({ category: "money_salary" }), { ...draft, id: "d2" }, NOW, "drafted", deps);
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_NORMAL]);
+    });
+
+    it("failed urgent hold frees the normal slot too: the next normal hold is sent", async () => {
+        const { api, thread, deps } = setup();
+        api.sendMessage.mockImplementationOnce(async () => { throw new Error("Forbidden: bot was blocked by the user"); });
+        await applyAutopilot(api, thread, result({ category: "money_salary", urgency: "urgent" }), draft, NOW, "drafted", deps);
+        expect(deps.releaseHold).toHaveBeenCalledWith("t1", true);
+        await applyAutopilot(api, thread, result({ category: "money_salary" }), { ...draft, id: "d2" }, NOW, "drafted", deps);
+        // Перша спроба (термінове) кинула помилку; звичайне після неї — надіслано.
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT, HOLD_NORMAL]);
+    });
+
     it("falls back to hold on model failure", async () => {
         const { api, thread, deps, claims } = setup();
         const outcome = await applyAutopilot(api, thread, null, draft, NOW, "failed", deps);
@@ -250,6 +278,59 @@ describe("applyAutopilot", () => {
         expect(deps.markSendFailed).toHaveBeenCalledWith(DRAFT_ID, NOW);
         expect(links).toEqual([]);
         expect(toTopic(api)[0][1]).toContain("🤖 Draft · printer");
+    });
+});
+
+describe("follow-up after an auto-reply («Якщо не допомогло — напиши, передамо черговому»)", () => {
+    it("an AUTO_SENT in this thread within 12 h: no second auto-reply — urgent hold and the on-call is paged", async () => {
+        const { api, thread, deps, claims } = setup({ recentAutoReply: true });
+        const outcome = await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps);
+
+        expect(FOLLOW_UP_WINDOW_MS).toBe(12 * 3_600_000);
+        expect(deps.hasRecentAutoReply).toHaveBeenCalledWith("t1", new Date(NOW.getTime() - FOLLOW_UP_WINDOW_MS));
+        expect(outcome).toBe("HELD");
+        expect(claims).toEqual(["HELD"]);
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+        expect(toTopic(api)[0][1]).toContain("⏸ Hold sent: urgent");
+        expect(deps.page).toHaveBeenCalledTimes(1);
+        expect(deps.page).toHaveBeenCalledWith(api, "t1", { telegramId: ON_CALL, label: "On-call" }, { id: 0, firstName: "Support AI" });
+    });
+
+    it("also for a held topic, a stale job, a voice note and a model failure", async () => {
+        for (const [r, reason] of [[result({ category: "money_salary" }), "drafted"], [null, "stale"], [null, "voice"], [null, "failed"]] as const) {
+            const { api, thread, deps } = setup({ recentAutoReply: true });
+            await applyAutopilot(api, thread, r, draft, NOW, reason, deps);
+            expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+            expect(deps.page).toHaveBeenCalledTimes(1);
+        }
+    });
+
+    it("no auto-reply in the last 12 h — auto-reply as usual", async () => {
+        const { api, thread, deps } = setup({ recentAutoReply: false });
+        expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("AUTO_SENT");
+    });
+
+    it("a human in the conversation — Copilot as before, nobody paged", async () => {
+        const { api, thread, deps } = setup({ recentAutoReply: true, thread: { lastSupportAt: new Date(NOW.getTime() - 10 * 60_000) } });
+        expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("COPILOT");
+        expect(deps.page).not.toHaveBeenCalled();
+    });
+
+    it("the check failing counts as a follow-up: better a page than a second auto-reply", async () => {
+        const { api, thread, deps } = setup();
+        (deps.hasRecentAutoReply as Any).mockRejectedValueOnce(new Error("db down"));
+        expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("HELD");
+        expect(deps.page).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("hold keys in Redis", () => {
+    it("releasing an urgent hold deletes the urgent and the normal key; a normal hold only its own", async () => {
+        const deps = defaultAutopilotDeps({} as Any);
+        await deps.releaseHold("t1", true);
+        expect(redisDel).toHaveBeenCalledWith("support-ai:hold-urgent:t1", "support-ai:hold:t1");
+        await deps.releaseHold("t2", false);
+        expect(redisDel).toHaveBeenLastCalledWith("support-ai:hold:t2");
     });
 });
 

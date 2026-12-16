@@ -4,6 +4,7 @@ import logger from "../../core/logger.js";
 import { supportAiQueue } from "../../core/queue.js";
 import prisma from "../../db/core.js";
 import { collapseStoredDraft } from "./copilot.js";
+import { loadSettings, resolveMode } from "./settings.js";
 
 /**
  * Тригер помічника (spec 2026-12-16 «Тригер і дебаунс»): одна відкладена job на тему,
@@ -20,7 +21,14 @@ export const HELD_REPLY_WINDOW_MS = 7 * 24 * HOUR_MS;
 /** Відповідь людини без тексту (фото, кружечок) — щоб утримана чернетка не чекала далі. */
 export const NON_TEXT_REPLY = "[media]";
 
-export type SupportAiJobData = { threadId: string; triggeredAt: string; topicMessageIds: number[] };
+export type SupportAiMode = "COPILOT" | "AUTOPILOT";
+
+/**
+ * `mode` — режим на момент повідомлення: job з п'ятниці/суботи, що виконується вже після
+ * півночі, лишається Autopilot (утримання чи автовідповідь, бо 6-годинне підтвердження
+ * їй не надсилалось). Без `mode` (job, поставлена до цієї версії) — режим на час виконання.
+ */
+export type SupportAiJobData = { threadId: string; triggeredAt: string; topicMessageIds: number[]; mode?: SupportAiMode };
 
 /** Згорнута чернетка: що зробити з її повідомленням у темі. */
 export type CollapsedDraft = { id: string; threadId: string; topicMessageId: number | null };
@@ -54,6 +62,8 @@ export type SchedulerDeps = {
         /** HELD лишається HELD, записується перша відповідь людини; false — вже записано чи закрито. */
         recordHeldReply(id: string, humanReplyText: string): Promise<boolean>;
     };
+    /** Режим на момент повідомлення (налаштування «Support AI»). */
+    mode(at: Date): Promise<SupportAiMode>;
     /** Повідомлення чернетки в темі → один рядок (copilot.ts). Викликається після успішного resolve; немає повідомлення — нічого. */
     collapse(draft: CollapsedDraft, outcome: "SUPERSEDED" | "OUTDATED" | "ANSWERED"): Promise<void>;
 };
@@ -107,6 +117,7 @@ const defaultDeps: SchedulerDeps = {
             return count > 0;
         },
     },
+    mode: async at => resolveMode(at, await loadSettings()),
     // Номер повідомлення перечитується після закриття (copilot.collapseStoredDraft):
     // `draft.topicMessageId` з listOpen міг бути ще null.
     collapse: (draft, outcome) => collapseStoredDraft(draft.id, outcome),
@@ -159,20 +170,34 @@ async function closeOpenDrafts(
     return open;
 }
 
-/** Питання фотографині (не «дякую»): показана чернетка застаріла, job ставиться чи переставляється. */
+/** Налаштування не прочитались — Copilot: 6-годинне підтвердження краще за тишу. */
+async function modeAt(deps: SchedulerDeps, threadId: string, at: Date): Promise<SupportAiMode> {
+    try {
+        return await deps.mode(at);
+    } catch (error) {
+        logger.warn({ err: error, threadId }, "Support AI settings unreadable; job queued as Copilot");
+        return "COPILOT";
+    }
+}
+
+/**
+ * Питання фотографині (не «дякую»): показана чернетка застаріла, job ставиться чи переставляється.
+ * Повертає режим поставленої job, null — нічого не поставлено (прапорець, архів, неактивна,
+ * ліміт за годину). Лише "AUTOPILOT" знімає 6-годинне підтвердження; помилка черги — кидається.
+ */
 export async function onStaffQuestion(
     threadId: string,
     topicMessageIds: number[],
     at: Date,
     overrides: Partial<SchedulerDeps> = {},
-): Promise<void> {
+): Promise<SupportAiMode | null> {
     const deps = withDeps(overrides);
-    if (!deps.enabled()) return;
+    if (!deps.enabled()) return null;
     const thread = await deps.threads.findById(threadId);
-    if (!thread || thread.status === "ARCHIVED") return;
+    if (!thread || thread.status === "ARCHIVED") return null;
     // Вона дописала — стара чернетка вже не про те (spec «Межові випадки»).
     await closeOpenDrafts(deps, threadId, "OUTDATED");
-    if (!(await deps.threads.isPersonActive(thread.userId))) return;
+    if (!(await deps.threads.isPersonActive(thread.userId))) return null;
 
     // «Не більше 6 за годину; далі тиша до відповіді людини»: відповідь обнуляє лічильник.
     const hourAgo = new Date(deps.now().getTime() - HOUR_MS);
@@ -180,7 +205,7 @@ export async function onStaffQuestion(
     const recent = await deps.drafts.countSince(threadId, since);
     if (recent >= DRAFTS_PER_HOUR) {
         logger.info({ threadId, recent }, "Support AI hourly draft cap reached; waiting for a human");
-        return;
+        return null;
     }
 
     // Серія повідомлень — одна job: тригерні повідомлення накопичуються, час — останнього.
@@ -198,7 +223,10 @@ export async function onStaffQuestion(
         });
     }
 
-    await deps.queue.add(SUPPORT_AI_JOB, { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids }, supportAiJobOptions(threadId));
+    // Серія, що почалась у день автопілота, ним і лишається: підтвердження їй уже не надіслано.
+    const mode = previous?.data.mode === "AUTOPILOT" ? "AUTOPILOT" : await modeAt(deps, threadId, at);
+    await deps.queue.add(SUPPORT_AI_JOB, { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids, mode }, supportAiJobOptions(threadId));
+    return mode;
 }
 
 /** Будь-яке доставлене повідомлення команди: job знімається, відкриті чернетки згортаються. */
