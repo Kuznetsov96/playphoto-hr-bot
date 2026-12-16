@@ -15,6 +15,8 @@
 const PRICE_INPUT_PER_MTOK = 3;
 const PRICE_OUTPUT_PER_MTOK = 15;
 const PRICE_CACHE_READ_PER_MTOK = 0.3;
+// Cache write is billed at 1.25x input (same check against the price list).
+const PRICE_CACHE_WRITE_PER_MTOK = PRICE_INPUT_PER_MTOK * 1.25;
 
 const SAMPLE_LIMIT = 3;
 const SAMPLE_CHARS = 200;
@@ -72,22 +74,24 @@ async function main() {
             byCategory.get(key).push(r);
         }
 
-        const totals = { input: 0, output: 0, cache: 0 };
+        const totals = { input: 0, output: 0, cache: 0, write: 0 };
         const sumTokens = (list) => {
-            const t = { input: 0, output: 0, cache: 0 };
+            const t = { input: 0, output: 0, cache: 0, write: 0 };
             for (const r of list) {
                 t.input += r.inputTokens ?? 0;
                 t.output += r.outputTokens ?? 0;
                 t.cache += r.cacheReadTokens ?? 0;
+                t.write += r.cacheWriteTokens ?? 0;
             }
             return t;
         };
-        // Assumes inputTokens excludes cache-read tokens (Bedrock Converse reports them separately).
-        const cost = (t) => (t.input * PRICE_INPUT_PER_MTOK + t.output * PRICE_OUTPUT_PER_MTOK + t.cache * PRICE_CACHE_READ_PER_MTOK) / 1e6;
+        // input_tokens excludes cache reads and cache writes: all three are billed separately.
+        const cost = (t) => (t.input * PRICE_INPUT_PER_MTOK + t.output * PRICE_OUTPUT_PER_MTOK + t.cache * PRICE_CACHE_READ_PER_MTOK + t.write * PRICE_CACHE_WRITE_PER_MTOK) / 1e6;
 
         const count = (list, o) => list.filter((r) => r.outcome === o).length;
         const categories = [...byCategory.entries()].sort((a, b) => b[1].length - a[1].length);
 
+        out.push("Note: humanReplyText samples may contain names written by people; card/phone/PIN masked only.");
         out.push("");
         out.push(`Per category (n=drafts; shown = ${SHOWN_OUTCOMES.join("+")}; percentages are of shown)`);
         for (const [cat, list] of categories) {
@@ -96,22 +100,22 @@ async function main() {
             totals.input += t.input;
             totals.output += t.output;
             totals.cache += t.cache;
+            totals.write += t.write;
             const lat = median(list.map((r) => r.latencyMs).filter((v) => v !== null));
             const asIs = count(list, "SENT_AS_IS");
             const sup = count(list, "SUPERSEDED");
-            const rest = OUTCOMES.filter((o) => o !== "SENT_AS_IS" && o !== "SUPERSEDED")
-                .map((o) => [o, count(list, o)])
-                .filter(([, n]) => n > 0)
-                .map(([o, n]) => `${o}=${n}`)
-                .join(" ");
-            out.push(`- ${cat}: n=${list.length} shown=${shown} SENT_AS_IS=${asIs} (${pct(asIs, shown)}) SUPERSEDED=${sup} (${pct(sup, shown)}) ${rest} | median latency ${sec(lat)} | ${usd(cost(t))}`);
+            const fmt = (names) => names.map((o) => [o, count(list, o)]).filter(([, n]) => n > 0).map(([o, n]) => `${o}=${n}`).join(" ");
+            // Each outcome appears once: shown ones inside the parentheses, the rest after them.
+            const shownRest = fmt(SHOWN_OUTCOMES.filter((o) => o !== "SENT_AS_IS" && o !== "SUPERSEDED"));
+            const rest = fmt(OUTCOMES.filter((o) => !SHOWN_OUTCOMES.includes(o)));
+            out.push(`- ${cat}: n=${list.length} shown=${shown}${shownRest ? ` [${shownRest}]` : ""} SENT_AS_IS=${asIs} (${pct(asIs, shown)}) SUPERSEDED=${sup} (${pct(sup, shown)}) ${rest} | median latency ${sec(lat)} | ${usd(cost(t))}`);
         }
 
         const allLat = median(rows.map((r) => r.latencyMs).filter((v) => v !== null));
         out.push("");
         out.push(`Overall: median latency ${sec(allLat)}`);
-        out.push(`Tokens: input ${totals.input}, output ${totals.output}, cache-read ${totals.cache}`);
-        out.push(`Cost estimate: ${usd(cost(totals))} (input ${PRICE_INPUT_PER_MTOK}/M, output ${PRICE_OUTPUT_PER_MTOK}/M, cache-read ${PRICE_CACHE_READ_PER_MTOK}/M USD; check against the AWS price list)`);
+        out.push(`Tokens: input ${totals.input}, output ${totals.output}, cache-read ${totals.cache}, cache-write ${totals.write}`);
+        out.push(`Cost estimate: ${usd(cost(totals))} (input ${PRICE_INPUT_PER_MTOK}/M, output ${PRICE_OUTPUT_PER_MTOK}/M, cache-read ${PRICE_CACHE_READ_PER_MTOK}/M, cache-write ${PRICE_CACHE_WRITE_PER_MTOK}/M USD; check against the AWS price list)`);
 
         const sampleBlock = (title, pick) => {
             const lines = [];

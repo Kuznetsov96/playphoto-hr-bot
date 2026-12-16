@@ -68,7 +68,7 @@ function setup(opts: {
         buildContext: vi.fn(async () => ({ person: { firstName: "Олена" } }) as Any),
         draft: vi.fn(opts.draft ?? (async () => ({
             result,
-            usage: { inputTokens: 1200, outputTokens: 90, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 },
+            usage: { inputTokens: 1200, outputTokens: 90, cacheReadInputTokens: 1000, cacheCreationInputTokens: 300 },
             latencyMs: 4100,
         }))),
         teamNames: vi.fn(async () => ["рина"]),
@@ -92,7 +92,7 @@ describe("processSupportAiJob", () => {
             threadId: "t1", mode: "COPILOT", triggerTopicMessageIds: [101, 102], outcome: "PENDING",
             category: "printer", urgency: "urgent", sensitive: false, confidence: "high", needsHuman: false,
             reply: result.reply, hint: result.hint, model: "eu.anthropic.claude-sonnet-4-6",
-            inputTokens: 1200, outputTokens: 90, cacheReadTokens: 1000, latencyMs: 4100,
+            inputTokens: 1200, outputTokens: 90, cacheReadTokens: 1000, cacheWriteTokens: 300, latencyMs: 4100,
         });
         expect(deps.onCopilot).toHaveBeenCalledWith(rows[0], { ...result, flagged: [] }, expect.objectContaining({ id: "t1" }));
         expect(deps.onAutopilot).not.toHaveBeenCalled();

@@ -243,6 +243,7 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
         cacheReadTokens: usage.cacheReadInputTokens,
+        cacheWriteTokens: usage.cacheCreationInputTokens,
         latencyMs,
     });
 

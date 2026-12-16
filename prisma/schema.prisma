@@ -1148,6 +1148,7 @@ model SupportAiDraft {
   inputTokens            Int?
   outputTokens           Int?
   cacheReadTokens        Int?
+  cacheWriteTokens       Int?
   latencyMs              Int?
   createdAt              DateTime  @default(now())
   resolvedAt             DateTime?
