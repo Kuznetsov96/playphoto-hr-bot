@@ -10,6 +10,7 @@ import { userRepository } from "../repositories/user-repository.js";
 import logger from "../core/logger.js";
 import { staffSupportHandlers, handleSupportGroupMessage } from "../modules/staff/handlers/support.js";
 import { supportThreadHandlers } from "./support-threads.js";
+import { supportAiCallbackHandlers } from "./support-ai-callbacks.js";
 import { shouldShieldStaleCallback } from "../utils/stale-callback.js";
 import { handleStaffThreadMessage } from "../modules/staff/handlers/support-thread-entry.js";
 import { sendAdminOutboundMessage } from "./admin/utils.js";
@@ -458,6 +459,8 @@ handlers.use(supportHandlers);
 handlers.use(staffSupportHandlers); // ✅ NEW: Allow Admins to use ticket buttons (ticket_assign, etc.)
 // Постійні теми підтримки: кнопки картки, правки, реакції (порожній без прапорця).
 handlers.use(supportThreadHandlers);
+// Чернетки помічника в темах: ✅ Send і ✖ (sai:s / sai:x).
+handlers.use(supportAiCallbackHandlers);
 
 // Replaced global registration with conditional one in routing below
 // handlers.use(adminHandlers); 

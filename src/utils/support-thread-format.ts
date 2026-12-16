@@ -136,6 +136,13 @@ export function isAcknowledgement(message: AckInput): boolean {
     return words.every(word => ACK_WORDS.has(word));
 }
 
+/** Те саме правило на збереженому повідомленні (SupportMessageLink: текст і вид вкладення). */
+export function isStoredAcknowledgement(row: { text: string | null; mediaKind: string | null }): boolean {
+    if (row.mediaKind === "sticker") return true;
+    if (row.mediaKind) return false;
+    return isAcknowledgement({ text: row.text ?? "" });
+}
+
 export function nextStatus(current: ThreadState, event: ThreadEvent): ThreadState {
     switch (event.kind) {
         case "staff_question":

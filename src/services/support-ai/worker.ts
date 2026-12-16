@@ -4,9 +4,10 @@ import { SUPPORT_AI } from "../../config.js";
 import logger from "../../core/logger.js";
 import prisma from "../../db/core.js";
 import { supportThreadRepository } from "../../repositories/support-thread-repository.js";
-import { isAcknowledgement } from "../../utils/support-thread-format.js";
+import { isStoredAcknowledgement } from "../../utils/support-thread-format.js";
 import { supportAiClient } from "./bedrock.js";
 import { buildContext, ThreadNotFound, type DraftContext } from "./context.js";
+import { defaultCopilotDeps, showCopilotDraft } from "./copilot.js";
 import { draft, type DraftResult, type DraftUsage } from "./drafter.js";
 import { enforceGuardrails, loadTeamNames } from "./guardrails.js";
 import { loadKnowledge } from "./knowledge.js";
@@ -79,14 +80,8 @@ export function defaultWorkerDeps(api: Api): WorkerDeps {
         draft: async (ctx, signal) => draft(ctx, { client: supportAiClient(), model: SUPPORT_AI.model, knowledge: await loadKnowledge(), signal }),
         teamNames: loadTeamNames,
         reschedule: (threadId, topicMessageIds, at) => onStaffQuestion(threadId, topicMessageIds, at),
-        // Заглушки до Task 7 / Task 8 — уже за контрактом: спершу claimPending, false — нічого не робити.
-        async onCopilot(row) {
-            if (!(await claimPending(row.id, "SHOWN"))) {
-                logger.info({ draftId: row.id, threadId: row.threadId }, "Support AI draft closed before showing");
-                return;
-            }
-            logger.info({ draftId: row.id, threadId: row.threadId }, "Support AI draft ready (Copilot view not wired yet)");
-        },
+        onCopilot: (row, result, thread) => showCopilotDraft(row, result, thread, defaultCopilotDeps(api, (id, next) => claimPending(id, next))),
+        // Заглушка до Task 8 — уже за контрактом: спершу claimPending, false — нічого не робити.
         async onAutopilot(row, _result, _thread, reason) {
             if (!(await claimPending(row.id, "HELD"))) {
                 logger.info({ draftId: row.id, threadId: row.threadId, reason }, "Support AI draft closed before autopilot");
@@ -117,11 +112,7 @@ const VOICE_DRAFT: GuardedDraft = {
 };
 
 /** Те саме правило «дякую», що в afterStaffDelivery, — на збереженому тексті й виді вкладення. */
-export function isStoredAcknowledgement(row: { text: string | null; mediaKind: string | null }): boolean {
-    if (row.mediaKind === "sticker") return true;
-    if (row.mediaKind) return false;
-    return isAcknowledgement({ text: row.text ?? "" });
-}
+export { isStoredAcknowledgement };
 
 /** Нові питання (не «дякую») після тригерних повідомлень. */
 async function newerQuestions(deps: WorkerDeps, threadId: string, topicMessageIds: number[]): Promise<IncomingRow[]> {

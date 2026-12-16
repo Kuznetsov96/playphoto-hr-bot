@@ -3,6 +3,7 @@ import { SUPPORT_AI } from "../../config.js";
 import logger from "../../core/logger.js";
 import { supportAiQueue } from "../../core/queue.js";
 import prisma from "../../db/core.js";
+import { collapseStoredDraft } from "./copilot.js";
 
 /**
  * Тригер помічника (spec 2026-12-16 «Тригер і дебаунс»): одна відкладена job на тему,
@@ -42,7 +43,7 @@ export type SchedulerDeps = {
         /** Умовний перехід: лише якщо чернетка досі в `from`. false — її вже взяв хтось інший. */
         resolve(id: string, from: OpenDraft["outcome"], data: { outcome: string; resolvedAt: Date; humanReplyText?: string | null }): Promise<boolean>;
     };
-    /** Повідомлення чернетки в темі → рядок `✖ superseded` / outdated. Малює Copilot (Task 7); `topicMessageId` null — нічого. */
+    /** Повідомлення чернетки в темі → один рядок (copilot.ts). Викликається після успішного resolve; немає повідомлення — нічого. */
     collapse(draft: CollapsedDraft, outcome: "SUPERSEDED" | "OUTDATED"): Promise<void>;
 };
 
@@ -50,7 +51,7 @@ type DraftTransitions = {
     updateMany(args: { where: { id: string; outcome: string }; data: { outcome: string; resolvedAt?: Date; humanReplyText?: string | null } }): Promise<{ count: number }>;
 };
 
-const draftTable = () => prisma.supportAiDraft as unknown as DraftTransitions;
+const draftTable = (): DraftTransitions => prisma.supportAiDraft;
 
 /**
  * Контракт для Copilot/Autopilot (Task 7/8): чернетка переходить з PENDING лише через це.
@@ -87,9 +88,9 @@ const defaultDeps: SchedulerDeps = {
             return count > 0;
         },
     },
-    async collapse(draft, outcome) {
-        logger.info({ draftId: draft.id, threadId: draft.threadId, outcome }, "Support AI draft collapsed (no topic view yet)");
-    },
+    // Номер повідомлення перечитується після закриття (copilot.collapseStoredDraft):
+    // `draft.topicMessageId` з listOpen міг бути ще null.
+    collapse: (draft, outcome) => collapseStoredDraft(draft.id, outcome),
 };
 
 export function supportAiJobKey(threadId: string): string {

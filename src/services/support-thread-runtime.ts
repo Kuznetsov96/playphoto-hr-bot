@@ -1,11 +1,11 @@
 import { ADMIN_IDS, CO_FOUNDER_IDS, SUPPORT_AI, SUPPORT_IDS, TEAM_CHATS } from "../config.js";
 import { getAdminRoleByTelegramId, hasPermission } from "../config/roles.js";
 import { AlbumBuffer } from "../utils/album-buffer.js";
-import { SupportRelayService, type SupportAiHooks } from "./support-relay-service.js";
+import { SupportRelayService, type SupportAiDraftStore, type SupportAiHooks } from "./support-relay-service.js";
 import { SupportEscalationService } from "./support-escalation-service.js";
 import prisma from "../db/core.js";
 import { supportThreadRepository } from "../repositories/support-thread-repository.js";
-import { kyivDay } from "../utils/support-thread-format.js";
+import { isStoredAcknowledgement, kyivDay } from "../utils/support-thread-format.js";
 import { formatStaffShiftTime, SHIFT_TIME_NOT_SET } from "../utils/staff-shift-time.js";
 import { supportConversationService } from "./support-conversation-service.js";
 import { resolveThreadIcons } from "./support-thread-icons.js";
@@ -80,6 +80,32 @@ function supportAiHooks(): SupportAiHooks {
     };
 }
 
+/** Кнопка Send працює й після відкату прапорця: показані чернетки лишаються в темах. */
+const supportAiDrafts: SupportAiDraftStore = {
+    find: id => prisma.supportAiDraft.findUnique({
+        where: { id },
+        select: { id: true, threadId: true, outcome: true, reply: true, sensitive: true, topicMessageId: true, triggerTopicMessageIds: true, createdAt: true },
+    }),
+    async hasNewerQuestion(threadId, afterTopicMessageId) {
+        const rows = await prisma.supportMessageLink.findMany({
+            where: { threadId, direction: "IN", topicMessageId: { gt: afterTopicMessageId } },
+            select: { text: true, mediaKind: true },
+        });
+        return rows.some(row => !isStoredAcknowledgement(row));
+    },
+    async markSent(id, at) {
+        const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "SHOWN" }, data: { outcome: "SENT_AS_IS", resolvedAt: at } });
+        return count > 0;
+    },
+    async markOutdated(id, at) {
+        const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "SHOWN" }, data: { outcome: "OUTDATED", resolvedAt: at } });
+        return count > 0;
+    },
+    async unmarkSent(id) {
+        await prisma.supportAiDraft.updateMany({ where: { id, outcome: "SENT_AS_IS" }, data: { outcome: "SHOWN", resolvedAt: null } });
+    },
+};
+
 export const supportRelayService = new SupportRelayService({
     threads: supportThreadService,
     repo: supportThreadRepository,
@@ -98,6 +124,7 @@ export const supportRelayService = new SupportRelayService({
     isSupportMember: telegramId => hasPermission(getAdminRoleByTelegramId(BigInt(telegramId)), "SUPPORT_CHAT"),
     topicLink,
     ...(SUPPORT_AI.enabled ? { supportAi: supportAiHooks() } : {}),
+    supportAiDrafts,
 });
 
 export const supportEscalationService = new SupportEscalationService({

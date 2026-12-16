@@ -41,7 +41,7 @@ export type ThreadContext = {
 
 export type RelayDeps = {
     threads: Pick<SupportThreadService, "ensureThread" | "applyStatus" | "refreshCardIfStale" | "noticeIfAway" | "recreateTopic">;
-    repo: Pick<SupportThreadRepository, "addLink" | "findLinkByPrivateMessage" | "findLinkByTopicMessage" | "update" | "findByTopic" | "findLegacyUserByTopic">;
+    repo: Pick<SupportThreadRepository, "addLink" | "findLinkByPrivateMessage" | "findLinkByTopicMessage" | "update" | "findByTopic" | "findLegacyUserByTopic" | "findById">;
     timeline: (userId: string, author: "USER" | "ADMIN", text: string, meta: Record<string, unknown>) => Promise<void>;
     albums: AlbumBuffer<Message>;
     now: () => Date;
@@ -56,7 +56,38 @@ export type RelayDeps = {
     topicLink: (chatId: bigint, topicId: number) => string;
     /** Помічник підтримки: лише з SUPPORT_AI_ENABLED. Збій чи повільний Redis не зачіпає пересилання. */
     supportAi?: SupportAiHooks;
+    /** Чернетки помічника для кнопки Send (spec 2026-12-16 «Copilot»). */
+    supportAiDrafts?: SupportAiDraftStore;
 };
+
+/** Показана чернетка, як її бачить Send. */
+export type StoredDraft = {
+    id: string;
+    threadId: string;
+    outcome: string;
+    reply: string | null;
+    sensitive: boolean;
+    topicMessageId: number | null;
+    triggerTopicMessageIds: number[];
+    createdAt: Date;
+};
+
+export type SupportAiDraftStore = {
+    find(id: string): Promise<StoredDraft | null>;
+    /** Після тригерних повідомлень вона писала ще (не «дякую»). */
+    hasNewerQuestion(threadId: string, afterTopicMessageId: number): Promise<boolean>;
+    /** Умовні переходи з SHOWN; false — чернетку вже закрили. */
+    markSent(id: string, at: Date): Promise<boolean>;
+    markOutdated(id: string, at: Date): Promise<boolean>;
+    /** Фотографиня не отримала: SENT_AS_IS → назад SHOWN, кнопка лишається. */
+    unmarkSent(id: string): Promise<void>;
+};
+
+export type DraftDelivery =
+    | { kind: "sent"; reply: string }
+    /** `collapse` — Send сам закрив чернетку як OUTDATED: повідомлення згорнути. */
+    | { kind: "outdated"; collapse: boolean }
+    | { kind: "failed"; text: string };
 
 export type SupportAiHooks = {
     onStaffQuestion(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
@@ -374,6 +405,74 @@ export class SupportRelayService {
         return "delivered";
     }
 
+    /**
+     * Send під чернеткою помічника: текст фотографині від імені того, хто натиснув, —
+     * цитатою до її останнього повідомлення, як звичайна відповідь з теми. OUT-пара на
+     * повідомлення чернетки (свайп фотографині цитує його), статус «відповіли».
+     */
+    async sendDraftToStaff(api: Api, draftId: string, actor: { id: number; firstName: string }): Promise<DraftDelivery> {
+        const store = this.deps.supportAiDrafts;
+        if (!store) throw new Error("Support AI drafts are not configured");
+        const draft = await store.find(draftId);
+        if (!draft || draft.outcome !== "SHOWN" || !draft.reply || draft.sensitive || draft.topicMessageId === null) {
+            return { kind: "outdated", collapse: false };
+        }
+        let thread = await this.deps.repo.findById(draft.threadId);
+        if (!thread) return { kind: "outdated", collapse: false };
+
+        // Після чернетки відповіла людина чи вона дописала: текст уже не про те.
+        const lastTrigger = draft.triggerTopicMessageIds.length > 0 ? Math.max(...draft.triggerTopicMessageIds) : null;
+        const humanReplied = Boolean(thread.lastSupportAt && thread.lastSupportAt > draft.createdAt);
+        const newerQuestion = lastTrigger !== null && (await store.hasNewerQuestion(thread.id, lastTrigger));
+        if (humanReplied || newerQuestion) {
+            return { kind: "outdated", collapse: await store.markOutdated(draft.id, this.deps.now()) };
+        }
+
+        const staffChatId = await this.deps.getStaffChatId(thread.userId);
+        if (!staffChatId) return { kind: "failed", text: "❌ Not delivered: this person has no Telegram account in the bot." };
+
+        // Раніше за доставку і afterSupportReply: інакше onHumanReply закрив би її як SUPERSEDED.
+        if (!(await store.markSent(draft.id, this.deps.now()))) return { kind: "outdated", collapse: false };
+
+        const reply = draft.reply;
+        let privateMessageId: number;
+        try {
+            const link = lastTrigger !== null ? await this.deps.repo.findLinkByTopicMessage(thread.chatId, lastTrigger) : null;
+            const quoteTo = link?.direction === "IN" && link.privateMessageId && link.privateChatId && Number(link.privateChatId) === staffChatId
+                ? { message_id: link.privateMessageId, allow_sending_without_reply: true }
+                : undefined;
+            const sent = await api.sendMessage(staffChatId, reply, quoteTo ? { reply_parameters: quoteTo } : {});
+            privateMessageId = sent.message_id;
+        } catch (error) {
+            logger.warn({ err: error, threadId: thread.id, draftId }, "Support AI draft could not reach the photographer");
+            await store.unmarkSent(draft.id).catch(unmarkError => {
+                logger.error({ err: unmarkError, draftId }, "Support AI draft could not be returned to SHOWN");
+            });
+            return { kind: "failed", text: this.deliveryFailureText(thread, error) };
+        }
+
+        const text = redactForAi(reply);
+        try {
+            await this.deps.repo.addLink({
+                threadId: thread.id,
+                direction: "OUT",
+                topicChatId: thread.chatId,
+                topicId: thread.topicId,
+                topicMessageId: draft.topicMessageId,
+                privateChatId: BigInt(staffChatId),
+                privateMessageId,
+                text,
+                mediaKind: null,
+                mediaFileId: null,
+            });
+            thread = await this.afterSupportReply(api, thread, actor, { preview: reply, text });
+        } catch (error) {
+            // Фотографиня вже отримала — повторний Send продублював би їй повідомлення.
+            logger.error({ err: error, threadId: thread.id, draftId }, "Support AI draft delivered but not recorded");
+        }
+        return { kind: "sent", reply };
+    }
+
     async relayEdit(api: Api, message: Message, side: "staff" | "support", retried = false): Promise<void> {
         const link = side === "staff"
             ? await this.deps.repo.findLinkByPrivateMessage(BigInt(message.chat.id), message.message_id)
@@ -560,13 +659,18 @@ export class SupportRelayService {
     }
 
     private async afterSupportDelivery(api: Api, thread: SupportThread, sender: { id: number }, message: Message): Promise<SupportThread> {
+        return this.afterSupportReply(api, thread, sender, { preview: messagePreview(message), text: storedContent(message).text });
+    }
+
+    /** `text` — уже вичищений для помічника (storedContent / redactForAi). */
+    private async afterSupportReply(api: Api, thread: SupportThread, sender: { id: number }, content: { preview: string; text: string | null }): Promise<SupportThread> {
         const updated = await this.deps.threads.applyStatus(api, thread, { kind: "support_reply", actorTelegramId: BigInt(sender.id) });
         await this.deps.repo.update(updated.id, { lastSupportAt: this.deps.now() });
-        await this.deps.timeline(thread.userId, "ADMIN", messagePreview(message), { threadId: thread.id, adminId: sender.id }).catch(error => {
+        await this.deps.timeline(thread.userId, "ADMIN", content.preview, { threadId: thread.id, adminId: sender.id }).catch(error => {
             logger.warn({ err: error, threadId: thread.id }, "Support timeline event failed");
         });
         // Після lastSupportAt: worker, що вже виконується, побачить відповідь і відкине чернетку.
-        this.notifySupportAi(thread.id, ai => ai.onHumanReply(thread.id, storedContent(message).text));
+        this.notifySupportAi(thread.id, ai => ai.onHumanReply(thread.id, content.text));
         return updated;
     }
 
