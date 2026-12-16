@@ -24,10 +24,13 @@ import { DEFAULT_SETTINGS, loadSettings, resolveMode, type SupportAiSettings } f
 /** Job старша за це від останнього IN: Autopilot — утримання без моделі, Copilot — відкинути. */
 export const STALE_MS = 2 * 60_000;
 /**
- * Повідомлення старше за годину (worker лежав, черга після вмикання прапорця): job
- * відкидається як OUTDATED у будь-якому режимі — утримання через годину тиші вже не до речі.
+ * Повідомлення старше за годину (worker лежав, черга після вмикання прапорця): Copilot-job
+ * відкидається як OUTDATED. Autopilot-job — ні: 6-годинне підтвердження їй не надсилалось,
+ * тож до доби вона дає звичайне утримання (шлях застарілої job), щоб не було тиші.
  */
 export const MAX_AGE_MS = 60 * 60_000;
+/** Старше за добу — OUTDATED і в Autopilot: утримання вже нічого не пояснить. */
+export const MAX_HOLD_AGE_MS = 24 * 60 * 60_000;
 /** Контекст і модель разом, від початку job. */
 export const BUDGET_MS = 30_000;
 export { VOICE_HINT };
@@ -181,13 +184,15 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
 
     const base = { threadId, mode, triggerTopicMessageIds: topicMessageIds };
 
-    if (now.getTime() - triggeredAt.getTime() > MAX_AGE_MS) {
-        logger.warn({ threadId, triggeredAt: job.triggeredAt, mode }, "Support AI job older than an hour; dropped as outdated");
+    const age = now.getTime() - triggeredAt.getTime();
+    if (age > MAX_HOLD_AGE_MS || (age > MAX_AGE_MS && mode === "COPILOT")) {
+        logger.warn({ threadId, triggeredAt: job.triggeredAt, mode }, "Support AI job too old; dropped as outdated");
         await deps.createDraft({ ...base, outcome: "OUTDATED", model: NO_MODEL, resolvedAt: now });
         return;
     }
 
-    if (now.getTime() - triggeredAt.getTime() > STALE_MS) {
+    // Autopilot від 2 хв до доби — утримання без моделі (повторні перевірки «людина в розмові» — в autopilot).
+    if (age > STALE_MS) {
         if (mode === "COPILOT") {
             logger.info({ threadId, triggeredAt: job.triggeredAt }, "Support AI job stale; dropped in Copilot");
             return;
