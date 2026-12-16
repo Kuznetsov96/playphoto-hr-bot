@@ -177,7 +177,7 @@ describe("щоденні задачі", () => {
         await expect(runDailySupportThreadJobs({} as Any, deps, now)).resolves.toBe(true);
         expect(deps.threads.archiveInactive).toHaveBeenCalled();
         expect(deps.threads.dailyRefresh).toHaveBeenCalled();
-        expect(deps.repo.deleteLinksOlderThan).toHaveBeenCalledWith(new Date(now.getTime() - 90 * 86_400_000));
+        expect(deps.repo.deleteLinksOlderThan).toHaveBeenCalledWith(new Date(now.getTime() - 180 * 86_400_000));
     });
 
     it("двічі за день — один раз", async () => {

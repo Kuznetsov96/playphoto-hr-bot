@@ -20,7 +20,7 @@ const LEASE_MS = 5 * 60 * 1000;
  * не придушив живу підтримку на весь свій час.
  */
 const PAUSE_BETWEEN_PEOPLE_MS = 20_000;
-const LINK_RETENTION_MS = 90 * 86_400_000;
+const LINK_RETENTION_MS = 180 * 86_400_000;
 const FAIL_KEY_PREFIX = "support:threads:migration:fail:";
 const NOTED_KEY_PREFIX = "support:threads:migration:noted:";
 /** Після стількох збоїв людина пропускається, щоб перехід не крутився вічно. */
@@ -127,7 +127,7 @@ export type DailyDeps = {
     repo: Pick<SupportThreadRepository, "deleteLinksOlderThan">;
 };
 
-/** О 7-й за Києвом: архів звільнених, назви й картки, прибирання пар старших за 90 днів. */
+/** О 7-й за Києвом: архів звільнених, назви й картки, прибирання пар старших за 180 днів. */
 export async function runDailySupportThreadJobs(api: Api, deps: DailyDeps, now: Date = new Date()): Promise<boolean> {
     const hour = Number(now.toLocaleString("en-GB", { timeZone: "Europe/Kyiv", hour: "2-digit", hour12: false }));
     if (hour !== 7) return false;

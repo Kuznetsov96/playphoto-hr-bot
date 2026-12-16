@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = {
     supportThread: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn() },
-    supportMessageLink: { createMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn() },
+    supportMessageLink: { createMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn(), updateMany: vi.fn() },
+    supportAiDraft: { updateMany: vi.fn() },
     supportTicket: { findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() },
     outgoingTopic: { findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() },
     taskProofSubmission: { findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() },
@@ -82,5 +83,31 @@ describe("збіг прізвищ", () => {
         const result = await supportThreadRepository.listCollidingSurnames();
         expect([...result]).toEqual(["Іванова"]);
         expect(db.staffProfile.findMany.mock.calls[0]![0].where).toEqual({ OR: [{ isActive: true }, { user: { supportThread: { isNot: null } } }] });
+    });
+});
+
+describe("тексти розмови для помічника", () => {
+    it("listConversation: IN/OUT з текстом чи вкладенням від межі, найновіші, від старих до нових", async () => {
+        db.supportMessageLink.findMany.mockResolvedValue([{ id: 3 }, { id: 2 }, { id: 1 }]);
+        const since = new Date("2026-12-13T00:00:00Z");
+        const rows = await supportThreadRepository.listConversation("t1", since, 20);
+        expect(db.supportMessageLink.findMany).toHaveBeenCalledWith({
+            where: { threadId: "t1", direction: { in: ["IN", "OUT"] }, createdAt: { gte: since }, OR: [{ text: { not: null } }, { mediaKind: { not: null } }] },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: 20,
+        });
+        expect(rows.map(row => row.id)).toEqual([1, 2, 3]);
+    });
+
+    it("purgeTextsOlderThan обнуляє тексти пар і чернеток, рядки лишаються", async () => {
+        db.supportMessageLink.updateMany.mockResolvedValue({ count: 4 });
+        db.supportAiDraft.updateMany.mockResolvedValue({ count: 2 });
+        const border = new Date("2026-06-19T00:00:00Z");
+        await expect(supportThreadRepository.purgeTextsOlderThan(border)).resolves.toEqual({ links: 4, drafts: 2 });
+        expect(db.supportMessageLink.updateMany).toHaveBeenCalledWith({ where: { createdAt: { lt: border }, text: { not: null } }, data: { text: null } });
+        expect(db.supportAiDraft.updateMany).toHaveBeenCalledWith({
+            where: { createdAt: { lt: border }, OR: [{ reply: { not: null } }, { humanReplyText: { not: null } }] },
+            data: { reply: null, humanReplyText: null },
+        });
     });
 });
