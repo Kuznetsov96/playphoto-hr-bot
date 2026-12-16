@@ -22,9 +22,9 @@
 - Autopilot: Fri+Sat Kyiv 00:00–23:59 by default; silent in a thread with a human reply in the last 30 min; hold message at most once per 2 h per thread.
 - Texts stored encrypted (`encryptFields`), redacted before storage and before the model; purged after 180 days.
 - Exact Ukrainian copy (into `STAFF_TEXTS`):
-  - auto-reply footer: `🤖 Автовідповідь. Якщо не допомогло — напиши, передам черговому.`
-  - hold urgent: `Передала черговому, відповімо якнайшвидше 💛`
-  - hold normal (autopilot days): `Передала в підтримку. Відповімо в неділю зранку 💛`
+  - auto-reply footer: `🤖 Автовідповідь. Якщо не допомогло — напиши, передамо черговому.`
+  - hold urgent: `Передали черговому, відповімо якнайшвидше 💛`
+  - hold normal (autopilot days): `Передали в підтримку. Відповімо в неділю зранку 💛`
 - No push of PR / CI runs without the owner's explicit «да»; push the branch after each task.
 
 ## Review Focus
