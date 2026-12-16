@@ -122,6 +122,37 @@ describe("processSupportAiJob", () => {
     });
 });
 
+describe("mass events", () => {
+    const massDraft = async () => ({
+        result: { ...result, massEvent: "power_outage" as const },
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+        latencyMs: 1,
+    });
+
+    it("reports the event with the city of today's point before handing over", async () => {
+        const { deps } = setup({ draft: massDraft });
+        (deps.buildContext as Any).mockResolvedValueOnce({ person: { firstName: "Олена", homeLocation: "Київ · Dragon Park" }, schedule: { today: { location: "Львів · Leoland", time: null } } });
+        deps.noteMassEvent = vi.fn(async () => undefined);
+        await processSupportAiJob(job(), deps);
+        expect(deps.noteMassEvent).toHaveBeenCalledWith("power_outage", "t1", "Львів", NOW);
+        expect(deps.onCopilot).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing mass-event note never breaks the draft", async () => {
+        const { deps } = setup({ draft: massDraft });
+        deps.noteMassEvent = vi.fn(async () => { throw new Error("redis down"); });
+        await processSupportAiJob(job(), deps);
+        expect(deps.onCopilot).toHaveBeenCalledTimes(1);
+    });
+
+    it("no massEvent — nothing noted", async () => {
+        const { deps } = setup();
+        deps.noteMassEvent = vi.fn(async () => undefined);
+        await processSupportAiJob(job(), deps);
+        expect(deps.noteMassEvent).not.toHaveBeenCalled();
+    });
+});
+
 describe("drops the draft when a support reply landed after the trigger", () => {
     it("reply during drafting — OUTDATED, nothing shown", async () => {
         const { deps, rows } = setup({ threadAfter: { lastSupportAt: new Date("2026-12-16T12:00:20Z") } });

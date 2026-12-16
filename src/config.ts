@@ -24,6 +24,7 @@ const envSchema = z.object({
     SUPPORT_AI_ENABLED: z.preprocess(emptyToUndefined, z.enum(["true", "false"]).default("false")),
     SUPPORT_AI_MODEL: z.preprocess(emptyToUndefined, z.string().default("eu.anthropic.claude-sonnet-4-6")),
     SUPPORT_AI_BEDROCK_REGION: z.preprocess(emptyToUndefined, z.string().default("eu-north-1")),
+    SUPPORT_AI_ANNOUNCEMENTS_URL: z.preprocess(emptyToUndefined, z.string().url().optional()),
     AWS_SCHEDULE_NOTIFICATIONS_ENABLED: z.enum(["true", "false"]).default("false"),
     AWS_REPLACEMENTS_SHADOW_ENABLED: z.enum(["true", "false"]).default("false"),
     AWS_REPLACEMENTS_CANONICAL_ENABLED: z.enum(["true", "false"]).default("false"),
@@ -181,6 +182,8 @@ export const SUPPORT_AI = {
     enabled: env.SUPPORT_AI_ENABLED === "true",
     model: env.SUPPORT_AI_MODEL,
     bedrockRegion: env.SUPPORT_AI_BEDROCK_REGION,
+    /** Посилання на екран розсилок у вебаппі — додається до підказки про масову подію. */
+    announcementsUrl: env.SUPPORT_AI_ANNOUNCEMENTS_URL,
 };
 export const AWS_SCHEDULE_NOTIFICATIONS_ENABLED = env.AWS_SCHEDULE_NOTIFICATIONS_ENABLED === "true";
 export const AWS_REPLACEMENTS_SHADOW_ENABLED = env.AWS_REPLACEMENTS_SHADOW_ENABLED === "true";

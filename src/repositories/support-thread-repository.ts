@@ -56,6 +56,14 @@ export class SupportThreadRepository {
         return prisma.supportThread.findMany({ where: { status: { not: status } } });
     }
 
+    /** Теми, що чекають відповіді, з питанням у вікні [from, to), від найстарших. */
+    listWaitingQuestionedBetween(from: Date, to: Date) {
+        return prisma.supportThread.findMany({
+            where: { status: "WAITING", lastQuestionAt: { gte: from, lt: to } },
+            orderBy: { lastQuestionAt: "asc" },
+        });
+    }
+
     listAll() {
         return prisma.supportThread.findMany();
     }

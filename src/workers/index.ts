@@ -44,6 +44,12 @@ export const startWorkers = () => {
             const { purgeSupportAiTexts } = await import('../services/support-ai/retention.js');
             await purgeSupportAiTexts();
         }
+        if (job.name === 'support-ai-sunday') {
+            const { postSundayWaitingList } = await import('../services/support-ai/sunday-digest.js');
+            const sundayBot = new Bot(process.env.BOT_TOKEN!);
+            installBlocklistOutgoingGuard(sundayBot.api);
+            await postSundayWaitingList(sundayBot.api, new Date());
+        }
         if (job.name === 'announcement-sync') {
             // Ошибка пробрасывается — ретраи (attempts/backoff) ведёт BullMQ.
             const { processAnnouncementSync } = await import('../services/announcement-sync.js');
@@ -54,6 +60,12 @@ export const startWorkers = () => {
     // Щодня о 03:30 за Києвом: тексти розмов і чернеток старші за 180 днів зникають.
     defaultQueue.upsertJobScheduler('support-ai-retention', { pattern: '30 3 * * *', tz: 'Europe/Kyiv' }, { name: 'support-ai-retention' })
         .catch(err => logger.error({ err }, 'support-ai-retention schedule failed'));
+
+    // Неділя 10:00 за Києвом: список тем, що чекають із п'ятниці/суботи. Без прапорця помічника — не реєструємо.
+    if (SUPPORT_AI.enabled) {
+        defaultQueue.upsertJobScheduler('support-ai-sunday', { pattern: '0 10 * * 0', tz: 'Europe/Kyiv' }, { name: 'support-ai-sunday' })
+            .catch(err => logger.error({ err }, 'support-ai-sunday schedule failed'));
+    }
 
     const broadcastWorker = new Worker(QUEUES.BROADCAST, async job => {
         logger.info({ jobId: job.id }, 'Processing broadcast');

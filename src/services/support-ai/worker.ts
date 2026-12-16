@@ -11,6 +11,7 @@ import { applyAutopilot, defaultAutopilotDeps, type AutopilotReason } from "./au
 import { defaultCopilotDeps, showCopilotDraft, VOICE_HINT } from "./copilot.js";
 import { draft, type DraftResult, type DraftUsage } from "./drafter.js";
 import { enforceGuardrails, loadTeamNames } from "./guardrails.js";
+import { cityOf, defaultMassEventDeps, noteMassEvent } from "./mass-events.js";
 import { loadKnowledge } from "./knowledge.js";
 import { claimPending, onStaffQuestion, type SupportAiJobData } from "./scheduler.js";
 import { DEFAULT_SETTINGS, loadSettings, resolveMode, type SupportAiSettings } from "./settings.js";
@@ -56,6 +57,8 @@ export type WorkerDeps = {
     onCopilot(row: SupportAiDraft, result: GuardedDraft, thread: SupportThread): Promise<void>;
     /** Task 8: автовідповідь чи утримання; ставить AUTO_SENT / HELD. `result` null — без моделі. */
     onAutopilot(row: SupportAiDraft, result: GuardedDraft | null, thread: SupportThread, reason: AutopilotReason): Promise<void>;
+    /** Task 9: масова подія (світло / тривога); не кидає. Відсутній — подія не рахується. */
+    noteMassEvent?(type: "power_outage" | "air_alert", threadId: string, city: string, now: Date): Promise<void>;
     budgetMs?: number;
 };
 
@@ -81,6 +84,7 @@ export function defaultWorkerDeps(api: Api): WorkerDeps {
         draft: async (ctx, signal) => draft(ctx, { client: supportAiClient(), model: SUPPORT_AI.model, knowledge: await loadKnowledge(), signal }),
         teamNames: loadTeamNames,
         reschedule: (threadId, topicMessageIds, at) => onStaffQuestion(threadId, topicMessageIds, at),
+        noteMassEvent: async (type, threadId, city, now) => noteMassEvent(type, threadId, city, now, await defaultMassEventDeps(api)),
         onCopilot: (row, result, thread) => showCopilotDraft(row, result, thread, defaultCopilotDeps(api, (id, next) => claimPending(id, next))),
         async onAutopilot(row, result, thread, reason) {
             const outcome = await applyAutopilot(api, thread, result, row, new Date(), reason, defaultAutopilotDeps(api, (id, next) => claimPending(id, next)));
@@ -192,13 +196,13 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
         return;
     }
 
-    let drafted: { result: GuardedDraft; usage: DraftUsage; latencyMs: number };
+    let drafted: { result: GuardedDraft; usage: DraftUsage; latencyMs: number; city: string };
     try {
         drafted = await withinBudget(deps.budgetMs ?? BUDGET_MS, async signal => {
             const ctx = await deps.buildContext(threadId, mode, deps.api, now);
             const out = await deps.draft(ctx, signal);
             const names = await deps.teamNames(ctx.person.firstName);
-            return { ...out, result: enforceGuardrails(out.result, names) };
+            return { ...out, result: enforceGuardrails(out.result, names), city: cityOf(ctx.schedule?.today?.location ?? ctx.person?.homeLocation) };
         });
     } catch (error) {
         if (error instanceof ThreadNotFound) {
@@ -219,6 +223,11 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
     const outdated = humanReplied || newerIncoming;
 
     const { result, usage, latencyMs } = drafted;
+    if (result.massEvent && deps.noteMassEvent) {
+        await deps.noteMassEvent(result.massEvent, threadId, drafted.city, now).catch(error => {
+            logger.warn({ err: error, threadId }, "Support AI mass event note failed");
+        });
+    }
     const row = await deps.createDraft({
         ...base,
         outcome: outdated ? "OUTDATED" : "PENDING",
