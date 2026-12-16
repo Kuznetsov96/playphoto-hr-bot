@@ -7,7 +7,7 @@ import type { DraftResult } from "./drafter.js";
  * Будь-яке порушення → needsHuman: у Copilot чернетка з «⚠ check», в Autopilot — утримання.
  */
 
-export const PERMISSION_REPLY = "Зараз уточню й напишу";
+export const PERMISSION_REPLY = "Зараз уточнимо й напишемо";
 const PERMISSION_HINT = "needs your decision";
 
 /** Канали компанії в Telegram, на які можна давати посилання (без `t.me/`, нижній регістр). Порожньо, доки власник не назве. */
@@ -90,13 +90,27 @@ function isCyrillicAbbreviation(token: string): boolean {
     return /^\p{Script=Cyrillic}\./u.test(token);
 }
 
-/** Закрито за замовчуванням: усе, що схоже на посилання, домен чи нік, і не в білому списку. */
-export function hasForbiddenLink(text: string): boolean {
+/** Перші сегменти полів живого стану: hint може їх цитувати («printer.notReady»), це не домени. */
+const LIVE_STATE_PREFIXES = new Set(["printer", "till", "deliveries", "parcels", "today", "devicelogin", "location", "issues"]);
+
+/** «printer.notReady», «deviceLogin.lastFailureReason» — поле живого стану, без шляху. */
+function isLiveStateField(token: string): boolean {
+    if (/[/?#\\]/.test(token)) return false;
+    const first = token.split(".")[0]?.toLowerCase() ?? "";
+    return LIVE_STATE_PREFIXES.has(first);
+}
+
+/**
+ * Закрито за замовчуванням: усе, що схоже на посилання, домен чи нік, і не в білому списку.
+ * `liveStateFields` — лише для hint: назви полів живого стану не вважаються доменами.
+ */
+export function hasForbiddenLink(text: string, opts: { liveStateFields?: boolean } = {}): boolean {
     if (EMAIL.test(text)) return true;
     const schemed = [...text.matchAll(SCHEMED_LINK)].map(m => m[0]);
     if (schemed.some(link => !isAllowedLink(link))) return true;
     const rest = text.replace(SCHEMED_LINK, " ");
-    const domains = [...rest.matchAll(DOMAIN_LIKE)].map(m => m[0]).filter(t => !isFileName(t) && !isCyrillicAbbreviation(t));
+    const domains = [...rest.matchAll(DOMAIN_LIKE)].map(m => m[0]).filter(t => !isFileName(t) && !isCyrillicAbbreviation(t))
+        .filter(t => !(opts.liveStateFields && isLiveStateField(t)));
     if (domains.some(link => !isAllowedLink(link))) return true;
     return [...rest.matchAll(HANDLE)].some(m => !isAllowedHandle(m[0]));
 }
@@ -161,7 +175,7 @@ export function enforceGuardrails(r: DraftResult, teamNames: string[]): DraftRes
     const flagged = [
         ...(r.reply ? violations(r.reply, names) : []),
         ...(names?.test(r.hint) ? ["person_name_in_hint"] : []),
-        ...(hasForbiddenLink(r.hint) ? ["link_in_hint"] : []),
+        ...(hasForbiddenLink(r.hint, { liveStateFields: true }) ? ["link_in_hint"] : []),
     ];
     const result: DraftResult = { ...r };
     if (flagged.length > 0) result.needsHuman = true;

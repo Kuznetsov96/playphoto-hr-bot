@@ -78,4 +78,27 @@ describe("htmlToGuideText", () => {
         expect(text).not.toMatch(/^#+\s*$/m);
         expect(text).not.toMatch(/^-$/m);
     });
+
+    it("drops sections support does not need: guests, sales psychology with sources, trainer and page buttons", () => {
+        const text = htmlToGuideText(
+            `<body><section class="sec" id="guests"><div class="wrap"><h2>Як підходити до гостей</h2><div><p>Три кроки</p></div></div></section>
+             <section class="sec" id="sell"><h2>Продаж</h2><p>Продаж тут і зараз.</p>
+             <h3 class="sub">Як продавати більше</h3><ul><li>Дай магніти в руки.<details class="reason"><summary>Чому</summary><p class="reason__src">Джерела: X (1990)</p></details></li></ul>
+             <h3 class="sub">Електронні фото</h3><p>Кнопка «Надіслати».</p></section>
+             <div class="card trainer" id="trainer"><div class="shoot"><button id="half">Спуск наполовину</button></div><p>Вибери налаштування</p></div>
+             <h3>Камера готова?</h3><p class="check__count"><span>0</span> з <span>5</span></p><ul><li>ISO 800</li></ul><button data-reset>Почати знову</button>
+             <button class="tg__key" type="button">Мій графік</button><button class="tg__key" type="button">База знань</button></body>`,
+        );
+        expect(text).not.toMatch(/Як підходити|Три кроки|Як продавати більше|Дай магніти|Джерела|Спуск наполовину|Вибери налаштування|0 з 5|Почати знову/);
+        expect(text).toContain("## Продаж");
+        expect(text).toContain("### Електронні фото");
+        expect(text).toContain("- ISO 800");
+        expect(text).toMatch(/Мій графік\n+База знань/);
+    });
+
+    it("real guide.md has no dropped sections", async () => {
+        const { readFile } = await import("node:fs/promises");
+        const guide = await readFile(path.resolve(__dirname, "../../../../knowledge/support/guide.md"), "utf8");
+        expect(guide).not.toMatch(/Як підходити до гостей|Гарний кадр|Перевір себе|Джерела:|Спуск наполовину/);
+    });
 });

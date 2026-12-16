@@ -123,6 +123,16 @@ describe("enforceGuardrails", () => {
         expect(out.needsHuman).toBe(true);
     });
 
+    it("live-state field names in the hint are not links, but stay links in the reply", () => {
+        const hint = "printer.notReady since 14:10, till.pendingSales 3, deliveries.stuckUploading 1, parcels.inTransit, today.tillShiftOpen, deviceLogin.lastFailureReason EXPIRED, location.name, issues.code";
+        const out = enforceGuardrails({ ...base, hint }, []);
+        expect(out.flagged).toEqual([]);
+        expect(out.needsHuman).toBe(false);
+        expect(enforceGuardrails({ ...base, hint: "printer.notReady; see evil.com" }, []).flagged).toContain("link_in_hint");
+        expect(enforceGuardrails({ ...base, hint: "printer.evil.com/x" }, []).flagged).toContain("link_in_hint");
+        expect(check("Глянь printer.notReady").flagged).toContain("link");
+    });
+
     it("allows https://guide.playphoto.com.ua/…", () => {
         const out = check("Інструкція тут: https://guide.playphoto.com.ua/printer/nozzles.html.");
         expect(out.flagged).toEqual([]);
