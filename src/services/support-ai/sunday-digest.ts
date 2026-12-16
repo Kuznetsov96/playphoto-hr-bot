@@ -43,17 +43,26 @@ export function lastFridayStart(now: Date): Date {
 }
 
 function since(at: Date): string {
-    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(at);
+    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(at);
     const get = (type: string) => parts.find(p => p.type === type)?.value ?? "";
     return `${get("weekday")} ${get("hour")}:${get("minute")}`;
 }
 
+/** Ліміт Telegram — 4096 символів: решта списку згортається в «…and N more». */
+export const SUNDAY_LIST_MAX_LINES = 40;
+
 export function formatSundayWaitingList(threads: Pick<SupportThread, "topicId" | "lastQuestionAt">[]): string {
-    const lines = threads.map((thread, index) => {
+    const shown = threads.slice(0, SUNDAY_LIST_MAX_LINES);
+    const lines = shown.map((thread, index) => {
         const when = thread.lastQuestionAt ? ` · waiting since ${since(thread.lastQuestionAt)}` : "";
         return `${index + 1}. <a href="${getTopicLink(thread.topicId)}">Open thread</a>${when}`;
     });
-    return [`📋 ${threads.length} ${threads.length === 1 ? "thread is" : "threads are"} still waiting for a reply since Friday/Saturday:`, ...lines].join("\n");
+    const rest = threads.length - shown.length;
+    return [
+        `📋 ${threads.length} ${threads.length === 1 ? "thread is" : "threads are"} still waiting for a reply since Friday/Saturday:`,
+        ...lines,
+        ...(rest > 0 ? [`…and ${rest} more`] : []),
+    ].join("\n");
 }
 
 /** Один пост у General; порожній список — нічого не пишемо. Повертає кількість тем у пості. */

@@ -44,7 +44,7 @@ export const startWorkers = () => {
             const { purgeSupportAiTexts } = await import('../services/support-ai/retention.js');
             await purgeSupportAiTexts();
         }
-        if (job.name === 'support-ai-sunday') {
+        if (job.name === 'support-ai-sunday' && SUPPORT_AI.enabled) {
             const { postSundayWaitingList } = await import('../services/support-ai/sunday-digest.js');
             const sundayBot = new Bot(process.env.BOT_TOKEN!);
             installBlocklistOutgoingGuard(sundayBot.api);
@@ -65,6 +65,10 @@ export const startWorkers = () => {
     if (SUPPORT_AI.enabled) {
         defaultQueue.upsertJobScheduler('support-ai-sunday', { pattern: '0 10 * * 0', tz: 'Europe/Kyiv' }, { name: 'support-ai-sunday' })
             .catch(err => logger.error({ err }, 'support-ai-sunday schedule failed'));
+    } else {
+        // Прапорець вимкнено — старий розклад із Redis не лишається.
+        defaultQueue.removeJobScheduler('support-ai-sunday')
+            .catch(err => logger.error({ err }, 'support-ai-sunday unschedule failed'));
     }
 
     const broadcastWorker = new Worker(QUEUES.BROADCAST, async job => {
