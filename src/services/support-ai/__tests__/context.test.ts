@@ -7,7 +7,7 @@ vi.mock("../../../repositories/support-thread-repository.js", () => ({ supportTh
 vi.mock("../../support-thread-runtime.js", () => ({ threadPeople: {} }));
 vi.mock("../../aws-business-client.js", () => ({ awsBusinessClient: {} }));
 
-import { buildContext, IMAGE_LIMIT, type ContextDeps } from "../context.js";
+import { buildContext, downloadTelegramImage, IMAGE_LIMIT, kyivStamp, type ContextDeps } from "../context.js";
 
 const NOW = new Date("2026-12-16T12:00:00.000Z"); // 14:00 Київ, середа
 const min = (m: number) => new Date(NOW.getTime() - m * 60_000);
@@ -129,5 +129,29 @@ describe("buildContext", () => {
         expect(liveState).not.toHaveBeenCalled();
         expect(ctx.liveState).toBeNull();
         expect(ctx.person.isNew).toBe(false);
+    });
+});
+
+describe("downloadTelegramImage", () => {
+    it("gives up on a hanging getFile after 5 s", async () => {
+        vi.useFakeTimers();
+        const hanging = { getFile: () => new Promise(() => {}) } as unknown as Api;
+        const pending = downloadTelegramImage(hanging, "f1");
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await pending).toBeNull();
+    });
+
+    it("skips a file over 5 MB without downloading", async () => {
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+        const big = { getFile: async () => ({ file_path: "photos/a.jpg", file_size: 6 * 1024 * 1024 }) } as unknown as Api;
+        expect(await downloadTelegramImage(big, "f1")).toBeNull();
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+    });
+});
+
+describe("kyivStamp", () => {
+    it("uses 00 for the hour after midnight", () => {
+        expect(kyivStamp(new Date("2026-12-15T22:30:00.000Z"))).toBe("2026-12-16 00:30");
     });
 });

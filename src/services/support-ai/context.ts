@@ -19,6 +19,7 @@ export const IMAGE_WINDOW_MS = 30 * MINUTE_MS;
 export const IMAGE_LIMIT = 3;
 export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 export const LIVE_STATE_TIMEOUT_MS = 3_000;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 5_000;
 const SCHEDULE_DAYS_AHEAD = 7;
 /** Перші 30 днів після виходу — «нова»: їй пояснюють докладніше. */
 const NEW_STAFF_DAYS = 30;
@@ -81,7 +82,7 @@ export class ThreadNotFound extends Error {
 }
 
 export function kyivStamp(at: Date, withWeekday = false): string {
-    const time = at.toLocaleTimeString("en-GB", { timeZone: "Europe/Kyiv", hour: "2-digit", minute: "2-digit", hour12: false });
+    const time = at.toLocaleTimeString("en-GB", { timeZone: "Europe/Kyiv", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     const weekday = withWeekday ? ` ${at.toLocaleDateString("en-US", { timeZone: "Europe/Kyiv", weekday: "short" })}` : "";
     return `${kyivDay(at)} ${time}${weekday}`;
 }
@@ -107,17 +108,25 @@ function mediaTypeOf(filePath: string): string {
 
 /** Фото з Telegram: getFile → файл за токеном бота. Помилка чи понад 5 МБ — null, чернетка без нього. */
 export async function downloadTelegramImage(api: Api, fileId: string): Promise<{ mediaType: string; base64: string } | null> {
+    let timer: NodeJS.Timeout | undefined;
     try {
-        const file = await api.getFile(fileId);
+        const file = await Promise.race([
+            api.getFile(fileId),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error("getFile timeout")), IMAGE_DOWNLOAD_TIMEOUT_MS);
+            }),
+        ]);
+        clearTimeout(timer);
         if (!file.file_path || (file.file_size ?? 0) > IMAGE_MAX_BYTES) return null;
         const response = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`, {
-            signal: AbortSignal.timeout(5_000),
+            signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
         });
         if (!response.ok) return null;
         const bytes = Buffer.from(await response.arrayBuffer());
         if (bytes.length > IMAGE_MAX_BYTES) return null;
         return { mediaType: mediaTypeOf(file.file_path), base64: bytes.toString("base64") };
     } catch (err) {
+        clearTimeout(timer);
         logger.warn({ event: "support_ai.image_download_failed", error: err instanceof Error ? err.message : String(err) }, "support AI image skipped");
         return null;
     }

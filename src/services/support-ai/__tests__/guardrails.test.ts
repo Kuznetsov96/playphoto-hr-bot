@@ -42,6 +42,11 @@ describe("enforceGuardrails", () => {
         expect(check("Зміна з 10:00 до 19:00").flagged).toEqual([]);
     });
 
+    it("flags 4–8 digits followed by пін/код", () => {
+        expect(check("4821 — це твій пін").flagged).toContain("pin_code");
+        expect(check("Введи 123456 як код").flagged).toContain("pin_code");
+    });
+
     it("flags a card number", () => {
         expect(check("Скинь на 4441 1144 2233 5566").flagged).toContain("card_number");
     });
@@ -53,6 +58,16 @@ describe("enforceGuardrails", () => {
         expect(check("Напиши Олегу", team).flagged).toContain("person_name");
         // «Ринок» — інше слово, не ім'я.
         expect(check("Біля ринку є відділення", team).flagged).toEqual([]);
+    });
+
+    it("matches Cyrillic stems with case endings, not arbitrary continuations", () => {
+        const team = ["ігор", "олег", "рина"];
+        for (const text of ["Ігор подивиться", "Напиши Ігорю", "Немає Ігоря", "Олеже, глянь", "З Олегом", "Передам Рині"]) {
+            expect(check(text, team).flagged, text).toContain("person_name");
+        }
+        for (const text of ["Біля ринку є відділення", "Ринок закритий", "Ігорка нема"]) {
+            expect(check(text, team).flagged, text).toEqual([]);
+        }
     });
 
     it("flags a team name in the hint", () => {
@@ -67,9 +82,38 @@ describe("enforceGuardrails", () => {
         expect(check("Пиши в t.me/somechannel").flagged).toContain("link");
     });
 
+    it("link detection is fail-closed", () => {
+        for (const text of [
+            "Сайт: приклад.укр",
+            "Див. shop.de",
+            "Відкрий tg://resolve?domain=abc",
+            "Напиши @someone_here",
+            "Тиць https://evil.com@playphoto.com.ua/x",
+            "Тиць playphoto.com.ua.evil.com/x",
+            "Тиць evil.com?playphoto.com.ua",
+            "Тиць https://evil.com#playphoto.com.ua",
+            "ftp://playphoto.com.ua/x",
+        ]) {
+            expect(check(text).flagged, text).toContain("link");
+        }
+    });
+
+    it("does not treat numbers, ISO, file names or abbreviations as links", () => {
+        for (const text of ["Крок 1.5", "Зміна 10.12", "Постав ISO 800", "Скинь photo.jpg", "Папір, чорнила і т.ін.", "Точка в м.Київ"]) {
+            expect(check(text).flagged, text).toEqual([]);
+        }
+    });
+
+    it("flags a link in the hint", () => {
+        const out = enforceGuardrails({ ...base, hint: "See evil.com" }, []);
+        expect(out.flagged).toContain("link_in_hint");
+        expect(out.needsHuman).toBe(true);
+    });
+
     it("allows https://guide.playphoto.com.ua/…", () => {
-        const out = check("Інструкція тут: https://guide.playphoto.com.ua/printer/nozzles.");
+        const out = check("Інструкція тут: https://guide.playphoto.com.ua/printer/nozzles.html.");
         expect(out.flagged).toEqual([]);
+        expect(check("Або playphoto.com.ua/pay").flagged).toEqual([]);
         expect(out.needsHuman).toBe(false);
     });
 
@@ -99,8 +143,9 @@ describe("loadTeamNames", () => {
             { firstName: "Рина", lastName: "Ли" },
             { firstName: "Олена", lastName: null },
             { firstName: "Max 🔧", lastName: "O'Neil" },
+            { firstName: "PlayPhoto", lastName: "Support", staffProfile: { fullName: "Гнатюк Ірина" } },
         ]);
-        expect(await loadTeamNames("Олена")).toEqual(["рина", "max", "o'neil"]);
+        expect(await loadTeamNames("Олена")).toEqual(["рина", "max", "o'neil", "гнатюк", "ірина"]);
         const where = findMany.mock.calls[0]![0].where;
         expect(where.OR).toEqual(expect.arrayContaining([{ role: { in: ["ADMIN", "HR", "MENTOR"] } }]));
     });

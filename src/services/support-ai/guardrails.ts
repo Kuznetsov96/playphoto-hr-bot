@@ -19,7 +19,12 @@ const MONEY = new RegExp(
     `\\d[\\d\\s.,]*\\s*(?:грн|₴|uah|usd|eur|\\$|€|гривн${L}*|гривень|долар${L}*|євро)(?!${L})|[₴$€]\\s*\\d`,
     "iu",
 );
-const PIN = new RegExp(`(?<!${L})(?:пін|pin|код|пароль|password)[^\\d\\n]{0,20}?\\d{4,8}(?!\\d)`, "iu");
+const PIN_WORD = `(?<!${L})(?:пін|pin|код|пароль|password)`;
+/** Слово «пін/код», а поруч (до 20 знаків до чи після) — 4–8 цифр. */
+const PIN = new RegExp(
+    `${PIN_WORD}[^\\d\\n]{0,20}?\\d{4,8}(?!\\d)|(?<!\\d)\\d{4,8}(?!\\d)[^\\d\\n]{0,20}?${PIN_WORD}`,
+    "iu",
+);
 const CARD = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/u;
 const MONTHS = "січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд";
 const DAYS = "понеділ|вівтор|серед|четвер|п.ятниц|субот|неділ|завтра|сьогодні|післязавтра";
@@ -30,42 +35,94 @@ const PAYOUT_DATE = new RegExp(
     "iu",
 );
 const REPLACEMENT_FOUND = new RegExp(`замін${L}*\\s+(?:вже\\s+|теж\\s+)?знайд${L}*|знайш${L}*\\s+(?:тобі\\s+)?замін${L}*`, "iu");
-/** Схема/www/t.me або голий домен із поширеною зоною. */
-const LINK = /\b(?:https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|t\.me\/[^\s<>"']+|(?:[a-z0-9-]+\.)+(?:com|net|org|ua|ru|me|io|ly|gl|link|info|app|site|online|xyz)(?:\/[^\s<>"']*)?)/giu;
+/** Посилання зі схемою (будь-якою: http, tg, ftp…). */
+const SCHEMED_LINK = /(?<![\p{L}\d])[a-z][a-z\d+.-]*:\/\/[^\s<>"']+/giu;
+/** Будь-що схоже на домен, також кириличний (.укр): label.label…tld з необов'язковим шляхом. */
+const DOMAIN_LIKE = /(?<![\p{L}\d@._-])(?:[\p{L}\d-]+\.)+\p{L}{2,}(?![\p{L}\d-])(?:[/?#\\][^\s<>"']*)?/giu;
+/** Нік Telegram. */
+const HANDLE = /(?<![\p{L}\d_.])@[A-Za-z][A-Za-z\d_]{4,31}(?![A-Za-z\d_])/gu;
+/** «photo.jpg» — назва файлу, не посилання. */
+const FILE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "heic", "webp", "gif", "pdf", "doc", "docx", "xls", "xlsx", "txt", "zip", "mp4", "mov", "cr2", "cr3", "raw", "exe", "lnk"]);
 
-function hostAndPath(link: string): { host: string; path: string } {
-    const bare = link.replace(/^https?:\/\//i, "").replace(/[.,!?)»]+$/u, "");
-    const slash = bare.indexOf("/");
-    const host = (slash === -1 ? bare : bare.slice(0, slash)).toLowerCase().replace(/^www\./, "");
-    return { host, path: slash === -1 ? "" : bare.slice(slash + 1) };
+const TRAILING_PUNCTUATION = /[.,!?:;)»"']+$/u;
+
+function isAllowedHandle(handle: string): boolean {
+    return COMPANY_TELEGRAM_CHANNELS.includes(handle.slice(1).toLowerCase());
 }
 
-function isAllowedLink(link: string): boolean {
-    const { host, path } = hostAndPath(link);
+/**
+ * Дозволено лише https?/без схеми на playphoto.com.ua (і піддомени) та t.me/<канал компанії>.
+ * Сирий текст із `@`/`\` до шляху чи `?`/`#` перед першим `/` — відмова (обхід через userinfo тощо).
+ */
+export function isAllowedLink(raw: string): boolean {
+    const link = raw.replace(TRAILING_PUNCTUATION, "");
+    const scheme = /^([a-z][a-z\d+.-]*):\/\//i.exec(link);
+    if (scheme && !/^https?$/i.test(scheme[1]!)) return false;
+    const rest = scheme ? link.slice(scheme[0].length) : link;
+    const slash = rest.indexOf("/");
+    const authority = slash === -1 ? rest : rest.slice(0, slash);
+    if (/[@\\?#]/.test(authority)) return false;
+    let url: URL;
+    try {
+        url = new URL(scheme ? link : `https://${link}`);
+    } catch {
+        return false;
+    }
+    const host = url.hostname.toLowerCase();
     if (host === ALLOWED_DOMAIN || host.endsWith(`.${ALLOWED_DOMAIN}`)) return true;
     if (host === "t.me") {
-        const channel = path.split(/[/?#]/)[0]?.toLowerCase() ?? "";
+        const channel = url.pathname.split("/")[1]?.toLowerCase() ?? "";
         return COMPANY_TELEGRAM_CHANNELS.includes(channel);
     }
     return false;
 }
 
+function isFileName(token: string): boolean {
+    if (/[/?#\\]/.test(token)) return false;
+    const ext = token.replace(TRAILING_PUNCTUATION, "").split(".").pop()?.toLowerCase() ?? "";
+    return FILE_EXTENSIONS.has(ext);
+}
+
+/** Скорочення на кшталт «т.ін.», «м.Київ»: перша частина — одна кирилична літера. */
+function isCyrillicAbbreviation(token: string): boolean {
+    return /^\p{Script=Cyrillic}\./u.test(token);
+}
+
+/** Закрито за замовчуванням: усе, що схоже на посилання, домен чи нік, і не в білому списку. */
+export function hasForbiddenLink(text: string): boolean {
+    const schemed = [...text.matchAll(SCHEMED_LINK)].map(m => m[0]);
+    if (schemed.some(link => !isAllowedLink(link))) return true;
+    const rest = text.replace(SCHEMED_LINK, " ");
+    const domains = [...rest.matchAll(DOMAIN_LIKE)].map(m => m[0]).filter(t => !isFileName(t) && !isCyrillicAbbreviation(t));
+    if (domains.some(link => !isAllowedLink(link))) return true;
+    return [...rest.matchAll(HANDLE)].some(m => !isAllowedHandle(m[0]));
+}
+
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Відмінкові форми імені: «Рина» → рину, рині…; «Олег» → олега, олегу… — щоб «передам Рині» теж ловилось. */
-function nameForms(name: string): string[] {
-    const stem = name.slice(0, -1);
-    if (name.endsWith("а")) return [name, ...["и", "і", "у", "ою", "о"].map(e => stem + e)];
-    if (name.endsWith("я")) return [name, ...["і", "ю", "ею", "є", "ї", "єю"].map(e => stem + e)];
-    if (name.endsWith("й")) return [name, ...["я", "ю", "єві", "ям", "єм", "ї"].map(e => stem + e)];
-    if (/[бвгґджзклмнпрстфхцчшщ]$/u.test(name)) return [name, ...["а", "у", "ові", "ом", "е", "і"].map(e => name + e)];
-    return [name];
+const CYRILLIC_ENDINGS = ["", "а", "я", "и", "і", "ї", "у", "ю", "о", "е", "є", "ою", "ею", "єю", "ові", "еві", "єві", "ом", "ем", "єм", "ь", "й"];
+/** Чергування в кличному: Олег → Олеже, Марко → Марку тощо. */
+const VOCATIVE_ALTERNATION: Record<string, string> = { г: "ж", к: "ч", х: "ш" };
+
+/**
+ * Форми імені в тексті. Кириличне ім'я від 4 літер — основа (без кінцевої голосної/ь/й,
+ * не коротша за 3) + відмінкове закінчення з переліку: Ігор/Ігоря/Ігорю, Олег/Олеже, Рина/Рині.
+ * Довільне `основа\p{L}{0,3}` не годиться: «Рина» ловила б «ринку». Коротші й латинські — як є.
+ */
+function namePatternSource(name: string): string {
+    if (!/^\p{Script=Cyrillic}+$/u.test(name) || [...name].length < 4) return escape(name);
+    const stem = /[аеєиіїоуюяьй]$/u.test(name) ? name.slice(0, -1) : name;
+    if ([...stem].length < 3) return escape(name);
+    const endings = CYRILLIC_ENDINGS.map(escape).sort((a, b) => b.length - a.length).join("|");
+    const alternated = VOCATIVE_ALTERNATION[stem.slice(-1)];
+    const vocative = alternated ? `|${escape(stem.slice(0, -1) + alternated)}е` : "";
+    return `${escape(stem)}(?:${endings})${vocative}`;
 }
 
 function namePattern(teamNames: string[]): RegExp | null {
-    const forms = [...new Set(teamNames.flatMap(nameForms))].sort((a, b) => b.length - a.length).map(escape);
-    if (forms.length === 0) return null;
-    return new RegExp(`(?<!${L})(?:${forms.join("|")})(?!${L})`, "iu");
+    const sources = [...new Set(teamNames)].map(namePatternSource);
+    if (sources.length === 0) return null;
+    return new RegExp(`(?<!${L})(?:${sources.join("|")})(?!${L})`, "iu");
 }
 
 function violations(text: string, names: RegExp | null): string[] {
@@ -75,7 +132,7 @@ function violations(text: string, names: RegExp | null): string[] {
     if (CARD.test(text)) found.push("card_number");
     if (PAYOUT_DATE.test(text)) found.push("payout_date");
     if (REPLACEMENT_FOUND.test(text)) found.push("replacement_found");
-    if ([...text.matchAll(LINK)].some(match => !isAllowedLink(match[0]))) found.push("link");
+    if (hasForbiddenLink(text)) found.push("link");
     if (names?.test(text)) found.push("person_name");
     return found;
 }
@@ -85,6 +142,7 @@ export function enforceGuardrails(r: DraftResult, teamNames: string[]): DraftRes
     const flagged = [
         ...(r.reply ? violations(r.reply, names) : []),
         ...(names?.test(r.hint) ? ["person_name_in_hint"] : []),
+        ...(hasForbiddenLink(r.hint) ? ["link_in_hint"] : []),
     ];
     const result: DraftResult = { ...r };
     if (flagged.length > 0) result.needsHuman = true;
@@ -98,12 +156,19 @@ export function enforceGuardrails(r: DraftResult, teamNames: string[]): DraftRes
     return { ...result, flagged };
 }
 
+/** Слова з Telegram-імен команди, що не є іменами («Рина Support», «PlayPhoto Admin»). */
+const NOT_NAMES = new Set([
+    "playphoto", "play", "photo", "support", "admin", "manager", "team", "bot", "office", "hr",
+    "підтримка", "фото", "адмін", "менеджер", "менеджерка", "команда", "офіс", "плейфото",
+    "поддержка", "админ",
+]);
+
 /** Слова імені/прізвища: нижній регістр, лише літери (з апострофом), від 3 літер. */
 export function nameTokens(...values: (string | null | undefined)[]): string[] {
     return values
         .flatMap(value => (value ?? "").toLowerCase().split(/[^\p{L}'ʼ’]+/u))
         .map(token => token.replace(/^['ʼ’]+|['ʼ’]+$/gu, ""))
-        .filter(token => [...token].filter(ch => /\p{L}/u.test(ch)).length >= 3);
+        .filter(token => [...token].filter(ch => /\p{L}/u.test(ch)).length >= 3 && !NOT_NAMES.has(token));
 }
 
 /**
@@ -121,8 +186,9 @@ export async function loadTeamNames(photographerFirstName: string | null): Promi
                 { mentorProfile: { isNot: null } },
             ],
         },
-        select: { firstName: true, lastName: true },
+        select: { firstName: true, lastName: true, staffProfile: { select: { fullName: true } } },
     });
     const own = new Set(nameTokens(photographerFirstName));
-    return [...new Set(users.flatMap(user => nameTokens(user.firstName, user.lastName)))].filter(name => !own.has(name));
+    const names = users.flatMap(user => nameTokens(user.firstName, user.lastName, user.staffProfile?.fullName));
+    return [...new Set(names)].filter(name => !own.has(name));
 }
