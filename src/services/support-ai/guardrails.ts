@@ -90,14 +90,26 @@ function isCyrillicAbbreviation(token: string): boolean {
     return /^\p{Script=Cyrillic}\./u.test(token);
 }
 
-/** Перші сегменти полів живого стану: hint може їх цитувати («printer.notReady»), це не домени. */
-const LIVE_STATE_PREFIXES = new Set(["printer", "till", "deliveries", "parcels", "today", "devicelogin", "location", "issues"]);
+/**
+ * Точні шляхи полів живого стану (SupportLiveState в aws-business-client.ts), які hint може цитувати:
+ * «printer.notReady» — не домен. Лише ці два сегменти, з урахуванням регістру; будь-що інше
+ * («printer.evil.com», «till.example.ua») перевіряється як посилання.
+ */
+const LIVE_STATE_FIELDS = new Set([
+    ...["publicId", "name", "city"].map(f => `location.${f}`),
+    ...["shiftStartsAt", "shiftEndsAt", "tillShiftOpen", "tillShiftOpenedAt", "colleaguesOnShift"].map(f => `today.${f}`),
+    ...["kind", "online", "minutesSinceHeartbeat", "agentVersion", "photoWindowVersion", "usbRead", "photoWindowUpdateState"].map(f => `devices.${f}`),
+    ...["code", "since", "detail"].map(f => `issues.${f}`),
+    ...["model", "boxPercent", "platenPercent", "state", "failedJobsToday", "notReady"].map(f => `printer.${f}`),
+    ...["pendingSales", "oldestPendingAt"].map(f => `till.${f}`),
+    ...["stuckUploading", "returned"].map(f => `deliveries.${f}`),
+    ...["inTransit", "arrivedAwaitingReceipt"].map(f => `parcels.${f}`),
+    ...["status", "shiftDate"].map(f => `replacement.${f}`),
+    ...["lastSuccessAt", "failuresLastHour", "lastFailureReason"].map(f => `deviceLogin.${f}`),
+]);
 
-/** «printer.notReady», «deviceLogin.lastFailureReason» — поле живого стану, без шляху. */
 function isLiveStateField(token: string): boolean {
-    if (/[/?#\\]/.test(token)) return false;
-    const first = token.split(".")[0]?.toLowerCase() ?? "";
-    return LIVE_STATE_PREFIXES.has(first);
+    return LIVE_STATE_FIELDS.has(token.replace(TRAILING_PUNCTUATION, ""));
 }
 
 /**

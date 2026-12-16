@@ -130,6 +130,12 @@ describe("enforceGuardrails", () => {
         expect(out.needsHuman).toBe(false);
         expect(enforceGuardrails({ ...base, hint: "printer.notReady; see evil.com" }, []).flagged).toContain("link_in_hint");
         expect(enforceGuardrails({ ...base, hint: "printer.evil.com/x" }, []).flagged).toContain("link_in_hint");
+        for (const hint of ["printer.evil.com", "till.example.ua", "printer.notReady.com", "till.example.ua/x", "printer.NotReady", "printer.evil"]) {
+            expect(enforceGuardrails({ ...base, hint }, []).flagged, hint).toContain("link_in_hint");
+        }
+        for (const hint of ["printer.notReady", "till.pendingSales.", "(deviceLogin.lastFailureReason)"]) {
+            expect(enforceGuardrails({ ...base, hint }, []).flagged, hint).toEqual([]);
+        }
         expect(check("Глянь printer.notReady").flagged).toContain("link");
     });
 
