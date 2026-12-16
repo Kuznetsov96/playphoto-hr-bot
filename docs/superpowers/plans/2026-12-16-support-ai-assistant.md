@@ -194,17 +194,17 @@ export function processSupportAiJob(job: { threadId: string; triggeredAt: string
 - Produces: `noteMassEvent(type: 'power_outage'|'air_alert', threadId: string, city: string, now: Date): Promise<void>` — Redis sorted set per type, 30-min window; ≥ 3 distinct threads and no post for this type in 2 h → one post to the support chat General topic (no `message_thread_id`): `⚡ 3 photographers report power outage in 30 min (Lviv ×2, Kyiv ×1). Consider a broadcast →` + URL if configured. `postSundayWaitingList(api, now)` — threads `WAITING` whose `lastQuestionAt` is in last Fri 00:00–Sun 10:00 Kyiv → one post with topic links; none → nothing.
 - [ ] Steps: failing tests (`third distinct thread posts once`, `same thread thrice does not post`, `second burst within 2 h silent`, `sunday list empty → no post`, `lists only WAITING from Fri–Sun`) → implement → PASS → commit `feat(support-ai): масові події й список на неділю`.
 
-### Task 10: `/support_ai` owner command
+### Task 10: «🤖 Support AI» button in the admin panel
 
 **Files:**
-- Create: `src/handlers/admin/support-ai-admin.ts`; register in the admin composer (`ADMIN_IDS` only)
+- Create: `src/handlers/admin/support-ai-admin.ts`; add a `🤖 Support AI` item to the admin panel menu next to the existing Talent Radar item (same menu file and pattern), visible to `ADMIN_IDS` only. No slash command (owner 16.12: button, not command).
 - Modify: `src/constants/admin-texts.ts`
 - Test: `src/handlers/__tests__/support-ai-admin.test.ts`
 
 **Interfaces:**
 - Consumes: `loadSettings/saveSettings/resolveMode` (Task 1), `SupportAiDraft` counts.
 - Produces: screen: mode now, weekdays, on-call, allowed categories (toggle buttons `sai:a:cat:<category>`), `Autopilot today: on/off` (`sai:a:today:on|off`), weekday toggles `sai:a:wd:<0-6>`, 7-day stats per outcome. Callback data ≤ 64 bytes.
-- [ ] Steps: failing tests (`non-admin refused`, `today off writes override for Kyiv date`, `category toggle persists`, `stats count outcomes for 7 days`) → implement → PASS → commit `feat(support-ai): команда власника /support_ai`.
+- [ ] Steps: failing tests (`item hidden for non-admin`, `non-admin callback refused`, `today off writes override for Kyiv date`, `category toggle persists`, `stats count outcomes for 7 days`) → implement → PASS → commit `feat(support-ai): кнопка Support AI в адмінці`.
 
 ### Task 11: Weekly report script
 
@@ -233,4 +233,4 @@ export function processSupportAiJob(job: { threadId: string; triggeredAt: string
 
 - [ ] IAM: role `playphoto-staging-ec2` gets `bedrock:InvokeModel` on `eu.anthropic.claude-sonnet-4-6` inference profile and its regional foundation models (owner applies; write the exact JSON in the PR description).
 - [ ] Full local CI as in `pipeline.yml`: `npm ci`, `npm run build`, checks block, `npm test`.
-- [ ] Release order: webapp (live-state + failed-login audit) → bot with `support_ai_enabled` unchecked → Task 12 gate → enable Copilot → after 2–3 weeks of the weekly report → autopilot weekdays in `/support_ai`.
+- [ ] Release order: webapp (live-state + failed-login audit) → bot with `support_ai_enabled` unchecked → Task 12 gate → enable Copilot → after 2–3 weeks of the weekly report → autopilot weekdays via the admin-panel button.
