@@ -41,6 +41,9 @@ describe("loadKnowledge", () => {
         const { system } = await loadKnowledge();
         expect(system).toContain("Правила відповідей");
         expect(system).toContain("Підтримка");
+        expect(system).toContain("Системи та інструменти");
+        expect(system).toContain("lastFailureReason");
+        expect(system).not.toContain("До змісту гіда");
     });
 
     it("missing file throws at startup when SUPPORT_AI_ENABLED", async () => {
@@ -60,5 +63,19 @@ describe("htmlToGuideText", () => {
         expect(text).toContain("Увімкни ноутбук & камеру.");
         expect(text).toContain("- Раз");
         expect(text).not.toMatch(/evil|a\{\}|x\.png|<|T\n/);
+    });
+
+    it("drops guide navigation: skip link, header bar, nav chips, table-of-contents dialog, empty headings and bullets", () => {
+        const text = htmlToGuideText(
+            `<body><a class="skip" href="#look">До змісту гіда</a>
+             <header class="bar"><a href="#top">Гід фотографа</a><nav><a href="#look">Вигляд</a></nav></header>
+             <dialog class="toc"><h2>Зміст</h2><button>Закрити</button><ol><li><a href="#look">Як ми виглядаємо</a></li></ol></dialog>
+             <h2>Відкриття</h2><h4 id="x"></h4><ul><li><img src="a.png"></li><li>Увімкни ноутбук</li></ul></body>`,
+        );
+        expect(text).not.toMatch(/До змісту|Зміст|Закрити|Вигляд|Як ми виглядаємо/);
+        expect(text).toContain("## Відкриття");
+        expect(text).toContain("- Увімкни ноутбук");
+        expect(text).not.toMatch(/^#+\s*$/m);
+        expect(text).not.toMatch(/^-$/m);
     });
 });
