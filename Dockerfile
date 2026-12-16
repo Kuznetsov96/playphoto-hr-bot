@@ -64,6 +64,9 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/scripts ./scripts
 COPY package.json ./
 COPY prisma ./prisma/
+# Файли знань ШІ-помічника підтримки читаються з диска під час роботи
+COPY --from=builder /app/knowledge ./knowledge
+COPY --from=builder /app/docs/support-tone.md ./docs/support-tone.md
 
 # Standard Telegram Bot stop signal
 STOPSIGNAL SIGINT

@@ -85,6 +85,9 @@ async function bootstrap() {
             process.exit(1);
         }
 
+        // Якщо ШІ-помічник підтримки увімкнено, а файлу знань немає — не стартуємо
+        await (await import("./services/support-ai/knowledge.js")).assertKnowledgeAtStartup();
+
         await prisma.$connect();
 
         if (BUSINESS_DATA_SOURCE === "aws") {
