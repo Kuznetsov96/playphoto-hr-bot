@@ -158,6 +158,13 @@ on:
         required: true
         type: boolean
         default: true
+      # Чернетки відповідей підтримки від моделі (Bedrock). Умовчання `true`,
+      # як вимагає контракт; перший викат — зі ЗНЯТОЮ галочкою.
+      support_ai_enabled:
+        description: Draft support answers with the AI assistant (Bedrock)
+        required: true
+        type: boolean
+        default: true
       # Історія розсилок у вебаппі: бот надсилає повні знімки розсилок.
       # Умовчання `true`, як вимагає контракт; перший викат — зі ЗНЯТОЮ галочкою,
       # доки вебапп з історією розсилок не випущений.
@@ -412,6 +419,7 @@ jobs:
             printf 'AWS_RECRUITING_COMMANDS_ENABLED=%q\n' "${{ inputs.recruiting_commands_enabled }}"
             printf 'AWS_RECRUITING_TATTOO_WEB_ENABLED=%q\n' "${{ inputs.recruiting_tattoo_web_enabled }}"
             printf 'SUPPORT_THREADS_ENABLED=%q\n' "${{ inputs.support_threads_enabled }}"
+            printf 'SUPPORT_AI_ENABLED=%q\n' "${{ inputs.support_ai_enabled }}"
             printf 'ANNOUNCEMENTS_SYNC_ENABLED=%q\n' "${{ inputs.announcements_sync_enabled }}"
             printf 'ANNOUNCEMENTS_COMMANDS_ENABLED=%q\n' "${{ inputs.announcements_commands_enabled }}"
             printf 'LIVE_SAFE_ROLLBACK_VERSION=%q\n' 1
@@ -515,6 +523,7 @@ jobs:
             echo '- Recruiting webapp commands: `${{ inputs.recruiting_commands_enabled }}`'
             echo '- Recruiting tattoo web routes: `${{ inputs.recruiting_tattoo_web_enabled }}`'
             echo '- Support person threads: `${{ inputs.support_threads_enabled }}`'
+            echo '- Support AI assistant: `${{ inputs.support_ai_enabled }}`'
             echo '- Announcements history sync: `${{ inputs.announcements_sync_enabled }}`'
             echo '- Announcements webapp commands: `${{ inputs.announcements_commands_enabled }}`'
             echo '- Previous live-safe rollback baseline: `${{ steps.rollback_baseline.outputs.safe }}`'

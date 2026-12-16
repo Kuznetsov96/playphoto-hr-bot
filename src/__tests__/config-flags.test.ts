@@ -25,6 +25,17 @@ describe('canonical replacement flags', () => {
   });
 });
 
+describe('support AI settings', () => {
+  it('defaults to disabled, Sonnet 4.6 on eu-north-1', async () => {
+    const config = await import('../config.js');
+    expect(config.SUPPORT_AI).toEqual({
+      enabled: false,
+      model: 'eu.anthropic.claude-sonnet-4-6',
+      bedrockRegion: 'eu-north-1',
+    });
+  });
+});
+
 describe('support person threads flag', () => {
   // Старі тікети лишаються робочими, доки власник не ввімкне прапорець у формі деплою.
   it('defaults SUPPORT_THREADS_ENABLED to false', async () => {
