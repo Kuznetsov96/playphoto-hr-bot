@@ -1,5 +1,5 @@
 import { Worker } from 'bullmq';
-import { QUEUES } from '../core/queue.js';
+import { QUEUES, defaultQueue } from '../core/queue.js';
 import { redis } from '../core/redis.js';
 import logger from '../core/logger.js';
 import { broadcastService } from '../services/broadcast.js';
@@ -36,12 +36,20 @@ export const startWorkers = () => {
             const { processCandidateMirrorPush } = await import('../services/recruiting-mirror/push-service.js');
             await processCandidateMirrorPush(job.data.candidateId);
         }
+        if (job.name === 'support-ai-retention') {
+            const { purgeSupportAiTexts } = await import('../services/support-ai/retention.js');
+            await purgeSupportAiTexts();
+        }
         if (job.name === 'announcement-sync') {
             // Ошибка пробрасывается — ретраи (attempts/backoff) ведёт BullMQ.
             const { processAnnouncementSync } = await import('../services/announcement-sync.js');
             await processAnnouncementSync(job.data.broadcastId);
         }
     }, { connection });
+
+    // Щодня о 03:30 за Києвом: тексти розмов і чернеток старші за 180 днів зникають.
+    defaultQueue.upsertJobScheduler('support-ai-retention', { pattern: '30 3 * * *', tz: 'Europe/Kyiv' }, { name: 'support-ai-retention' })
+        .catch(err => logger.error({ err }, 'support-ai-retention schedule failed'));
 
     const broadcastWorker = new Worker(QUEUES.BROADCAST, async job => {
         logger.info({ jobId: job.id }, 'Processing broadcast');

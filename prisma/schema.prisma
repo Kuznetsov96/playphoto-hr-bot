@@ -1112,12 +1112,48 @@ model SupportMessageLink {
   privateMessageId Int?
   /// CONTEXT: що показати фотографині, коли підтримка відповідає на цей пост.
   contextText      String?
+  /// Текст або підпис після вичистки номерів карток і кодів; шифрується, зникає через 180 днів.
+  text             String?
+  /// photo | video | document | voice | video_note | sticker | animation | audio.
+  mediaKind        String?
+  /// file_id найбільшого фото (для моделі), інше — лише мітка mediaKind.
+  mediaFileId      String?
   createdAt        DateTime      @default(now())
   thread           SupportThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
 
   @@unique([topicChatId, topicMessageId])
   @@index([privateChatId, privateMessageId])
   @@index([threadId, createdAt])
+}
+
+/// Чернетки відповідей ШІ-помічника підтримки: що запропоновано і чим закінчилось.
+model SupportAiDraft {
+  id                     String    @id @default(cuid())
+  threadId               String
+  mode                   String
+  triggerTopicMessageIds Int[]
+  category               String?
+  urgency                String?
+  sensitive              Boolean   @default(false)
+  confidence             String?
+  needsHuman             Boolean   @default(true)
+  /// Шифрується, зникає через 180 днів.
+  reply                  String?
+  hint                   String?
+  topicMessageId         Int?
+  outcome                String
+  /// Шифрується, зникає через 180 днів.
+  humanReplyText         String?
+  model                  String
+  inputTokens            Int?
+  outputTokens           Int?
+  cacheReadTokens        Int?
+  latencyMs              Int?
+  createdAt              DateTime  @default(now())
+  resolvedAt             DateTime?
+
+  @@index([threadId, createdAt])
+  @@index([outcome, createdAt])
 }
 
 /// Список заборонених Telegram ID: веде вебапп і надсилає у знімку, бот лише тримає копію.

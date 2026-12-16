@@ -12,7 +12,9 @@ const encryptFields: Record<string, string[]> = {
   Message: ['content'],
   UserTimelineEvent: ['text', 'metadata'],
   Task: ['taskText'],
-  SupportTicket: ['issueText']
+  SupportTicket: ['issueText'],
+  SupportMessageLink: ['text'],
+  SupportAiDraft: ['reply', 'humanReplyText']
 };
 
 const allSensitiveFields = Object.values(encryptFields).flat();

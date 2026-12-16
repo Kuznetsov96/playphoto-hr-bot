@@ -12,6 +12,10 @@ export type NewLink = {
     privateChatId?: bigint | null;
     privateMessageId?: number | null;
     contextText?: string | null;
+    /** Текст чи підпис після redactForAi. */
+    text?: string | null;
+    mediaKind?: string | null;
+    mediaFileId?: string | null;
 };
 
 export type LegacyConversation = {
@@ -68,6 +72,9 @@ export class SupportThreadRepository {
                 privateChatId: link.privateChatId ?? null,
                 privateMessageId: link.privateMessageId ?? null,
                 contextText: link.contextText ?? null,
+                text: link.text ?? null,
+                mediaKind: link.mediaKind ?? null,
+                mediaFileId: link.mediaFileId ?? null,
             }],
             skipDuplicates: true,
         });
@@ -95,6 +102,25 @@ export class SupportThreadRepository {
             orderBy: { id: "desc" },
             take: limit,
         });
+    }
+
+    /** Розмова для помічника: повідомлення IN/OUT від `since`, найновіші `limit`, від старих до нових. */
+    async listConversation(threadId: string, since: Date, limit: number) {
+        const rows = await prisma.supportMessageLink.findMany({
+            where: { threadId, direction: { in: ["IN", "OUT"] }, createdAt: { gte: since }, OR: [{ text: { not: null } }, { mediaKind: { not: null } }] },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: limit,
+        });
+        return rows.reverse();
+    }
+
+    /** Тексти старші за межу зникають, самі пари лишаються (цитати, правки). */
+    async purgeTextsOlderThan(date: Date) {
+        const [links, drafts] = await Promise.all([
+            prisma.supportMessageLink.updateMany({ where: { createdAt: { lt: date }, text: { not: null } }, data: { text: null } }),
+            prisma.supportAiDraft.updateMany({ where: { createdAt: { lt: date }, OR: [{ reply: { not: null } }, { humanReplyText: { not: null } }] }, data: { reply: null, humanReplyText: null } }),
+        ]);
+        return { links: links.count, drafts: drafts.count };
     }
 
     deleteLinksOlderThan(date: Date) {

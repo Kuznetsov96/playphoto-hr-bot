@@ -75,6 +75,16 @@ describe("повідомлення фотографині в тему", () => {
         expect(api.sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
     });
 
+    it("зберігає текст без номера картки, а фото — з видом і файлом найбільшого розміру", async () => {
+        const { service, api, links } = setup();
+        await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(11, "5457 0825 4023 3231 дякую"), contexts: [] });
+        expect(links).toContainEqual(expect.objectContaining({ direction: "IN", text: "[картка] дякую", mediaKind: null, mediaFileId: null }));
+
+        const photo = text(12, "", { text: undefined, caption: "ISO 800", photo: [{ file_id: "small" }, { file_id: "big" }] });
+        await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: photo, contexts: [] });
+        expect(links).toContainEqual(expect.objectContaining({ direction: "IN", privateMessageId: 12, text: "ISO 800", mediaKind: "photo", mediaFileId: "big" }));
+    });
+
     it("друге повідомлення за годину — лише ✍, без тексту", async () => {
         const { service, api } = setup({ lastStaffAt: new Date("2026-10-08T11:00:00Z") });
         await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(12, "І ще одне питання"), contexts: [] });

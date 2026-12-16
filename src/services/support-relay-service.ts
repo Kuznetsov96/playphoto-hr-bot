@@ -7,12 +7,29 @@ import type { SupportThreadRepository } from "../repositories/support-thread-rep
 import { isAcknowledgement, isRelayable } from "../utils/support-thread-format.js";
 import { escapeHtml, msgToHtml } from "../handlers/admin/utils.js";
 import type { AlbumBuffer } from "../utils/album-buffer.js";
+import { redactForAi } from "./support-ai/redact.js";
 import { isTopicGoneError, type SupportThreadService } from "./support-thread-service.js";
 
 /**
  * Пересилання між постійною темою і приватним чатом співробітниці (spec 2026-10-08):
  * пари повідомлень для цитат, правок і реакцій, статус теми, підтвердження.
  */
+
+/** Що зберігаємо про повідомлення для помічника: текст чи підпис без карток і кодів, вид і файл вкладення. */
+export function storedContent(message: Message): { text: string | null; mediaKind: string | null; mediaFileId: string | null } {
+    const raw = (message.text ?? message.caption ?? "").trim();
+    const photo = message.photo?.length ? message.photo[message.photo.length - 1]! : null;
+    const mediaKind = photo ? "photo"
+        : message.video ? "video"
+        : message.document ? "document"
+        : message.voice ? "voice"
+        : message.video_note ? "video_note"
+        : message.sticker ? "sticker"
+        : message.animation ? "animation"
+        : message.audio ? "audio"
+        : null;
+    return { text: raw ? redactForAi(raw) : null, mediaKind, mediaFileId: photo?.file_id ?? null };
+}
 
 /** Пост бота в темі перед повідомленням: що за задача, зйомка, розсилка. */
 export type ThreadContext = {
@@ -168,6 +185,7 @@ export class SupportRelayService {
             topicMessageId: copiedId,
             privateChatId: BigInt(chatId),
             privateMessageId: message.message_id,
+            ...storedContent(message),
         });
         await this.afterStaffDelivery(api, thread, userId, chatId, message, isAcknowledgement(message));
         return "delivered";
@@ -206,6 +224,7 @@ export class SupportRelayService {
                 topicMessageId: copied.message_id,
                 privateChatId: BigInt(staffChatId),
                 privateMessageId,
+                ...storedContent(message),
             });
         } catch (error) {
             logger.warn({ err: error, threadId: thread.id }, "Admin-panel message could not be mirrored into the support topic");
@@ -335,6 +354,7 @@ export class SupportRelayService {
                 privateChatId: BigInt(staffChatId),
                 privateMessageId: delivered.messageId,
                 contextText: delivered.contextText,
+                ...storedContent(message),
             });
             thread = await this.afterSupportDelivery(api, thread, sender, message);
         } catch (error) {
@@ -517,6 +537,7 @@ export class SupportRelayService {
                         topicMessageId: messages[index]!.message_id,
                         privateChatId: BigInt(staffChatId),
                         privateMessageId: copied[index]!.message_id,
+                        ...storedContent(messages[index]!),
                     });
                 }
             }
@@ -656,6 +677,7 @@ export class SupportRelayService {
                         topicMessageId: copied[index]!.message_id,
                         privateChatId: BigInt(chatId),
                         privateMessageId: messages[index]!.message_id,
+                        ...storedContent(messages[index]!),
                     });
                 }
             } catch (error) {

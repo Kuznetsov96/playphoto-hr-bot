@@ -76,6 +76,12 @@ describe("відповідь із теми фотографині", () => {
         expect(thread.lastEvent).toEqual({ kind: "support_reply", actorTelegramId: BigInt(SUPPORT_ACCOUNT) });
     });
 
+    it("відповідь підтримки зберігається текстом без кодів", async () => {
+        const { service, api, links } = setup();
+        await service.relaySupportMessage(api, { message: inTopic(32, { text: "Твій ПІН 123456, дзвони 0501234567" }), sender });
+        expect(links).toContainEqual(expect.objectContaining({ direction: "OUT", topicMessageId: 32, text: "Твій ПІН [пін], дзвони [телефон]" }));
+    });
+
     it("службове повідомлення теми не пересилається", async () => {
         const { service, api } = setup();
         await expect(service.relaySupportMessage(api, { message: inTopic(32, { text: undefined, forum_topic_edited: { name: "x" } }), sender })).resolves.toBe("ignored");
