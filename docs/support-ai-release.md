@@ -39,16 +39,36 @@ Diff до існуючого твердження для Haiku (приклад �
 звузити, перелічіть регіони профілю), і що модель увімкнена (model access) в акаунті.
 Модель: `SUPPORT_AI_MODEL` (типово `eu.anthropic.claude-sonnet-4-6`), регіон `SUPPORT_AI_BEDROCK_REGION` (типово `eu-north-1`).
 
-Перевірка після додавання: короткий `aws bedrock-runtime invoke-model` з інстанса (SSM) на цей ID.
+Перевірка після додавання: короткий виклик з інстанса (SSM, AWS CLI v2) на цей ID. Тіло повне:
+без `anthropic_version` Bedrock відхиляє запит до моделей Anthropic.
+
+```bash
+aws bedrock-runtime invoke-model \
+  --region eu-north-1 \
+  --model-id eu.anthropic.claude-sonnet-4-6 \
+  --content-type application/json \
+  --accept application/json \
+  --cli-binary-format raw-in-base64-out \
+  --body '{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"ping"}]}]}' \
+  /tmp/bedrock-ping.json && cat /tmp/bedrock-ping.json; rm -f /tmp/bedrock-ping.json
+```
+
+Очікувано: JSON з `"type":"message"` і `content`. `AccessDeniedException` — право ще не те; `ValidationException` про модель — модель не ввімкнена в акаунті.
 
 ## 2. Порядок випуску (обов'язковий)
 
 1. Вебапп, гілка `feat/bot-support-live-state` (голова `d01a3b8c4`): ендпоінт живого стану + аудит невдалого входу пристрою.
 2. Бот (цей PR-less гілка) через deploy-форму з `support_ai_enabled` ЗНЯТОЮ галочкою. Інші прапори за звичайним контрактом.
+
+   **Кожен викат бота, поки вичитка знань (крок 3) не пройдена, — з ЗНЯТОЮ галочкою `support_ai_enabled`.**
+   У формі вона типово поставлена (`default: true`), тож знімати її треба руками щоразу, зокрема на викатах
+   інших змін бота. Забута галочка = помічник увімкнеться на непрочитаних знаннях.
 3. Вичитка знань менеджеркою підтримки і власником: `knowledge/support/{guide,rules,processes,systems,examples}.md`.
    Папка перегляду `~/PlayPhoto/support-ai-review/`: `processes-evidence.md` (звідки взято процеси) і `unconfirmed.md` (що НЕ підтверджено і залишено поза промптом).
 4. Увімкнути Copilot: передеплой з поставленою галочкою `support_ai_enabled`.
-5. Через 2-3 тижні щотижневих звітів (розділ 4): увімкнути Autopilot у будні кнопкою «Support AI» в адмін-панелі (ролі SUPER_ADMIN, CO_FOUNDER, SUPPORT).
+5. Спершу лише Copilot: типово днів автопілота немає (екран «Support AI» показує `Autopilot days: none — Copilot every day`).
+   Через 2-3 тижні щотижневих звітів (розділ 4) власник у «Support AI» в адмін-панелі (ролі SUPER_ADMIN, CO_FOUNDER, SUPPORT)
+   відмічає дні Autopilot: пт (Fri, 5) і сб (Sat, 6).
 
 ## 3. Міграції (лише додавання)
 
@@ -63,17 +83,38 @@ Diff до існуючого твердження для Haiku (приклад �
 імпортує `dist/` відносно себе, тому лягає в `/app/dist`):
 
 ```bash
-cd "/Users/vitaliikuznetsov/PlayPhoto/Webapp PlayPhoto/apps/api"
-CONTAINER=playphoto-bot-bot-1 ./scripts/run-delivery-expense-audit.sh \
-  /Users/vitaliikuznetsov/PlayPhoto/wt/bot-support-ai/scripts/support-ai-weekly-report.mjs --days 7
+cd "$HOME/PlayPhoto/Webapp PlayPhoto/apps/api"
+(
+  # Раннер зберігає повний вивід у файл; у звіті розшифровані зразки відповідей — файл видаляється на виході.
+  export OUT_FILE="$(mktemp -t support-ai-weekly-report)"
+  trap 'rm -f "$OUT_FILE"' EXIT
+  CONTAINER=playphoto-bot-bot-1 ./scripts/run-delivery-expense-audit.sh \
+    "$HOME/PlayPhoto/wt/bot-support-ai/scripts/support-ai-weekly-report.mjs" --days 7 >/dev/null
+  cat "$OUT_FILE"
+)
 ```
 
-Скрипт читає лише; вивід до ~18 КБ (ліміт SSM 24 000), повний вивід також у `/tmp/support-ai-weekly-report-*.txt`.
+Скрипт читає лише й нічого не пише ні в контейнері, ні на диск; вивід до ~18 КБ (ліміт SSM 24 000).
+Копію виводу, яку раннер кладе у файл, команда вище видаляє (`trap … EXIT`); без обгортки вона лишилась би
+в `/tmp/support-ai-weekly-report-*.txt` з розшифрованими текстами — такі файли видаляйте руками.
 Ціни в скрипті (`PRICE_*`) - заготовки, звірити з прайсом AWS Bedrock перед тим, як вірити рядку вартості.
 
 ## 5. Відкат
 
 Зняти галочку `support_ai_enabled` і передеплоїти. Збережені тексти лишаються, таблиця чернеток лишається.
+
+## 5a. З вимкненим прапорцем (With the flag off)
+
+`support_ai_enabled` знятий — помічник не ставить job і не пише фотографиням. Але ця гілка вже змінює поведінку й без нього:
+
+- Кнопка «Support AI» в адмін-панелі і її екран видимі (ролі SUPER_ADMIN, CO_FOUNDER, SUPPORT); екран каже
+  `Assistant is off (deploy flag)`, налаштування можна міняти.
+- Пари повідомлень (`support_message_links`) живуть 180 днів замість 90.
+- Щоденна job `support-ai-retention` (03:30 Київ) зареєстрована й працює: обнуляє тексти старші за 180 днів.
+- Тексти й підписи нових повідомлень у темах зберігаються в парах (зашифровано, без карток і кодів).
+- Send під уже показаними чернетками працює: чернетка, показана до відкату, надсилається фотографині.
+- На старті бота черга `support-ai` очищується (`obliterate`): після повторного ввімкнення не прийдуть
+  відповіді на старі повідомлення. Розклад неділі `support-ai-sunday` знімається.
 
 ## 6. Відкриті питання до власника
 

@@ -9,6 +9,10 @@
 // encrypted reply/humanReplyText are decrypted; samples are redacted once more
 // and truncated. No person names (no User joins). Output is kept under ~18 KB
 // because SSM output is capped at 24,000 chars.
+//
+// Writes no files: decrypted samples go to stdout only. The runner saves stdout
+// to a local file; docs/support-ai-release.md (section 4) wraps the call so that
+// copy is removed on exit.
 
 // Prices in USD per 1M tokens for Sonnet 4.6 on Bedrock. These are placeholders:
 // CHECK THEM AGAINST THE CURRENT AWS BEDROCK PRICE LIST before trusting the cost line.
