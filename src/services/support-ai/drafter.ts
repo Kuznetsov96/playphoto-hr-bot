@@ -102,7 +102,7 @@ const STRUCTURED_OUTPUT_PARSE_ERROR = "Failed to parse structured output";
 /** Один виклик Sonnet: знання й правила кешуються, розмова — змінна частина. */
 export async function draft(
     ctx: DraftContext,
-    deps: { client: SupportAiClient; model: string; knowledge: { system: string }; now?: () => number },
+    deps: { client: SupportAiClient; model: string; knowledge: { system: string }; now?: () => number; signal?: AbortSignal },
 ): Promise<{ result: DraftResult; usage: DraftUsage; latencyMs: number }> {
     const now = deps.now ?? Date.now;
     const startedAt = now();
@@ -130,7 +130,7 @@ export async function draft(
             },
         ],
         output_config: { format: zodOutputFormat(draftSchema) },
-    }));
+    }, deps.signal ? { signal: deps.signal } : undefined));
     const latencyMs = now() - startedAt;
     if (response.stop_reason === "refusal") throw new DraftFailed("refusal");
     if (!response.parsed_output) throw new DraftFailed("no_parsed_output");

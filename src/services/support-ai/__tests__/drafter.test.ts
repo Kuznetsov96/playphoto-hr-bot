@@ -99,4 +99,11 @@ describe("draft", () => {
         expect(draftSchema.safeParse({ ...parsed, category: "weather" }).success).toBe(false);
         expect(draftSchema.safeParse(parsed).success).toBe(true);
     });
+
+    it("passes the budget's AbortSignal to the SDK request", async () => {
+        const { client, parse } = fake({ stop_reason: "end_turn", parsed_output: parsed, usage });
+        const controller = new AbortController();
+        await draft(ctx(), { client, model: "m", knowledge: { system: "K" }, signal: controller.signal });
+        expect((parse.mock.calls[0] as unknown as [unknown, { signal: AbortSignal }])[1]).toEqual({ signal: controller.signal });
+    });
 });

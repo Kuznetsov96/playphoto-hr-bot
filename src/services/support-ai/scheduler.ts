@@ -20,34 +20,57 @@ export type SupportAiJobData = { threadId: string; triggeredAt: string; topicMes
 /** Згорнута чернетка: що зробити з її повідомленням у темі. */
 export type CollapsedDraft = { id: string; threadId: string; topicMessageId: number | null };
 
+/** Чернетка, ще не закрита: PENDING — модель відповіла, показ іде; SHOWN — у темі. */
+export type OpenDraft = CollapsedDraft & { outcome: "PENDING" | "SHOWN"; triggerTopicMessageIds: number[] };
+
 export type SchedulerDeps = {
     enabled: () => boolean;
     now: () => Date;
     queue: {
         add(name: string, data: SupportAiJobData, opts: JobsOptions): Promise<unknown>;
         getDeduplicationJobId(id: string): Promise<string | null>;
-        getJob(jobId: string): Promise<{ data: SupportAiJobData } | undefined>;
+        getJob(jobId: string): Promise<{ data: SupportAiJobData; getState(): Promise<string> } | undefined>;
         remove(jobId: string): Promise<number>;
     };
     threads: {
-        findById(id: string): Promise<{ id: string; userId: string; status: string } | null>;
+        findById(id: string): Promise<{ id: string; userId: string; status: string; lastSupportAt: Date | null } | null>;
         isPersonActive(userId: string): Promise<boolean>;
     };
     drafts: {
         countSince(threadId: string, since: Date): Promise<number>;
-        listShown(threadId: string): Promise<{ id: string; threadId: string; topicMessageId: number | null; triggerTopicMessageIds: number[] }[]>;
-        resolve(id: string, data: { outcome: string; resolvedAt: Date; humanReplyText?: string | null }): Promise<void>;
+        listOpen(threadId: string): Promise<OpenDraft[]>;
+        /** Умовний перехід: лише якщо чернетка досі в `from`. false — її вже взяв хтось інший. */
+        resolve(id: string, from: OpenDraft["outcome"], data: { outcome: string; resolvedAt: Date; humanReplyText?: string | null }): Promise<boolean>;
     };
-    /** Повідомлення чернетки в темі → рядок `✖ superseded` / outdated. Малює Copilot (Task 7). */
+    /** Повідомлення чернетки в темі → рядок `✖ superseded` / outdated. Малює Copilot (Task 7); `topicMessageId` null — нічого. */
     collapse(draft: CollapsedDraft, outcome: "SUPERSEDED" | "OUTDATED"): Promise<void>;
 };
+
+type DraftTransitions = {
+    updateMany(args: { where: { id: string; outcome: string }; data: { outcome: string; resolvedAt?: Date; humanReplyText?: string | null } }): Promise<{ count: number }>;
+};
+
+const draftTable = () => prisma.supportAiDraft as unknown as DraftTransitions;
+
+/**
+ * Контракт для Copilot/Autopilot (Task 7/8): чернетка переходить з PENDING лише через це.
+ * false — поки готувався показ, відповіла людина чи прийшло нове повідомлення
+ * (рядок уже SUPERSEDED/OUTDATED): не постити в тему, не надсилати фотографині.
+ */
+export async function claimPending(draftId: string, next: string, table: DraftTransitions = draftTable()): Promise<boolean> {
+    const { count } = await table.updateMany({
+        where: { id: draftId, outcome: "PENDING" },
+        data: { outcome: next, ...(next === "SHOWN" ? {} : { resolvedAt: new Date() }) },
+    });
+    return count > 0;
+}
 
 const defaultDeps: SchedulerDeps = {
     enabled: () => SUPPORT_AI.enabled,
     now: () => new Date(),
     queue: supportAiQueue as unknown as SchedulerDeps["queue"],
     threads: {
-        findById: id => prisma.supportThread.findUnique({ where: { id }, select: { id: true, userId: true, status: true } }),
+        findById: id => prisma.supportThread.findUnique({ where: { id }, select: { id: true, userId: true, status: true, lastSupportAt: true } }),
         async isPersonActive(userId) {
             const staff = await prisma.staffProfile.findUnique({ where: { userId }, select: { isActive: true } });
             return staff?.isActive ?? false;
@@ -55,12 +78,13 @@ const defaultDeps: SchedulerDeps = {
     },
     drafts: {
         countSince: (threadId, since) => prisma.supportAiDraft.count({ where: { threadId, createdAt: { gte: since } } }),
-        listShown: threadId => prisma.supportAiDraft.findMany({
-            where: { threadId, outcome: "SHOWN" },
-            select: { id: true, threadId: true, topicMessageId: true, triggerTopicMessageIds: true },
-        }),
-        async resolve(id, data) {
-            await prisma.supportAiDraft.update({ where: { id }, data });
+        listOpen: async threadId => (await prisma.supportAiDraft.findMany({
+            where: { threadId, outcome: { in: ["PENDING", "SHOWN"] } },
+            select: { id: true, threadId: true, topicMessageId: true, triggerTopicMessageIds: true, outcome: true },
+        })) as OpenDraft[],
+        async resolve(id, from, data) {
+            const { count } = await draftTable().updateMany({ where: { id, outcome: from }, data });
+            return count > 0;
         },
     },
     async collapse(draft, outcome) {
@@ -95,7 +119,27 @@ function withDeps(overrides: Partial<SchedulerDeps>): SchedulerDeps {
     return { ...defaultDeps, ...overrides };
 }
 
-/** Питання фотографині (не «дякую»): поставити чи переставити job теми. */
+/**
+ * Закрити відкриті чернетки теми. PENDING, яку саме зараз забрав показ (→ SHOWN),
+ * закривається як SHOWN — тоді Copilot сам згорне своє повідомлення (Task 7).
+ */
+async function closeOpenDrafts(
+    deps: SchedulerDeps,
+    threadId: string,
+    outcome: "SUPERSEDED" | "OUTDATED",
+    extra: { humanReplyText?: string | null } = {},
+): Promise<OpenDraft[]> {
+    const open = await deps.drafts.listOpen(threadId);
+    const data = { outcome, resolvedAt: deps.now(), ...extra };
+    for (const draft of open) {
+        let closedFrom: OpenDraft["outcome"] | null = (await deps.drafts.resolve(draft.id, draft.outcome, data)) ? draft.outcome : null;
+        if (!closedFrom && draft.outcome === "PENDING" && (await deps.drafts.resolve(draft.id, "SHOWN", data))) closedFrom = "SHOWN";
+        if (closedFrom === "SHOWN") await deps.collapse(draft, outcome);
+    }
+    return open;
+}
+
+/** Питання фотографині (не «дякую»): показана чернетка застаріла, job ставиться чи переставляється. */
 export async function onStaffQuestion(
     threadId: string,
     topicMessageIds: number[],
@@ -106,9 +150,13 @@ export async function onStaffQuestion(
     if (!deps.enabled()) return;
     const thread = await deps.threads.findById(threadId);
     if (!thread || thread.status === "ARCHIVED") return;
+    // Вона дописала — стара чернетка вже не про те (spec «Межові випадки»).
+    await closeOpenDrafts(deps, threadId, "OUTDATED");
     if (!(await deps.threads.isPersonActive(thread.userId))) return;
 
-    const since = new Date(deps.now().getTime() - HOUR_MS);
+    // «Не більше 6 за годину; далі тиша до відповіді людини»: відповідь обнуляє лічильник.
+    const hourAgo = new Date(deps.now().getTime() - HOUR_MS);
+    const since = thread.lastSupportAt && thread.lastSupportAt > hourAgo ? thread.lastSupportAt : hourAgo;
     const recent = await deps.drafts.countSince(threadId, since);
     if (recent >= DRAFTS_PER_HOUR) {
         logger.info({ threadId, recent }, "Support AI hourly draft cap reached; waiting for a human");
@@ -120,11 +168,20 @@ export async function onStaffQuestion(
     const previousId = await deps.queue.getDeduplicationJobId(key);
     const previous = previousId ? await deps.queue.getJob(previousId) : undefined;
     const ids = [...new Set([...(previous?.data.topicMessageIds ?? []), ...topicMessageIds])];
+    // Затримка минула, а worker ще не взяв (ліміт черги): replace бачить лише відкладені,
+    // і новий add тихо загубився б. Знімаємо її — нова job з усіма повідомленнями.
+    // Встигла стати активною (remove → 0) — add збережеться як наступна (keepLastIfActive).
+    if (previousId && previous && (await previous.getState()) === "waiting") {
+        await deps.queue.remove(previousId).catch(error => {
+            logger.warn({ err: error, threadId, jobId: previousId }, "Waiting support AI job could not be removed");
+            return 0;
+        });
+    }
 
     await deps.queue.add(SUPPORT_AI_JOB, { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids }, supportAiJobOptions(threadId));
 }
 
-/** Будь-яке доставлене повідомлення команди: job знімається, показана чернетка згортається. */
+/** Будь-яке доставлене повідомлення команди: job знімається, відкриті чернетки згортаються. */
 export async function onHumanReply(threadId: string, text: string | null, overrides: Partial<SchedulerDeps> = {}): Promise<void> {
     const deps = withDeps(overrides);
     if (!deps.enabled()) return;
@@ -138,26 +195,17 @@ export async function onHumanReply(threadId: string, text: string | null, overri
             return 0;
         });
     }
-
-    const now = deps.now();
-    for (const draft of await deps.drafts.listShown(threadId)) {
-        await deps.drafts.resolve(draft.id, { outcome: "SUPERSEDED", resolvedAt: now, humanReplyText: text });
-        await deps.collapse(draft, "SUPERSEDED");
-    }
+    await closeOpenDrafts(deps, threadId, "SUPERSEDED", { humanReplyText: text });
 }
 
-/** Фотографиня виправила повідомлення: показана чернетка застаріла, рахуємо заново. */
+/** Фотографиня виправила повідомлення: відкрита чернетка застаріла, рахуємо заново. */
 export async function onStaffEdited(threadId: string, overrides: Partial<SchedulerDeps> = {}): Promise<void> {
     const deps = withDeps(overrides);
     if (!deps.enabled()) return;
 
-    const shown = await deps.drafts.listShown(threadId);
-    if (shown.length === 0) return;
-    const now = deps.now();
-    for (const draft of shown) {
-        await deps.drafts.resolve(draft.id, { outcome: "OUTDATED", resolvedAt: now });
-        await deps.collapse(draft, "OUTDATED");
-    }
-    const ids = [...new Set(shown.flatMap(draft => draft.triggerTopicMessageIds))];
-    await onStaffQuestion(threadId, ids, now, overrides);
+    const open = await deps.drafts.listOpen(threadId);
+    if (open.length === 0) return;
+    const ids = [...new Set(open.flatMap(draft => draft.triggerTopicMessageIds))];
+    // onStaffQuestion закриває їх як OUTDATED і ставить нову job.
+    await onStaffQuestion(threadId, ids, deps.now(), overrides);
 }

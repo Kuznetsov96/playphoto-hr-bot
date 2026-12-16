@@ -41,13 +41,15 @@ const autopilotToday = { ...DEFAULT_SETTINGS, autopilotToday: { day: "2026-12-16
 function setup(opts: {
     settings?: Any;
     threadAfter?: Any;
-    latestIncoming?: Any;
+    /** Відповіді incomingAfter по черзі: перша — перевірка на початку job, друга — після моделі. */
+    incoming?: Any[][];
     triggers?: { text: string | null; mediaKind: string | null }[];
-    draft?: () => Promise<Any>;
+    draft?: (ctx?: Any, signal?: AbortSignal) => Promise<Any>;
     budgetMs?: number;
 } = {}) {
     const thread: Any = { id: "t1", userId: "u1", status: "WAITING", lastSupportAt: new Date("2026-12-16T11:00:00Z") };
     let reads = 0;
+    let incomingReads = 0;
     const rows: Any[] = [];
     const deps: WorkerDeps = {
         api: {} as Any,
@@ -56,13 +58,13 @@ function setup(opts: {
         loadSettings: vi.fn(async () => opts.settings ?? DEFAULT_SETTINGS),
         findThread: vi.fn(async () => (reads++ === 0 ? thread : { ...thread, ...opts.threadAfter })),
         triggerMessages: vi.fn(async () => opts.triggers ?? [{ text: "Принтер не друкує", mediaKind: null }]),
-        latestIncoming: vi.fn(async () => opts.latestIncoming ?? { topicMessageId: 102, createdAt: new Date("2026-12-16T12:00:04Z") }),
+        incomingAfter: vi.fn(async () => (opts.incoming ?? [])[incomingReads++] ?? []),
         createDraft: vi.fn(async (data: Any) => {
             const row = { id: `d${rows.length + 1}`, ...data };
             rows.push(row);
             return row;
         }),
-        markDraft: vi.fn(async () => undefined),
+        claimPending: vi.fn(async () => true),
         buildContext: vi.fn(async () => ({ person: { firstName: "Олена" } }) as Any),
         draft: vi.fn(opts.draft ?? (async () => ({
             result,
@@ -139,13 +141,47 @@ describe("drops the draft when a support reply landed after the trigger", () => 
         expect(rows).toHaveLength(0);
     });
 
-    it("newer message from her — OUTDATED and a new job for the newer message", async () => {
-        const latest = { topicMessageId: 103, createdAt: new Date("2026-12-16T12:00:25Z") };
-        const { deps, rows } = setup({ latestIncoming: latest });
+    it("newer message from her while drafting — OUTDATED and a new job for the newer message", async () => {
+        const latest = { topicMessageId: 103, createdAt: new Date("2026-12-16T12:00:25Z"), text: "і ще одне", mediaKind: null };
+        const { deps, rows } = setup({ incoming: [[], [latest]] });
         await processSupportAiJob(job(), deps);
+        expect(deps.incomingAfter).toHaveBeenCalledWith("t1", 102);
         expect(rows[0].outcome).toBe("OUTDATED");
         expect(deps.onCopilot).not.toHaveBeenCalled();
         expect(deps.reschedule).toHaveBeenCalledWith("t1", [103], latest.createdAt);
+    });
+
+    it("«дякую» or a sticker after the trigger does not outdate the draft", async () => {
+        const acks = [
+            { topicMessageId: 103, createdAt: new Date("2026-12-16T12:00:25Z"), text: "Добре, дякую", mediaKind: null },
+            { topicMessageId: 104, createdAt: new Date("2026-12-16T12:00:26Z"), text: null, mediaKind: "sticker" },
+        ];
+        const { deps, rows } = setup({ incoming: [acks, acks] });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].outcome).toBe("PENDING");
+        expect(deps.onCopilot).toHaveBeenCalledTimes(1);
+        expect(deps.reschedule).not.toHaveBeenCalled();
+    });
+});
+
+describe("job ran with old data (a message came while it waited for the worker)", () => {
+    const newer = [{ topicMessageId: 103, createdAt: new Date("2026-12-16T12:00:20Z"), text: "Каса не відкривається", mediaKind: null }];
+
+    it("reschedules with the newer messages, no model, no row", async () => {
+        const { deps, rows } = setup({ incoming: [newer] });
+        await processSupportAiJob(job(), deps);
+        expect(deps.reschedule).toHaveBeenCalledWith("t1", [103], newer[0]!.createdAt);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(rows).toHaveLength(0);
+    });
+
+    it("checked before stale and before «a human already replied»: the newer question is not lost", async () => {
+        const stale = { triggeredAt: new Date(NOW.getTime() - STALE_MS - 1_000).toISOString() };
+        const { deps, thread, rows } = setup({ incoming: [newer] });
+        thread.lastSupportAt = new Date("2026-12-16T12:00:10Z");
+        await processSupportAiJob(job(stale), deps);
+        expect(deps.reschedule).toHaveBeenCalledTimes(1);
+        expect(rows).toHaveLength(0);
     });
 });
 
@@ -219,11 +255,13 @@ describe("model failure", () => {
         expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "failed");
     });
 
-    it("over the 30 s budget counts as a failure", async () => {
-        const { deps, rows } = setup({ budgetMs: 20, draft: () => new Promise(() => undefined) });
+    it("over the 30 s budget counts as a failure and cancels the Bedrock request", async () => {
+        let seen: AbortSignal | undefined;
+        const { deps, rows } = setup({ budgetMs: 20, draft: (_ctx?: Any, signal?: AbortSignal) => { seen = signal; return new Promise(() => undefined); } });
         await processSupportAiJob(job(), deps);
         expect(rows[0].outcome).toBe("FAILED");
         expect(deps.onCopilot).not.toHaveBeenCalled();
+        expect(seen?.aborted).toBe(true);
     });
 
     it("thread lost its person — nothing stored", async () => {
@@ -237,7 +275,7 @@ describe("model failure", () => {
         const { deps, rows } = setup();
         (deps.onCopilot as Any).mockRejectedValueOnce(new Error("message thread not found"));
         await expect(processSupportAiJob(job(), deps)).resolves.toBeUndefined();
-        expect(deps.markDraft).toHaveBeenCalledWith(rows[0].id, "FAILED");
+        expect(deps.claimPending).toHaveBeenCalledWith(rows[0].id, "FAILED");
     });
 });
 
@@ -248,5 +286,16 @@ describe("thread state", () => {
         await processSupportAiJob(job(), deps);
         expect(deps.draft).not.toHaveBeenCalled();
         expect(rows).toHaveLength(0);
+    });
+});
+
+describe("isStoredAcknowledgement — the afterStaffDelivery rule on stored rows", () => {
+    it("short thanks and stickers are acks; questions and media are not", async () => {
+        const { isStoredAcknowledgement } = await import("../worker.js");
+        expect(isStoredAcknowledgement({ text: "Дякую!", mediaKind: null })).toBe(true);
+        expect(isStoredAcknowledgement({ text: null, mediaKind: "sticker" })).toBe(true);
+        expect(isStoredAcknowledgement({ text: "Дякую, а каса?", mediaKind: null })).toBe(false);
+        expect(isStoredAcknowledgement({ text: "дякую", mediaKind: "photo" })).toBe(false);
+        expect(isStoredAcknowledgement({ text: null, mediaKind: "voice" })).toBe(false);
     });
 });

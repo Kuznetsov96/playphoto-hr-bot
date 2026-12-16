@@ -6,29 +6,32 @@ vi.mock("../../../core/logger.js", () => ({ default: { info: vi.fn(), warn: vi.f
 vi.mock("../../../db/core.js", () => ({ default: {} }));
 vi.mock("../../../core/queue.js", () => ({ supportAiQueue: {} }));
 
-const { onStaffQuestion, onHumanReply, onStaffEdited, DEBOUNCE_MS, SUPPORT_AI_JOB } = await import("../scheduler.js");
+const { claimPending, onStaffQuestion, onHumanReply, onStaffEdited, DEBOUNCE_MS, SUPPORT_AI_JOB } = await import("../scheduler.js");
 type SchedulerDeps = import("../scheduler.js").SchedulerDeps;
 
 const NOW = new Date("2026-12-16T12:00:00Z");
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
 const HOUR_MS = 3_600_000;
 
-type ShownDraft = { id: string; threadId: string; topicMessageId: number | null; triggerTopicMessageIds: number[] };
+type OpenDraft = import("../scheduler.js").OpenDraft;
+const shownDraft = (over: Partial<OpenDraft> = {}): OpenDraft => ({ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101], outcome: "SHOWN", ...over });
 
-function doubles(opts: { status?: string; active?: boolean; recent?: number; shown?: ShownDraft[]; pendingJobId?: string | null; enabled?: boolean } = {}) {
+function doubles(opts: { status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null } = {}) {
     const queue = {
         add: vi.fn(async () => undefined),
         getDeduplicationJobId: vi.fn(async () => opts.pendingJobId ?? null),
-        getJob: vi.fn(async () => undefined),
+        getJob: vi.fn(async (): Promise<{ data: Any; getState(): Promise<string> } | undefined> => undefined),
         remove: vi.fn(async () => 1),
     };
     const threads = {
-        findById: vi.fn(async (id: string) => ({ id, userId: "u1", status: opts.status ?? "WAITING" })),
+        findById: vi.fn(async (id: string) => ({ id, userId: "u1", status: opts.status ?? "WAITING", lastSupportAt: opts.lastSupportAt ?? null })),
         isPersonActive: vi.fn(async () => opts.active ?? true),
     };
     const drafts = {
         countSince: vi.fn(async () => opts.recent ?? 0),
-        listShown: vi.fn(async () => opts.shown ?? []),
-        resolve: vi.fn(async () => undefined),
+        listOpen: vi.fn(async () => opts.open ?? []),
+        resolve: vi.fn(async (_id: string, _from: string, _data: Any) => true),
     };
     const collapse = vi.fn(async () => undefined);
     const deps: Partial<SchedulerDeps> = { enabled: () => opts.enabled ?? true, now: () => NOW, queue, threads, drafts, collapse };
@@ -76,6 +79,24 @@ describe("one job per burst incl. album", () => {
         expect(job.opts.attempts).toBe(2);
     });
 
+    it("a message while the job already waits for the worker (delay over) is not lost", async () => {
+        const { deps } = doubles();
+        const real = { ...deps, queue: queue as unknown as SchedulerDeps["queue"] };
+        await onStaffQuestion("t3", [301], new Date("2026-12-16T12:00:00Z"), real);
+        const first = (await queue.getDelayed()).find(job => job.data.threadId === "t3")!;
+        await first.promote();
+        expect(await first.getState()).toBe("waiting");
+
+        await onStaffQuestion("t3", [302], new Date("2026-12-16T12:00:30Z"), real);
+
+        const forThread = async (state: "waiting" | "delayed") => (await queue.getJobs([state])).filter(job => job.data.threadId === "t3");
+        expect(await forThread("waiting")).toHaveLength(0);
+        const delayed = await forThread("delayed");
+        expect(delayed).toHaveLength(1);
+        expect(delayed[0]!.data).toEqual({ threadId: "t3", triggeredAt: "2026-12-16T12:00:30.000Z", topicMessageIds: [301, 302] });
+        await onHumanReply("t3", null, real);
+    });
+
     it("another thread gets its own job", async () => {
         const { deps } = doubles();
         await onStaffQuestion("t2", [201], NOW, { ...deps, queue: queue as unknown as SchedulerDeps["queue"] });
@@ -102,6 +123,17 @@ describe("6 drafts per hour cap", () => {
         await onStaffQuestion("t1", [101], NOW, open.deps);
         expect(open.queue.add).toHaveBeenCalledTimes(1);
     });
+
+    it("silence lasts until a human reply: drafts before the reply do not count", async () => {
+        const replied = new Date(NOW.getTime() - 20 * 60_000);
+        const { deps, drafts } = doubles({ lastSupportAt: replied });
+        await onStaffQuestion("t1", [101], NOW, deps);
+        expect(drafts.countSince).toHaveBeenCalledWith("t1", replied);
+
+        const old = doubles({ lastSupportAt: new Date(NOW.getTime() - 2 * HOUR_MS) });
+        await onStaffQuestion("t1", [101], NOW, old.deps);
+        expect(old.drafts.countSince).toHaveBeenCalledWith("t1", new Date(NOW.getTime() - HOUR_MS));
+    });
 });
 
 describe("archived thread never enqueues", () => {
@@ -127,23 +159,46 @@ describe("archived thread never enqueues", () => {
 
 describe("human reply collapses shown draft and stores humanReplyText", () => {
     it("pending job removed, SHOWN draft → SUPERSEDED with the reply text, topic view collapsed", async () => {
-        const shown = [{ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101] }];
-        const { deps, queue, drafts, collapse } = doubles({ shown, pendingJobId: "42" });
+        const shown = shownDraft();
+        const { deps, queue, drafts, collapse } = doubles({ open: [shown], pendingJobId: "42" });
         await onHumanReply("t1", "Перезапусти принтер", deps);
         expect(queue.remove).toHaveBeenCalledWith("42");
-        expect(drafts.resolve).toHaveBeenCalledWith("d1", { outcome: "SUPERSEDED", resolvedAt: NOW, humanReplyText: "Перезапусти принтер" });
-        expect(collapse).toHaveBeenCalledWith(shown[0], "SUPERSEDED");
+        expect(drafts.resolve).toHaveBeenCalledWith("d1", "SHOWN", { outcome: "SUPERSEDED", resolvedAt: NOW, humanReplyText: "Перезапусти принтер" });
+        expect(collapse).toHaveBeenCalledWith(shown, "SUPERSEDED");
+    });
+
+    it("PENDING draft (reply landed between the re-check and showing) → SUPERSEDED, nothing to collapse", async () => {
+        const pending = shownDraft({ id: "d2", outcome: "PENDING", topicMessageId: null });
+        const { deps, drafts, collapse } = doubles({ open: [pending] });
+        await onHumanReply("t1", "Вже відповіла", deps);
+        expect(drafts.resolve).toHaveBeenCalledWith("d2", "PENDING", { outcome: "SUPERSEDED", resolvedAt: NOW, humanReplyText: "Вже відповіла" });
+        expect(collapse).not.toHaveBeenCalled();
+    });
+
+    it("PENDING claimed as SHOWN at the same moment — closed as SHOWN and collapsed", async () => {
+        const pending = shownDraft({ id: "d2", outcome: "PENDING", topicMessageId: null });
+        const { deps, drafts, collapse } = doubles({ open: [pending] });
+        drafts.resolve.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        await onHumanReply("t1", "x", deps);
+        expect(drafts.resolve.mock.calls.map(call => call[1])).toEqual(["PENDING", "SHOWN"]);
+        expect(collapse).toHaveBeenCalledWith(pending, "SUPERSEDED");
+    });
+
+    it("draft already closed by someone else — not collapsed again", async () => {
+        const { deps, drafts, collapse } = doubles({ open: [shownDraft()] });
+        drafts.resolve.mockResolvedValue(false);
+        await onHumanReply("t1", "x", deps);
+        expect(collapse).not.toHaveBeenCalled();
     });
 
     it("job vanished between lookup and removal — the draft still collapses", async () => {
-        const shown = [{ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101] }];
-        const { deps, queue, drafts } = doubles({ shown, pendingJobId: "42" });
+        const { deps, queue, drafts } = doubles({ open: [shownDraft()], pendingJobId: "42" });
         queue.remove.mockRejectedValueOnce(new Error("Missing key for job 42. removeJob"));
         await onHumanReply("t1", "Ок", deps);
-        expect(drafts.resolve).toHaveBeenCalledWith("d1", expect.objectContaining({ outcome: "SUPERSEDED" }));
+        expect(drafts.resolve).toHaveBeenCalledWith("d1", "SHOWN", expect.objectContaining({ outcome: "SUPERSEDED" }));
     });
 
-    it("no pending job and no shown draft — nothing to do", async () => {
+    it("no pending job and no open draft — nothing to do", async () => {
         const { deps, queue, drafts } = doubles();
         await onHumanReply("t1", null, deps);
         expect(queue.remove).not.toHaveBeenCalled();
@@ -154,21 +209,68 @@ describe("human reply collapses shown draft and stores humanReplyText", () => {
         const { deps, queue, drafts } = doubles({ enabled: false, pendingJobId: "42" });
         await onHumanReply("t1", "x", deps);
         expect(queue.getDeduplicationJobId).not.toHaveBeenCalled();
-        expect(drafts.listShown).not.toHaveBeenCalled();
+        expect(drafts.listOpen).not.toHaveBeenCalled();
+    });
+});
+
+describe("claimPending — the only way out of PENDING for Copilot/Autopilot", () => {
+    it("moves a PENDING row and reports success; SHOWN keeps resolvedAt empty", async () => {
+        const table = { updateMany: vi.fn(async () => ({ count: 1 })) };
+        await expect(claimPending("d1", "SHOWN", table)).resolves.toBe(true);
+        expect(table.updateMany).toHaveBeenCalledWith({ where: { id: "d1", outcome: "PENDING" }, data: { outcome: "SHOWN" } });
+        await claimPending("d1", "HELD", table);
+        expect(table.updateMany).toHaveBeenLastCalledWith({ where: { id: "d1", outcome: "PENDING" }, data: { outcome: "HELD", resolvedAt: expect.any(Date) } });
+    });
+
+    it("row already SUPERSEDED/OUTDATED — false: do not post, do not send", async () => {
+        const table = { updateMany: vi.fn(async () => ({ count: 0 })) };
+        await expect(claimPending("d1", "AUTO_SENT", table)).resolves.toBe(false);
+    });
+});
+
+describe("photographer wrote again after a draft was shown", () => {
+    it("open drafts → OUTDATED (shown one collapsed), then the new job", async () => {
+        const shown = shownDraft();
+        const pending = shownDraft({ id: "d2", outcome: "PENDING", topicMessageId: null });
+        const { deps, queue, drafts, collapse } = doubles({ open: [shown, pending] });
+        await onStaffQuestion("t1", [105], NOW, deps);
+        expect(drafts.resolve).toHaveBeenCalledWith("d1", "SHOWN", { outcome: "OUTDATED", resolvedAt: NOW });
+        expect(drafts.resolve).toHaveBeenCalledWith("d2", "PENDING", { outcome: "OUTDATED", resolvedAt: NOW });
+        expect(collapse).toHaveBeenCalledTimes(1);
+        expect(collapse).toHaveBeenCalledWith(shown, "OUTDATED");
+        expect(queue.add).toHaveBeenCalledTimes(1);
+        const resolveOrder = drafts.resolve.mock.invocationCallOrder[0]!;
+        expect(resolveOrder).toBeLessThan(queue.add.mock.invocationCallOrder[0]!);
+    });
+
+    it("a waiting job (delay over, worker busy) is replaced, not dropped", async () => {
+        const { deps, queue } = doubles({ pendingJobId: "7" });
+        queue.getJob.mockResolvedValue({ data: { threadId: "t1", triggeredAt: NOW.toISOString(), topicMessageIds: [101] }, getState: async () => "waiting" });
+        await onStaffQuestion("t1", [102], NOW, deps);
+        expect(queue.remove).toHaveBeenCalledWith("7");
+        expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ topicMessageIds: [101, 102] }), expect.anything());
+    });
+
+    it("a delayed or active job is left to bullmq (replace / keepLastIfActive)", async () => {
+        const { deps, queue } = doubles({ pendingJobId: "7" });
+        queue.getJob.mockResolvedValue({ data: { threadId: "t1", triggeredAt: NOW.toISOString(), topicMessageIds: [101] }, getState: async () => "active" });
+        await onStaffQuestion("t1", [102], NOW, deps);
+        expect(queue.remove).not.toHaveBeenCalled();
+        expect(queue.add).toHaveBeenCalledTimes(1);
     });
 });
 
 describe("photographer edited her message", () => {
     it("shown draft → OUTDATED and a new job for the same messages", async () => {
-        const shown = [{ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101, 102] }];
-        const { deps, queue, drafts, collapse } = doubles({ shown });
+        const shown = shownDraft({ triggerTopicMessageIds: [101, 102] });
+        const { deps, queue, drafts, collapse } = doubles({ open: [shown] });
         await onStaffEdited("t1", deps);
-        expect(drafts.resolve).toHaveBeenCalledWith("d1", { outcome: "OUTDATED", resolvedAt: NOW });
-        expect(collapse).toHaveBeenCalledWith(shown[0], "OUTDATED");
+        expect(drafts.resolve).toHaveBeenCalledWith("d1", "SHOWN", { outcome: "OUTDATED", resolvedAt: NOW });
+        expect(collapse).toHaveBeenCalledWith(shown, "OUTDATED");
         expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, { threadId: "t1", triggeredAt: NOW.toISOString(), topicMessageIds: [101, 102] }, expect.objectContaining({ delay: DEBOUNCE_MS }));
     });
 
-    it("no shown draft — an edit of an old message does not start a draft", async () => {
+    it("no open draft — an edit of an old message does not start a draft", async () => {
         const { deps, queue } = doubles();
         await onStaffEdited("t1", deps);
         expect(queue.add).not.toHaveBeenCalled();
