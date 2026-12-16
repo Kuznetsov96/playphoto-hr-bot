@@ -1,0 +1,111 @@
+import { describe, expect, it, vi } from "vitest";
+
+const findMany = vi.fn();
+vi.mock("../../../db/core.js", () => ({ default: { user: { findMany: (...args: unknown[]) => findMany(...args) } } }));
+
+import { enforceGuardrails, loadTeamNames, nameTokens, PERMISSION_REPLY } from "../guardrails.js";
+import type { DraftResult } from "../drafter.js";
+
+const base: DraftResult = {
+    reply: "Привіт! Перезапусти вікно і скинь фото екрана 💛",
+    hint: "Restart the photo window.",
+    category: "printer",
+    needsHuman: false,
+    urgency: "normal",
+    sensitive: false,
+    confidence: "high",
+    massEvent: null,
+};
+const check = (reply: string, teamNames: string[] = []) => enforceGuardrails({ ...base, reply }, teamNames);
+
+describe("enforceGuardrails", () => {
+    it("passes a clean reply untouched", () => {
+        const out = enforceGuardrails(base, ["рина"]);
+        expect(out.flagged).toEqual([]);
+        expect(out.needsHuman).toBe(false);
+        expect(out.reply).toBe(base.reply);
+    });
+
+    it('flags "500 грн"', () => {
+        const out = check("Тобі нарахують 500 грн за зміну");
+        expect(out.flagged).toContain("money");
+        expect(out.needsHuman).toBe(true);
+    });
+
+    it("flags ₴ before the amount", () => {
+        expect(check("Це ₴1 200").flagged).toContain("money");
+    });
+
+    it("flags 4–8 digit code after пін", () => {
+        expect(check("Твій пін: 4821").flagged).toContain("pin_code");
+        expect(check("Код для входу 12345678").flagged).toContain("pin_code");
+        expect(check("Зміна з 10:00 до 19:00").flagged).toEqual([]);
+    });
+
+    it("flags a card number", () => {
+        expect(check("Скинь на 4441 1144 2233 5566").flagged).toContain("card_number");
+    });
+
+    it("flags a team first name, also inflected, Cyrillic word boundaries", () => {
+        const team = ["рина", "олег"];
+        expect(check("Рина тобі напише", team).flagged).toContain("person_name");
+        expect(check("Передам Рині, вона подивиться", team).flagged).toContain("person_name");
+        expect(check("Напиши Олегу", team).flagged).toContain("person_name");
+        // «Ринок» — інше слово, не ім'я.
+        expect(check("Біля ринку є відділення", team).flagged).toEqual([]);
+    });
+
+    it("flags a team name in the hint", () => {
+        const out = enforceGuardrails({ ...base, hint: "Ask Rina to check" }, ["rina"]);
+        expect(out.flagged).toContain("person_name_in_hint");
+        expect(out.needsHuman).toBe(true);
+    });
+
+    it("flags http://example.com", () => {
+        expect(check("Глянь тут http://example.com/x").flagged).toContain("link");
+        expect(check("Глянь example.com").flagged).toContain("link");
+        expect(check("Пиши в t.me/somechannel").flagged).toContain("link");
+    });
+
+    it("allows https://guide.playphoto.com.ua/…", () => {
+        const out = check("Інструкція тут: https://guide.playphoto.com.ua/printer/nozzles.");
+        expect(out.flagged).toEqual([]);
+        expect(out.needsHuman).toBe(false);
+    });
+
+    it("flags «заміну знайдено» and payout dates", () => {
+        expect(check("Заміну знайдено, відпочивай").flagged).toContain("replacement_found");
+        expect(check("Ми знайшли тобі заміну").flagged).toContain("replacement_found");
+        expect(check("Виплата прийде 15.12").flagged).toContain("payout_date");
+        expect(check("Зарплата буде в понеділок").flagged).toContain("payout_date");
+    });
+
+    it("permission category forces needsHuman and a neutral reply", () => {
+        const out = enforceGuardrails({ ...base, category: "permission", reply: "Так, можна піти раніше" }, []);
+        expect(out.needsHuman).toBe(true);
+        expect(out.reply).toBe(PERMISSION_REPLY);
+        expect(out.hint).toContain("needs your decision");
+    });
+
+    it("null reply is only checked in the hint", () => {
+        const out = enforceGuardrails({ ...base, reply: null, hint: "Payout 500 UAH pending" }, []);
+        expect(out.flagged).toEqual([]);
+    });
+});
+
+describe("loadTeamNames", () => {
+    it("lower-cases, keeps ≥3 letters, drops the photographer's own first name", async () => {
+        findMany.mockResolvedValueOnce([
+            { firstName: "Рина", lastName: "Ли" },
+            { firstName: "Олена", lastName: null },
+            { firstName: "Max 🔧", lastName: "O'Neil" },
+        ]);
+        expect(await loadTeamNames("Олена")).toEqual(["рина", "max", "o'neil"]);
+        const where = findMany.mock.calls[0]![0].where;
+        expect(where.OR).toEqual(expect.arrayContaining([{ role: { in: ["ADMIN", "HR", "MENTOR"] } }]));
+    });
+
+    it("nameTokens splits and filters", () => {
+        expect(nameTokens("Анна-Марія", null, "Їв")).toEqual(["анна", "марія"]);
+    });
+});
