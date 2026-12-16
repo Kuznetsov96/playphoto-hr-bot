@@ -11,6 +11,7 @@ import { candidateRepository } from "../../repositories/candidate-repository.js"
 import { formatCandidateProfile } from "../../utils/profile-formatter.js";
 import { ScreenManager } from "../../utils/screen-manager.js";
 import { canOpenRadarFromAdmin, openRadarFromAdmin } from "../seeker.js";
+import { isSupportAiAdmin, openSupportAiFromAdmin, supportAiAdminHandlers } from "./support-ai-admin.js";
 
 // Import handlers only (Menus will be registered via bootstrap.ts)
 import { financeHandlers } from "./finance.js";
@@ -64,6 +65,13 @@ adminMenu.dynamic(async (ctx, range) => {
             await openRadarFromAdmin(ctx);
         });
     }
+
+    // Support AI: лише власник (ADMIN_IDS); кнопка «← Admin» веде назад тим самим admin_radar_back.
+    if (isSupportAiAdmin(ctx)) {
+        range.row().text(ADMIN_TEXTS["admin-main-support-ai"], async (ctx) => {
+            await openSupportAiFromAdmin(ctx);
+        });
+    }
 });
 
 export const adminHandlers = new Composer<MyContext>();
@@ -73,6 +81,7 @@ export const adminHandlers = new Composer<MyContext>();
 // поэтому protectedAdminCallbacks в конце файла для префиксов tbk_/tas_/task_/b_
 // не выполняется вовсе. Политика та же, что уже стоит на вводе текста этих флоу.
 adminHandlers.use(buildTaskCallbackGuard());
+adminHandlers.use(supportAiAdminHandlers);
 
 // 2. Sub-module handlers
 adminHandlers.use(adminSearchHandlers);
