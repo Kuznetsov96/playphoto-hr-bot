@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const findDraft = vi.fn();
 const findThread = vi.fn();
+const updateDrafts = vi.fn(async () => ({ count: 1 }));
 vi.mock("../../../core/logger.js", () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock("../../../db/core.js", () => ({
-    default: { supportAiDraft: { findUnique: findDraft }, supportThread: { findUnique: findThread } },
+    default: { supportAiDraft: { findUnique: findDraft, updateMany: updateDrafts }, supportThread: { findUnique: findThread } },
 }));
 
-const { renderDraft, showCopilotDraft, collapseStoredDraft, COPY_TEXT_LIMIT } = await import("../copilot.js");
+const { renderDraft, showCopilotDraft, collapseStoredDraft, dismissDraft, COPY_TEXT_LIMIT } = await import("../copilot.js");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -173,6 +174,14 @@ describe("collapseStoredDraft (scheduler's close path)", () => {
         expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft superseded", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     });
 
+    it("answered held draft collapses to ✔ Answered", async () => {
+        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 910 });
+        findThread.mockResolvedValueOnce({ chatId: BigInt(SUPPORT_CHAT) });
+        const api: Any = { editMessageText: vi.fn(async () => true) };
+        await collapseStoredDraft(DRAFT_ID, "ANSWERED", api);
+        expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 910, "✔ Answered", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+    });
+
     it("no message yet → nothing to edit (Copilot collapses its own)", async () => {
         findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: null });
         const api: Any = { editMessageText: vi.fn(async () => true) };
@@ -185,5 +194,15 @@ describe("collapseStoredDraft (scheduler's close path)", () => {
         findThread.mockResolvedValueOnce({ chatId: BigInt(SUPPORT_CHAT) });
         const api: Any = { editMessageText: vi.fn(async () => { throw Object.assign(new Error("x"), { description: "Bad Request: message to edit not found" }); }) };
         await expect(collapseStoredDraft(DRAFT_ID, "OUTDATED", api)).resolves.toBeUndefined();
+    });
+});
+
+describe("dismissDraft", () => {
+    it("closes a shown or autopilot-held draft; anything else stays", async () => {
+        const at = new Date("2026-12-18T10:00:00Z");
+        await expect(dismissDraft(DRAFT_ID, at)).resolves.toBe(true);
+        expect(updateDrafts).toHaveBeenCalledWith({ where: { id: DRAFT_ID, outcome: { in: ["SHOWN", "HELD"] } }, data: { outcome: "DISMISSED", resolvedAt: at } });
+        updateDrafts.mockResolvedValueOnce({ count: 0 });
+        await expect(dismissDraft(DRAFT_ID, at)).resolves.toBe(false);
     });
 });

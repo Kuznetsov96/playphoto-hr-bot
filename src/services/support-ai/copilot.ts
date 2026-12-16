@@ -34,7 +34,7 @@ export type DraftView = {
 };
 
 export type RenderedDraft = { html: string; reply_markup?: InlineKeyboard };
-export type CollapseOutcome = "SUPERSEDED" | "OUTDATED";
+export type CollapseOutcome = "SUPERSEDED" | "OUTDATED" | "ANSWERED";
 
 function escapeHtml(text: string): string {
     return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -77,6 +77,7 @@ export function renderSent(senderFirstName: string, reply: string): string {
 }
 
 export function collapsedLine(outcome: CollapseOutcome): string {
+    if (outcome === "ANSWERED") return ADMIN_TEXTS["support-ai-collapsed-answered"];
     return outcome === "SUPERSEDED" ? ADMIN_TEXTS["support-ai-collapsed-superseded"] : ADMIN_TEXTS["support-ai-collapsed-outdated"];
 }
 
@@ -173,9 +174,9 @@ export function defaultCopilotDeps(api: Api, claim: CopilotDeps["claimPending"])
     };
 }
 
-/** ✖: SHOWN → DISMISSED. false — чернетку вже надіслали чи закрили. */
+/** ✖: SHOWN чи утримана автопілотом HELD → DISMISSED. false — чернетку вже надіслали чи закрили. */
 export async function dismissDraft(id: string, at: Date): Promise<boolean> {
-    const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "SHOWN" }, data: { outcome: "DISMISSED", resolvedAt: at } });
+    const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: { in: ["SHOWN", "HELD"] } }, data: { outcome: "DISMISSED", resolvedAt: at } });
     return count > 0;
 }
 

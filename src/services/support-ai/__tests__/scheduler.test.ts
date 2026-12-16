@@ -17,7 +17,7 @@ const HOUR_MS = 3_600_000;
 type OpenDraft = import("../scheduler.js").OpenDraft;
 const shownDraft = (over: Partial<OpenDraft> = {}): OpenDraft => ({ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101], outcome: "SHOWN", ...over });
 
-function doubles(opts: { status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null } = {}) {
+function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null } = {}) {
     const queue = {
         add: vi.fn(async () => undefined),
         getDeduplicationJobId: vi.fn(async () => opts.pendingJobId ?? null),
@@ -32,6 +32,8 @@ function doubles(opts: { status?: string; active?: boolean; recent?: number; ope
         countSince: vi.fn(async () => opts.recent ?? 0),
         listOpen: vi.fn(async () => opts.open ?? []),
         resolve: vi.fn(async (_id: string, _from: string, _data: Any) => true),
+        listHeldUnanswered: vi.fn(async (): Promise<Any[]> => opts.held ?? []),
+        recordHeldReply: vi.fn(async () => true),
     };
     const collapse = vi.fn(async () => undefined);
     const deps: Partial<SchedulerDeps> = { enabled: () => opts.enabled ?? true, now: () => NOW, queue, threads, drafts, collapse };
@@ -158,6 +160,24 @@ describe("archived thread never enqueues", () => {
 });
 
 describe("human reply collapses shown draft and stores humanReplyText", () => {
+    it("HELD draft without a reply: text recorded (stays HELD), card collapses to ✔ Answered; looked up within 7 days", async () => {
+        const held = { id: "h1", threadId: "t1", topicMessageId: 910 };
+        const { deps, drafts, collapse } = doubles({ held: [held] });
+        await onHumanReply("t1", "Відповідаю в неділю", deps);
+        expect(drafts.listHeldUnanswered).toHaveBeenCalledWith("t1", new Date(NOW.getTime() - 7 * 24 * HOUR_MS));
+        expect(drafts.recordHeldReply).toHaveBeenCalledWith("h1", "Відповідаю в неділю");
+        expect(collapse).toHaveBeenCalledWith(held, "ANSWERED");
+    });
+
+    it("HELD already answered by a parallel reply — not collapsed again; media reply is recorded as [media]", async () => {
+        const held = { id: "h1", threadId: "t1", topicMessageId: 910 };
+        const { deps, drafts, collapse } = doubles({ held: [held] });
+        drafts.recordHeldReply.mockResolvedValueOnce(false);
+        await onHumanReply("t1", null, deps);
+        expect(drafts.recordHeldReply).toHaveBeenCalledWith("h1", "[media]");
+        expect(collapse).not.toHaveBeenCalled();
+    });
+
     it("pending job removed, SHOWN draft → SUPERSEDED with the reply text, topic view collapsed", async () => {
         const shown = shownDraft();
         const { deps, queue, drafts, collapse } = doubles({ open: [shown], pendingJobId: "42" });

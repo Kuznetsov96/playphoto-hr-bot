@@ -6,7 +6,7 @@ import logger from "../../core/logger.js";
 import prisma from "../../db/core.js";
 import type { NewLink } from "../../repositories/support-thread-repository.js";
 import type { EscalationPerson } from "../support-escalation-service.js";
-import { defaultCopilotDeps, postDraft, renderDraft, showCopilotDraft, VOICE_HINT, type CopilotDeps, type DraftView, type RenderedDraft } from "./copilot.js";
+import { defaultCopilotDeps, DISMISS_CALLBACK, postDraft, renderDraft, showCopilotDraft, VOICE_HINT, type CopilotDeps, type DraftView, type RenderedDraft } from "./copilot.js";
 import type { DraftResult } from "./drafter.js";
 import { redactForAi } from "./redact.js";
 import { claimPending } from "./scheduler.js";
@@ -29,7 +29,7 @@ export type AutopilotReason = "drafted" | "stale" | "voice" | "failed";
 export type AutopilotOutcome = "AUTO_SENT" | "HELD" | "FAILED" | "COPILOT" | "CLOSED";
 
 type DraftRow = Pick<SupportAiDraft, "id" | "threadId" | "triggerTopicMessageIds">;
-type Thread = Pick<SupportThread, "id" | "userId" | "chatId" | "topicId" | "status" | "lastSupportAt">;
+type Thread = Pick<SupportThread, "id" | "userId" | "chatId" | "topicId" | "status" | "escalatedToTelegramId" | "lastSupportAt">;
 type Link = { direction: string; privateChatId: bigint | null; privateMessageId: number | null };
 
 export type AutopilotDeps = {
@@ -42,9 +42,13 @@ export type AutopilotDeps = {
     findLinkByTopicMessage(chatId: bigint, topicMessageId: number): Promise<Link | null>;
     addLink(link: NewLink): Promise<void>;
     timeline(userId: string, text: string, meta: Record<string, unknown>): Promise<void>;
-    /** `SET support-ai:hold:<threadId> NX PX 7200000`; false — утримання вже було. */
-    acquireHold(threadId: string): Promise<boolean>;
-    releaseHold(threadId: string): Promise<void>;
+    /**
+     * Утримання раз на 2 год: звичайне — `SET support-ai:hold:<threadId> NX PX 7200000`;
+     * термінове — свій ключ `support-ai:hold-urgent:<threadId>`, тож термінове після
+     * звичайного ще раз дозволене, а звичайне після термінового — ні. false — вже було.
+     */
+    acquireHold(threadId: string, urgent: boolean): Promise<boolean>;
+    releaseHold(threadId: string, urgent: boolean): Promise<void>;
     /** Номер повідомлення в темі для рядка; false — рядок уже не в `outcome`. */
     attachMessage(id: string, outcome: "AUTO_SENT" | "HELD", topicMessageId: number): Promise<boolean>;
     /** Автовідповідь не дійшла: AUTO_SENT → FAILED. */
@@ -54,6 +58,7 @@ export type AutopilotDeps = {
 };
 
 const holdKey = (threadId: string) => `support-ai:hold:${threadId}`;
+const urgentHoldKey = (threadId: string) => `support-ai:hold-urgent:${threadId}`;
 
 export function defaultAutopilotDeps(api: Api, claim: AutopilotDeps["claimPending"] = (id, next) => claimPending(id, next)): AutopilotDeps {
     return {
@@ -74,15 +79,19 @@ export function defaultAutopilotDeps(api: Api, claim: AutopilotDeps["claimPendin
         },
         async timeline(userId, text, meta) {
             const { timelineRepository } = await import("../../repositories/timeline-repository.js");
-            await timelineRepository.createEvent(userId, "MESSAGE", "ADMIN", text, meta);
+            await timelineRepository.createEvent(userId, "MESSAGE", "SYSTEM", text, meta);
         },
-        async acquireHold(threadId) {
+        async acquireHold(threadId, urgent) {
             const { redis } = await import("../../core/redis.js");
-            return (await redis.set(holdKey(threadId), "1", "PX", HOLD_COOLDOWN_MS, "NX")) === "OK";
+            if (!urgent) return (await redis.set(holdKey(threadId), "1", "PX", HOLD_COOLDOWN_MS, "NX")) === "OK";
+            if ((await redis.set(urgentHoldKey(threadId), "1", "PX", HOLD_COOLDOWN_MS, "NX")) !== "OK") return false;
+            // Після термінового звичайне 2 год не надсилається.
+            await redis.set(holdKey(threadId), "1", "PX", HOLD_COOLDOWN_MS);
+            return true;
         },
-        async releaseHold(threadId) {
+        async releaseHold(threadId, urgent) {
             const { redis } = await import("../../core/redis.js");
-            await redis.del(holdKey(threadId));
+            await redis.del(urgent ? urgentHoldKey(threadId) : holdKey(threadId));
         },
         async attachMessage(id, outcome, topicMessageId) {
             const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome }, data: { topicMessageId } });
@@ -121,10 +130,23 @@ function canAutoSend(r: AutopilotResult, s: SupportAiSettings): r is AutopilotRe
         && r.flagged.length === 0;
 }
 
-/** Тема в автопілоті: Send і ✖ — для Copilot; утримана чернетка лише копіюється. */
-function copyOnly(rendered: RenderedDraft): RenderedDraft {
-    const rows = rendered.reply_markup?.inline_keyboard.map(row => row.filter(button => !("callback_data" in button))).filter(row => row.length > 0) ?? [];
+/** Кнопки чернетки, які лишаються: `keep` — для callback-кнопок (Copy без callback лишається завжди). */
+function keepButtons(rendered: RenderedDraft, keep: (callbackData: string) => boolean): RenderedDraft {
+    const rows = rendered.reply_markup?.inline_keyboard
+        .map(row => row.filter(button => !("callback_data" in button) || keep(button.callback_data)))
+        .filter(row => row.length > 0) ?? [];
     return rows.length > 0 ? { html: rendered.html, reply_markup: new InlineKeyboard(rows) } : { html: rendered.html };
+}
+
+/** Утримана чернетка: Send немає (рядок HELD), Copy і ✖ — щоб закрити картку руками. */
+function heldDraft(view: DraftView, draftId: string, holdNote: string | null): RenderedDraft {
+    const rendered = keepButtons(renderDraft(view, draftId), data => data.startsWith(DISMISS_CALLBACK));
+    return holdNote ? { ...rendered, html: `${rendered.html}\n${holdNote}` } : rendered;
+}
+
+/** Автовідповідь не дійшла (рядок FAILED): лише Copy. */
+function copyOnly(rendered: RenderedDraft): RenderedDraft {
+    return keepButtons(rendered, () => false);
 }
 
 export function renderAutoSent(reply: string, draftId: string): RenderedDraft {
@@ -210,33 +232,46 @@ async function autoSend(api: Api, deps: AutopilotDeps, thread: Thread, draft: Dr
     return "AUTO_SENT";
 }
 
-async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, thread: Thread, draft: DraftRow, view: DraftView | null, opts: { urgent: boolean; page: boolean }): Promise<void> {
-    if (await deps.acquireHold(thread.id)) {
-        const text = STAFF_TEXTS[opts.urgent ? "support-ai-hold-urgent" : "support-ai-hold-normal"];
-        try {
-            if (await sendToPhotographer(api, deps, thread, draft, text)) {
-                await deps.timeline(thread.userId, text, { threadId: thread.id, ...BOT_META, draftId: draft.id }).catch(error => {
-                    logger.warn({ err: error, threadId: thread.id }, "Support AI timeline event failed");
-                });
-            }
-        } catch (error) {
-            logger.warn({ err: error, threadId: thread.id }, "Support AI hold message could not reach the photographer");
-            // Не дійшло — наступне питання спробує ще раз.
-            await deps.releaseHold(thread.id).catch(() => undefined);
-        }
+async function sendHold(api: Api, deps: AutopilotDeps, thread: Thread, draft: DraftRow, urgent: boolean): Promise<boolean> {
+    if (!(await deps.acquireHold(thread.id, urgent))) return false;
+    const text = STAFF_TEXTS[urgent ? "support-ai-hold-urgent" : "support-ai-hold-normal"];
+    try {
+        if (!(await sendToPhotographer(api, deps, thread, draft, text))) return false;
+    } catch (error) {
+        logger.warn({ err: error, threadId: thread.id }, "Support AI hold message could not reach the photographer");
+        // Не дійшло — наступне питання спробує ще раз.
+        await deps.releaseHold(thread.id, urgent).catch(() => undefined);
+        return false;
     }
+    await deps.timeline(thread.userId, text, { threadId: thread.id, ...BOT_META, draftId: draft.id }).catch(error => {
+        logger.warn({ err: error, threadId: thread.id }, "Support AI timeline event failed");
+    });
+    return true;
+}
+
+async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, thread: Thread, draft: DraftRow, view: DraftView | null, opts: { urgent: boolean; page: boolean }): Promise<void> {
+    const sent = await sendHold(api, deps, thread, draft, opts.urgent);
+    // Слід утримання в темі: команда бачить, що фотографиня вже отримала відповідь бота.
+    const note = sent ? ADMIN_TEXTS["support-ai-hold-sent"]({ urgency: opts.urgent ? "urgent" : "normal" }) : null;
 
     if (view) {
         try {
-            const topicMessageId = await postDraft(api, thread, copyOnly(renderDraft(view, draft.id)), lastTrigger(draft));
+            const topicMessageId = await postDraft(api, thread, heldDraft(view, draft.id, note), lastTrigger(draft));
             await deps.attachMessage(draft.id, "HELD", topicMessageId);
         } catch (error) {
             logger.error({ err: error, draftId: draft.id }, "Support AI held draft could not be posted");
         }
+    } else if (note) {
+        await postDraft(api, thread, { html: note }, lastTrigger(draft)).catch(error => {
+            logger.warn({ err: error, draftId: draft.id }, "Support AI hold note could not be posted");
+        });
     }
 
-    // Уже покликали й не повернули — вдруге не смикаємо.
-    if (opts.page && thread.status !== "ESCALATED") await pageOnCall(api, deps, settings, thread, BOT_CALLER);
+    // Черговий уже покликаний і тему не повернули — вдруге не смикаємо.
+    const target = onCall(settings);
+    const alreadyCalled = thread.status === "ESCALATED" && target !== null && thread.escalatedToTelegramId !== null
+        && Number(thread.escalatedToTelegramId) === target.telegramId;
+    if (opts.page && !alreadyCalled) await pageOnCall(api, deps, settings, thread, BOT_CALLER);
 }
 
 /**
@@ -320,15 +355,13 @@ export async function revertAutoReply(api: Api, draftId: string, actor: { id: nu
     const row = await deps.revert(draftId, deps.now());
     if (!row) return { kind: "closed" };
     const thread = await deps.findThread(row.threadId);
-    if (thread) {
-        const target = onCall(await deps.loadSettings());
-        if (target) {
-            await deps.page(api, thread.id, target, actor).catch(error => {
-                logger.error({ err: error, threadId: thread.id }, "Support AI could not page the on-call after a revert");
-            });
-        } else {
-            logger.warn({ threadId: thread.id }, "Support AI on-call is not configured; nobody paged");
-        }
+    const target = thread ? onCall(await deps.loadSettings()) : null;
+    if (thread && !target) logger.warn({ threadId: thread.id }, "Support AI on-call is not configured; nobody paged");
+    // Забрав сам черговий — кликати його ж немає сенсу.
+    if (thread && target && target.telegramId !== actor.id) {
+        await deps.page(api, thread.id, target, actor).catch(error => {
+            logger.error({ err: error, threadId: thread.id }, "Support AI could not page the on-call after a revert");
+        });
     }
     return { kind: "reverted", html: renderReverted(actor.firstName, row.reply ?? "") };
 }

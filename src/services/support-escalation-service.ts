@@ -96,6 +96,7 @@ export class SupportEscalationService {
     async backToSupport(api: Api, threadId: string, actor: { id: number; firstName: string }): Promise<boolean> {
         const thread = await this.deps.repo.findById(threadId);
         if (!thread || thread.status !== "ESCALATED") return false;
+        const calledId = thread.escalatedToTelegramId;
 
         const hasUnansweredQuestion = Boolean(
             thread.lastQuestionAt && (!thread.lastSupportAt || thread.lastQuestionAt.getTime() > thread.lastSupportAt.getTime()),
@@ -104,7 +105,7 @@ export class SupportEscalationService {
         // Повернули — нове покликання має спрацювати одразу, а не через 15 с.
         this.callDedupe.release(`${threadId}:kuznetsov`);
         this.callDedupe.release(`${threadId}:hupalova`);
-        if (thread.escalatedToTelegramId) this.callDedupe.release(`${threadId}:tg:${Number(thread.escalatedToTelegramId)}`);
+        if (calledId) this.callDedupe.release(`${threadId}:tg:${Number(calledId)}`);
         const supportId = this.deps.targets().support;
         const supportMention = supportId ? mention(supportId, LABELS.support) : LABELS.support;
         await api.sendMessage(

@@ -3,12 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../../core/logger.js", () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock("../../../db/core.js", () => ({ default: {} }));
 vi.mock("../../../core/queue.js", () => ({ supportAiQueue: {} }));
+const createEvent = vi.fn(async () => undefined);
+vi.mock("../../../repositories/timeline-repository.js", () => ({ timelineRepository: { createEvent } }));
 
-const { applyAutopilot, revertAutoReply, HOLD_COOLDOWN_MS } = await import("../autopilot.js");
+const { applyAutopilot, defaultAutopilotDeps, revertAutoReply, HOLD_COOLDOWN_MS } = await import("../autopilot.js");
 const { DEFAULT_SETTINGS } = await import("../settings.js");
-const { SupportRelayService } = await import("../../support-relay-service.js");
-const { SupportEscalationService } = await import("../../support-escalation-service.js");
-const { AlbumBuffer } = await import("../../../utils/album-buffer.js");
 type AutopilotDeps = import("../autopilot.js").AutopilotDeps;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -42,7 +41,7 @@ function result(over: Any = {}): Any {
 const draft = { id: DRAFT_ID, threadId: "t1", triggerTopicMessageIds: [501, 503] };
 
 function setup(opts: { thread?: Any; claim?: boolean } = {}) {
-    const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, status: "WAITING", lastSupportAt: new Date("2026-12-17T15:00:00Z"), ...opts.thread };
+    const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, status: "WAITING", escalatedToTelegramId: null, lastSupportAt: new Date("2026-12-17T15:00:00Z"), ...opts.thread };
     let messageId = 7000;
     const api: Any = { sendMessage: vi.fn(async () => ({ message_id: ++messageId })) };
     const holds = new Set<string>();
@@ -59,12 +58,15 @@ function setup(opts: { thread?: Any; claim?: boolean } = {}) {
         findLinkByTopicMessage: vi.fn(async (_c: bigint, id: number) => (id === 503 ? { direction: "IN", privateChatId: BigInt(STAFF_CHAT), privateMessageId: 31 } : null)),
         addLink: vi.fn(async (link: Any) => { links.push(link); }),
         timeline: vi.fn(async () => undefined),
-        acquireHold: vi.fn(async (id: string) => {
-            if (holds.has(id)) return false;
-            holds.add(id);
+        // Як справжні ключі Redis: звичайний і окремий терміновий.
+        acquireHold: vi.fn(async (id: string, urgent: boolean) => {
+            const key = urgent ? `u:${id}` : id;
+            if (holds.has(key)) return false;
+            holds.add(key);
+            if (urgent) holds.add(id);
             return true;
         }),
-        releaseHold: vi.fn(async (id: string) => { holds.delete(id); }),
+        releaseHold: vi.fn(async (id: string, urgent: boolean) => { holds.delete(urgent ? `u:${id}` : id); }),
         attachMessage: vi.fn(async () => true),
         markSendFailed: vi.fn(async () => undefined),
         page: vi.fn(async () => undefined),
@@ -123,7 +125,9 @@ describe("applyAutopilot", () => {
         // Чернетка для чергового лишається в темі — без Send/✖, лише Copy.
         const [posted] = toTopic(api);
         expect(posted[1]).toContain("🤖 Draft · permission · normal");
-        expect(posted[2].reply_markup.inline_keyboard.flat().map((b: Any) => b.text)).toEqual(["📋 Copy"]);
+        expect(posted[1].endsWith("\n⏸ Hold sent: normal")).toBe(true);
+        // Без Send (рядок HELD); ✖ — щоб закрити картку руками.
+        expect(posted[2].reply_markup.inline_keyboard.flat().map((b: Any) => b.text)).toEqual(["📋 Copy", "✖"]);
         expect(deps.attachMessage).toHaveBeenCalledWith(DRAFT_ID, "HELD", 7002);
         expect(deps.page).not.toHaveBeenCalled();
     });
@@ -159,9 +163,15 @@ describe("applyAutopilot", () => {
         expect(toTopic(b.api)[0][1]).toContain("Voice message — listen in the topic");
         expect(b.deps.page).toHaveBeenCalledTimes(1);
 
-        const c = setup({ thread: { status: "ESCALATED" } });
+        // Уже покликано саме чергового — вдруге не кличемо.
+        const c = setup({ thread: { status: "ESCALATED", escalatedToTelegramId: BigInt(ON_CALL) } });
         await applyAutopilot(c.api, c.thread, result({ urgency: "urgent", category: "permission" }), draft, NOW, "drafted", c.deps);
         expect(c.deps.page).not.toHaveBeenCalled();
+
+        // Ескаловано на когось іншого — черговий однаково отримує сповіщення.
+        const d = setup({ thread: { status: "ESCALATED", escalatedToTelegramId: BigInt(11) } });
+        await applyAutopilot(d.api, d.thread, result({ urgency: "urgent", category: "permission" }), draft, NOW, "drafted", d.deps);
+        expect(d.deps.page).toHaveBeenCalledTimes(1);
     });
 
     it("second hold within 2 h is not sent", async () => {
@@ -171,16 +181,33 @@ describe("applyAutopilot", () => {
         await applyAutopilot(api, thread, held, { ...draft, id: "d2" }, NOW, "drafted", deps);
 
         expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_NORMAL]);
-        // Чернетка для чергового — щоразу.
+        // Чернетка для чергового — щоразу; позначка утримання — лише на першій.
         expect(toTopic(api)).toHaveLength(2);
+        expect(toTopic(api)[0][1]).toContain("⏸ Hold sent: normal");
+        expect(toTopic(api)[1][1]).not.toContain("⏸ Hold sent");
         expect(HOLD_COOLDOWN_MS).toBe(7_200_000);
+    });
+
+    it("urgent after a normal hold is sent once; normal after urgent stays quiet", async () => {
+        const { api, thread, deps } = setup();
+        await applyAutopilot(api, thread, result({ category: "money_salary" }), draft, NOW, "drafted", deps);
+        await applyAutopilot(api, thread, result({ category: "money_salary", urgency: "urgent" }), { ...draft, id: "d2" }, NOW, "drafted", deps);
+        await applyAutopilot(api, thread, result({ category: "money_salary", urgency: "urgent" }), { ...draft, id: "d3" }, NOW, "drafted", deps);
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_NORMAL, HOLD_URGENT]);
+
+        const other = setup();
+        await applyAutopilot(other.api, other.thread, result({ category: "money_salary", urgency: "urgent" }), draft, NOW, "drafted", other.deps);
+        await applyAutopilot(other.api, other.thread, result({ category: "money_salary" }), { ...draft, id: "d2" }, NOW, "drafted", other.deps);
+        expect(toPhotographer(other.api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
     });
 
     it("hold that did not reach her frees the 2 h slot", async () => {
         const { api, thread, deps } = setup();
         api.sendMessage.mockImplementationOnce(async () => { throw Object.assign(new Error("Forbidden: bot was blocked by the user"), { error_code: 403 }); });
         await applyAutopilot(api, thread, result({ category: "money_salary" }), draft, NOW, "drafted", deps);
-        expect(deps.releaseHold).toHaveBeenCalledWith("t1");
+        expect(deps.releaseHold).toHaveBeenCalledWith("t1", false);
+        // Не дійшло — і позначки «Hold sent» у темі немає.
+        expect(toTopic(api)[0][1]).not.toContain("⏸ Hold sent");
     });
 
     it("falls back to hold on model failure", async () => {
@@ -191,8 +218,13 @@ describe("applyAutopilot", () => {
         // Рядок уже FAILED у worker — не переходить.
         expect(claims).toEqual([]);
         expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_NORMAL]);
-        expect(toTopic(api)).toHaveLength(0);
+        // Чернетки немає — у темі один рядок про утримання.
+        expect(toTopic(api)).toEqual([[SUPPORT_CHAT, "⏸ Hold sent: normal", expect.objectContaining({ message_thread_id: 77 })]]);
         expect(deps.page).not.toHaveBeenCalled();
+
+        // Утримання вже було — нічого в тему.
+        await applyAutopilot(api, thread, null, { ...draft, id: "d2" }, NOW, "failed", deps);
+        expect(toTopic(api)).toHaveLength(1);
     });
 
     it("silent when a human replied 10 min ago", async () => {
@@ -241,66 +273,17 @@ describe("revertAutoReply", () => {
         deps.revert.mockResolvedValueOnce(null as Any);
         expect(await revertAutoReply(api, DRAFT_ID, { id: 77, firstName: "Rina" }, deps)).toEqual({ kind: "closed" });
         expect(page).toHaveBeenCalledTimes(1);
+
+        // Натиснув сам черговий — себе не кличе.
+        expect((await revertAutoReply(api, DRAFT_ID, { id: ON_CALL, firstName: "On-call" }, deps)).kind).toBe("reverted");
+        expect(page).toHaveBeenCalledTimes(1);
     });
 });
 
-describe("escalation to a person by telegramId", () => {
-    it("mentions the role label, not a name; existing named targets still work", async () => {
-        const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, title: "Бланк · Lviv", status: "WAITING", lastSupportAt: null };
-        const api: Any = { sendMessage: vi.fn(async () => ({ message_id: 1 })), copyMessage: vi.fn(async () => ({ message_id: 2 })) };
-        const threads: Any = { applyStatus: vi.fn(async (_a: Any, t: Any, event: Any) => Object.assign(t, { status: "ESCALATED", lastEvent: event })) };
-        const repo: Any = { findById: vi.fn(async () => thread), listIncomingSince: vi.fn(async () => []) };
-        const service = new SupportEscalationService({ threads, repo, targets: () => ({ kuznetsov: 11, hupalova: 22, support: 33 }), topicLink: () => "link" });
 
-        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, { id: 0, firstName: "Support AI" });
-        expect(threads.applyStatus).toHaveBeenCalledWith(api, thread, { kind: "escalated", targetTelegramId: BigInt(ON_CALL) });
-        expect(api.sendMessage.mock.calls[0][1]).toBe(`🔔 <a href="tg://user?id=${ON_CALL}">On-call</a>, you're needed here · called by Support AI`);
-        expect(api.sendMessage.mock.calls[1][0]).toBe(ON_CALL);
-
-        // Подвійне покликання за 15 с — одне.
-        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, { id: 0, firstName: "Support AI" });
-        expect(threads.applyStatus).toHaveBeenCalledTimes(1);
-    });
-});
-
-describe("6 h acknowledgement", () => {
-    function relay(isAutopilotNow: () => Promise<boolean>) {
-        const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, status: "ANSWERED", lastStaffAt: null };
-        const api: Any = {
-            copyMessage: vi.fn(async () => ({ message_id: 1001 })),
-            sendMessage: vi.fn(async () => ({ message_id: 1002 })),
-            setMessageReaction: vi.fn(async () => true),
-        };
-        const service = new SupportRelayService({
-            threads: {
-                ensureThread: vi.fn(async () => thread),
-                applyStatus: vi.fn(async (_a: Any, t: Any) => t),
-                refreshCardIfStale: vi.fn(async () => undefined),
-                noticeIfAway: vi.fn(async (_a: Any, t: Any) => t),
-                recreateTopic: vi.fn(),
-            },
-            repo: { addLink: vi.fn(async () => undefined), findLinkByPrivateMessage: vi.fn(async () => null), findLinkByTopicMessage: vi.fn(async () => null), update: vi.fn(async () => thread) },
-            timeline: vi.fn(async () => undefined),
-            albums: new AlbumBuffer(),
-            now: () => NOW,
-            supportAi: { onStaffQuestion: vi.fn(async () => undefined), onHumanReply: vi.fn(), onStaffEdited: vi.fn(), isAutopilotNow: vi.fn(isAutopilotNow) },
-        } as Any);
-        const message: Any = { message_id: 11, chat: { id: STAFF_CHAT }, text: "Принтер не друкує" };
-        return { api, run: () => service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message, contexts: [] }) };
-    }
-
-    it("6 h ack suppressed on autopilot days", async () => {
-        const autopilot = relay(async () => true);
-        await autopilot.run();
-        expect(autopilot.api.sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "Передали в підтримку — відповідь прийде сюди.");
-
-        const copilot = relay(async () => false);
-        await copilot.run();
-        expect(copilot.api.sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "Передали в підтримку — відповідь прийде сюди.");
-
-        // Налаштування не прочитались — підтвердження краще за тишу.
-        const broken = relay(async () => { throw new Error("db down"); });
-        await broken.run();
-        expect(broken.api.sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "Передали в підтримку — відповідь прийде сюди.");
+describe("timeline", () => {
+    it("bot sends are SYSTEM events with meta.bot", async () => {
+        await defaultAutopilotDeps({} as Any).timeline("u1", "text", { threadId: "t1", bot: "support-ai" });
+        expect(createEvent).toHaveBeenCalledWith("u1", "MESSAGE", "SYSTEM", "text", { threadId: "t1", bot: "support-ai" });
     });
 });

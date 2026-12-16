@@ -133,3 +133,27 @@ describe("повернути в Support", () => {
         expect(api.sendMessage).not.toHaveBeenCalled();
     });
 });
+
+describe("покликати чергового за telegramId (Support AI)", () => {
+    const ON_CALL = 4242;
+    const bot = { id: 0, firstName: "Support AI" };
+
+    it("згадка з роллю, не ім'ям; ескалація на нього; приватне — йому", async () => {
+        const { service, api, thread } = setup();
+        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, bot);
+        expect(thread.lastEvent).toEqual({ kind: "escalated", targetTelegramId: BigInt(ON_CALL) });
+        expect(api.sendMessage.mock.calls[0][1]).toBe(`🔔 <a href="tg://user?id=${ON_CALL}">On-call</a>, you're needed here · called by Support AI`);
+        expect(api.sendMessage.mock.calls[1][0]).toBe(ON_CALL);
+    });
+
+    it("подвійне покликання за 15 с — одне; після «Back to Support» — знову можна", async () => {
+        const { service, api, threads } = setup();
+        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, bot);
+        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, bot);
+        expect(threads.applyStatus).toHaveBeenCalledTimes(1);
+
+        await service.backToSupport(api, "t1", { id: ON_CALL, firstName: "X" });
+        await service.call(api, "t1", { telegramId: ON_CALL, label: "On-call" }, bot);
+        expect(threads.applyStatus.mock.calls.map((call: Any[]) => call[2].kind)).toEqual(["escalated", "back_to_support", "escalated"]);
+    });
+});

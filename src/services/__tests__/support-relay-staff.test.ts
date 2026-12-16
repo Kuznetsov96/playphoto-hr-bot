@@ -18,7 +18,7 @@ const TOPIC_CHAT = -1001234;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-function setup(opts: { lastStaffAt?: Date | null; status?: string } = {}) {
+function setup(opts: { lastStaffAt?: Date | null; status?: string; isAutopilotNow?: () => Promise<boolean> } = {}) {
     let now = new Date("2026-10-08T12:00:00Z");
     const thread: Any = {
         id: "t1", userId: "u1", chatId: BigInt(TOPIC_CHAT), topicId: 77, status: opts.status ?? "ANSWERED",
@@ -55,6 +55,9 @@ function setup(opts: { lastStaffAt?: Date | null; status?: string } = {}) {
         albums: new AlbumBuffer(),
         now: () => now,
         albumDelayMs: 0,
+        ...(opts.isAutopilotNow ? {
+            supportAi: { onStaffQuestion: vi.fn(async () => undefined), onHumanReply: vi.fn(), onStaffEdited: vi.fn(), isAutopilotNow: vi.fn(opts.isAutopilotNow) },
+        } : {}),
     } as Any);
     return { service, api, thread, links, repo, threads, timeline, setNow: (d: Date) => { now = d; } };
 }
@@ -362,5 +365,21 @@ describe("помічник: тригер на питання фотографи�
         supportAi.onStaffQuestion.mockImplementation(() => { throw new Error("sync"); });
         await expect(service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(12, "Питання 2"), contexts: [] })).resolves.toBe("delivered");
         await tick();
+    });
+});
+
+describe("6 год підтвердження і автопілот помічника", () => {
+    const run = (isAutopilotNow: () => Promise<boolean>) => {
+        const { service, api } = setup({ isAutopilotNow });
+        return service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(11, "Принтер не друкує"), contexts: [] }).then(() => api);
+    };
+
+    it("6 h ack suppressed on autopilot days", async () => {
+        expect((await run(async () => true)).sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+        expect((await run(async () => false)).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    });
+
+    it("налаштування не прочитались — підтвердження краще за тишу", async () => {
+        expect((await run(async () => { throw new Error("db down"); })).sendMessage).toHaveBeenCalledWith(STAFF_CHAT, "ACK");
     });
 });

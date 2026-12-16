@@ -15,11 +15,18 @@ export const SUPPORT_AI_JOB = "support-ai-draft";
 export const DEBOUNCE_MS = 20_000;
 export const DRAFTS_PER_HOUR = 6;
 const HOUR_MS = 3_600_000;
+/** Утримані чернетки старші за це відповіддю вже не вважаються (і їхні тексти могли бути вичищені). */
+export const HELD_REPLY_WINDOW_MS = 7 * 24 * HOUR_MS;
+/** Відповідь людини без тексту (фото, кружечок) — щоб утримана чернетка не чекала далі. */
+export const NON_TEXT_REPLY = "[media]";
 
 export type SupportAiJobData = { threadId: string; triggeredAt: string; topicMessageIds: number[] };
 
 /** Згорнута чернетка: що зробити з її повідомленням у темі. */
 export type CollapsedDraft = { id: string; threadId: string; topicMessageId: number | null };
+
+/** Утримана автопілотом чернетка, на яку ще не відповіла людина (spec «Замір»: humanReplyText). */
+export type HeldDraft = CollapsedDraft;
 
 /** Чернетка, ще не закрита: PENDING — модель відповіла, показ іде; SHOWN — у темі. */
 export type OpenDraft = CollapsedDraft & { outcome: "PENDING" | "SHOWN"; triggerTopicMessageIds: number[] };
@@ -42,9 +49,13 @@ export type SchedulerDeps = {
         listOpen(threadId: string): Promise<OpenDraft[]>;
         /** Умовний перехід: лише якщо чернетка досі в `from`. false — її вже взяв хтось інший. */
         resolve(id: string, from: OpenDraft["outcome"], data: { outcome: string; resolvedAt: Date; humanReplyText?: string | null }): Promise<boolean>;
+        /** HELD без humanReplyText, створені після `since`. */
+        listHeldUnanswered(threadId: string, since: Date): Promise<HeldDraft[]>;
+        /** HELD лишається HELD, записується перша відповідь людини; false — вже записано чи закрито. */
+        recordHeldReply(id: string, humanReplyText: string): Promise<boolean>;
     };
     /** Повідомлення чернетки в темі → один рядок (copilot.ts). Викликається після успішного resolve; немає повідомлення — нічого. */
-    collapse(draft: CollapsedDraft, outcome: "SUPERSEDED" | "OUTDATED"): Promise<void>;
+    collapse(draft: CollapsedDraft, outcome: "SUPERSEDED" | "OUTDATED" | "ANSWERED"): Promise<void>;
 };
 
 type DraftTransitions = {
@@ -85,6 +96,14 @@ const defaultDeps: SchedulerDeps = {
         })) as OpenDraft[],
         async resolve(id, from, data) {
             const { count } = await draftTable().updateMany({ where: { id, outcome: from }, data });
+            return count > 0;
+        },
+        listHeldUnanswered: (threadId, since) => prisma.supportAiDraft.findMany({
+            where: { threadId, outcome: "HELD", humanReplyText: null, createdAt: { gte: since } },
+            select: { id: true, threadId: true, topicMessageId: true },
+        }),
+        async recordHeldReply(id, humanReplyText) {
+            const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "HELD", humanReplyText: null }, data: { humanReplyText } });
             return count > 0;
         },
     },
@@ -197,6 +216,11 @@ export async function onHumanReply(threadId: string, text: string | null, overri
         });
     }
     await closeOpenDrafts(deps, threadId, "SUPERSEDED", { humanReplyText: text });
+    // Утримані автопілотом: перша відповідь людини — для тижневого звіту, картка в темі — одним рядком.
+    const held = await deps.drafts.listHeldUnanswered(threadId, new Date(deps.now().getTime() - HELD_REPLY_WINDOW_MS));
+    for (const draft of held) {
+        if (await deps.drafts.recordHeldReply(draft.id, text ?? NON_TEXT_REPLY)) await deps.collapse(draft, "ANSWERED");
+    }
 }
 
 /** Фотографиня виправила повідомлення: відкрита чернетка застаріла, рахуємо заново. */
