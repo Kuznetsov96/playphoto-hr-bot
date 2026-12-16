@@ -40,6 +40,8 @@ const SCHEMED_LINK = /(?<![\p{L}\d])[a-z][a-z\d+.-]*:\/\/[^\s<>"']+/giu;
 /** Будь-що схоже на домен, також кириличний (.укр): label.label…tld з необов'язковим шляхом. */
 const DOMAIN_LIKE = /(?<![\p{L}\d@._-])(?:[\p{L}\d-]+\.)+\p{L}{2,}(?![\p{L}\d-])(?:[/?#\\][^\s<>"']*)?/giu;
 /** Нік Telegram. */
+/** Будь-яка адреса пошти — теж «посилання» поза білим списком. */
+const EMAIL = /[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+/u;
 const HANDLE = /(?<![\p{L}\d_.])@[A-Za-z][A-Za-z\d_]{4,31}(?![A-Za-z\d_])/gu;
 /** «photo.jpg» — назва файлу, не посилання. */
 const FILE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "heic", "webp", "gif", "pdf", "doc", "docx", "xls", "xlsx", "txt", "zip", "mp4", "mov", "cr2", "cr3", "raw", "exe", "lnk"]);
@@ -90,6 +92,7 @@ function isCyrillicAbbreviation(token: string): boolean {
 
 /** Закрито за замовчуванням: усе, що схоже на посилання, домен чи нік, і не в білому списку. */
 export function hasForbiddenLink(text: string): boolean {
+    if (EMAIL.test(text)) return true;
     const schemed = [...text.matchAll(SCHEMED_LINK)].map(m => m[0]);
     if (schemed.some(link => !isAllowedLink(link))) return true;
     const rest = text.replace(SCHEMED_LINK, " ");
@@ -100,23 +103,39 @@ export function hasForbiddenLink(text: string): boolean {
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const CYRILLIC_ENDINGS = ["", "а", "я", "и", "і", "ї", "у", "ю", "о", "е", "є", "ою", "ею", "єю", "ові", "еві", "єві", "ом", "ем", "єм", "ь", "й"];
+/** Відмінкові закінчення; «ої»/«ій» — для прикметникових прізвищ (Кузнєцової, Ковальській). */
+const CYRILLIC_ENDINGS = ["", "а", "я", "и", "і", "ї", "у", "ю", "о", "е", "є", "ою", "ею", "єю", "ої", "ій", "ові", "еві", "єві", "ом", "ем", "єм", "ь", "й"];
+/** Для імен з 3 літер (Оля, Іра, Яна) — лише закінчення імен на -а/-я, щоб не чіпляти звичайні слова. */
+const SHORT_ENDINGS: Record<string, string[]> = { а: ["а", "и", "і", "у", "ою", "о"], я: ["я", "і", "ї", "ю", "ею", "єю", "є"] };
 /** Чергування в кличному: Олег → Олеже, Марко → Марку тощо. */
 const VOCATIVE_ALTERNATION: Record<string, string> = { г: "ж", к: "ч", х: "ш" };
+const APOSTROPHE = /['ʼ’]/u;
+const CYRILLIC_NAME = /^[\p{Script=Cyrillic}'ʼ’]+$/u;
+
+const letterCount = (s: string) => [...s].filter(ch => /\p{L}/u.test(ch)).length;
+/** Апостроф у імені збігається з будь-яким із трьох написань: Дар'я = Дарʼя = Дар’я. */
+const nameSource = (s: string) => [...s].map(ch => (APOSTROPHE.test(ch) ? "['ʼ’]" : escape(ch))).join("");
+const alternatives = (endings: string[]) => [...endings].sort((a, b) => b.length - a.length).map(escape).join("|");
 
 /**
  * Форми імені в тексті. Кириличне ім'я від 4 літер — основа (без кінцевої голосної/ь/й,
- * не коротша за 3) + відмінкове закінчення з переліку: Ігор/Ігоря/Ігорю, Олег/Олеже, Рина/Рині.
- * Довільне `основа\p{L}{0,3}` не годиться: «Рина» ловила б «ринку». Коротші й латинські — як є.
+ * не коротша за 3 літери) + відмінкове закінчення з переліку: Ігор/Ігоря/Ігорю, Олег/Олеже,
+ * Рина/Рині, Дар'я/Дар'ї. Довільне `основа\p{L}{0,3}` не годиться: «Рина» ловила б «ринку».
+ * Ім'я з 3 літер на -а/-я — основа з 2 літер + короткий перелік (Оля/Олі/Олею). Інші — як є.
  */
 function namePatternSource(name: string): string {
-    if (!/^\p{Script=Cyrillic}+$/u.test(name) || [...name].length < 4) return escape(name);
+    if (!CYRILLIC_NAME.test(name)) return nameSource(name);
+    const last = name.slice(-1);
+    if (letterCount(name) === 3) {
+        const short = SHORT_ENDINGS[last];
+        return short ? `${nameSource(name.slice(0, -1))}(?:${alternatives(short)})` : nameSource(name);
+    }
+    if (letterCount(name) < 3) return nameSource(name);
     const stem = /[аеєиіїоуюяьй]$/u.test(name) ? name.slice(0, -1) : name;
-    if ([...stem].length < 3) return escape(name);
-    const endings = CYRILLIC_ENDINGS.map(escape).sort((a, b) => b.length - a.length).join("|");
+    if (letterCount(stem) < 3) return nameSource(name);
     const alternated = VOCATIVE_ALTERNATION[stem.slice(-1)];
-    const vocative = alternated ? `|${escape(stem.slice(0, -1) + alternated)}е` : "";
-    return `${escape(stem)}(?:${endings})${vocative}`;
+    const vocative = alternated ? `|${nameSource(stem.slice(0, -1) + alternated)}е` : "";
+    return `${nameSource(stem)}(?:${alternatives(CYRILLIC_ENDINGS)})${vocative}`;
 }
 
 function namePattern(teamNames: string[]): RegExp | null {

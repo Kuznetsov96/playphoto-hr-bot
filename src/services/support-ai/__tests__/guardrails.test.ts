@@ -70,6 +70,16 @@ describe("enforceGuardrails", () => {
         }
     });
 
+    it("catches adjectival surnames, apostrophes and 3-letter names", () => {
+        const team = ["кузнєцова", "ковальська", "дар'я", "оля"];
+        for (const text of ["Передам Кузнєцовій", "Нема Кузнєцової", "Напишу Ковальській", "Передам Дарʼї", "Дар’я глянe", "Скажу Олі", "Напиши Олю", "З Олею"]) {
+            expect(check(text, team).flagged, text).toContain("person_name");
+        }
+        for (const text of ["Біля ринку є відділення", "Купи олію", "Олівець є?", "Оливки"]) {
+            expect(check(text, [...team, "рина"]).flagged, text).toEqual([]);
+        }
+    });
+
     it("flags a team name in the hint", () => {
         const out = enforceGuardrails({ ...base, hint: "Ask Rina to check" }, ["rina"]);
         expect(out.flagged).toContain("person_name_in_hint");
@@ -93,6 +103,8 @@ describe("enforceGuardrails", () => {
             "Тиць evil.com?playphoto.com.ua",
             "Тиць https://evil.com#playphoto.com.ua",
             "ftp://playphoto.com.ua/x",
+            "напиши на a@b.com",
+            "пиши: info@playphoto.com.ua",
         ]) {
             expect(check(text).flagged, text).toContain("link");
         }
@@ -107,6 +119,7 @@ describe("enforceGuardrails", () => {
     it("flags a link in the hint", () => {
         const out = enforceGuardrails({ ...base, hint: "See evil.com" }, []);
         expect(out.flagged).toContain("link_in_hint");
+        expect(enforceGuardrails({ ...base, hint: "Mail x.y@corp.de" }, []).flagged).toContain("link_in_hint");
         expect(out.needsHuman).toBe(true);
     });
 
