@@ -89,6 +89,16 @@ function setup(opts: { draft?: Any; thread?: Any; laterIn?: Any[] } = {}) {
             draft.outcome = "DISMISSED";
             return true;
         }),
+        acquireRevertLock: vi.fn(async (id: string) => {
+            if (locks.has(`r:${id}`)) return false;
+            locks.add(`r:${id}`);
+            return true;
+        }),
+        revert: vi.fn(async (): Promise<Any> => {
+            if (draft.outcome !== "AUTO_SENT") return { kind: "closed" };
+            draft.outcome = "AUTO_REVERTED";
+            return { kind: "reverted", html: "↩ Auto-reply taken back by Rina\n<blockquote>x</blockquote>" };
+        }),
         now: () => NOW,
     };
     return { api, thread, draft, links, humanReplies, store, deps, threads };
@@ -220,5 +230,30 @@ describe("✖", () => {
         await supportAiCallback(ctx, deps);
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Support team only.", show_alert: true });
         expect(draft.outcome).toBe("SHOWN");
+    });
+});
+
+describe("↩ Not right", () => {
+    it("reverts once: mirror loses its button, second press — already closed", async () => {
+        const { api, draft, deps } = setup({ draft: { outcome: "AUTO_SENT" } });
+        const first = press(api, `sai:r:${DRAFT_ID}`);
+        await supportAiCallback(first, deps);
+        expect(draft.outcome).toBe("AUTO_REVERTED");
+        expect(deps.revert).toHaveBeenCalledWith(api, DRAFT_ID, { id: RINA, firstName: "Rina" });
+        expect(first.editMessageText).toHaveBeenCalledWith("↩ Auto-reply taken back by Rina\n<blockquote>x</blockquote>", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(first.answerCallbackQuery).toHaveBeenCalledWith("On-call notified. Answer in the topic.");
+
+        const second = press(api, `sai:r:${DRAFT_ID}`);
+        await supportAiCallback(second, deps);
+        expect(deps.revert).toHaveBeenCalledTimes(1);
+        expect(second.answerCallbackQuery).toHaveBeenCalledWith("Already closed.");
+    });
+
+    it("non-support member cannot revert", async () => {
+        const { api, draft, deps } = setup({ draft: { outcome: "AUTO_SENT" } });
+        const ctx = press(api, `sai:r:${DRAFT_ID}`, OUTSIDER);
+        await supportAiCallback(ctx, deps);
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Support team only.", show_alert: true });
+        expect(draft.outcome).toBe("AUTO_SENT");
     });
 });

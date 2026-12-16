@@ -14,6 +14,9 @@ import prisma from "../../db/core.js";
 /** Ліміт Bot API для `copy_text`; довша чернетка копіюється дотиком по `<code>`. */
 export const COPY_TEXT_LIMIT = 256;
 
+/** Підказка під голосовим чи кружечком: модель їх не чує. */
+export const VOICE_HINT = "Voice message — listen in the topic";
+
 export const SEND_CALLBACK = "sai:s:";
 export const DISMISS_CALLBACK = "sai:x:";
 

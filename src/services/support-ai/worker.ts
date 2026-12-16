@@ -7,7 +7,8 @@ import { supportThreadRepository } from "../../repositories/support-thread-repos
 import { isStoredAcknowledgement } from "../../utils/support-thread-format.js";
 import { supportAiClient } from "./bedrock.js";
 import { buildContext, ThreadNotFound, type DraftContext } from "./context.js";
-import { defaultCopilotDeps, showCopilotDraft } from "./copilot.js";
+import { applyAutopilot, defaultAutopilotDeps, type AutopilotReason } from "./autopilot.js";
+import { defaultCopilotDeps, showCopilotDraft, VOICE_HINT } from "./copilot.js";
 import { draft, type DraftResult, type DraftUsage } from "./drafter.js";
 import { enforceGuardrails, loadTeamNames } from "./guardrails.js";
 import { loadKnowledge } from "./knowledge.js";
@@ -23,13 +24,13 @@ import { DEFAULT_SETTINGS, loadSettings, resolveMode, type SupportAiSettings } f
 export const STALE_MS = 2 * 60_000;
 /** Контекст і модель разом, від початку job. */
 export const BUDGET_MS = 30_000;
-export const VOICE_HINT = "Voice message — listen in the topic";
+export { VOICE_HINT };
 /** `model` рядка, коли модель не викликалась (голосове, застаріла job). */
 export const NO_MODEL = "none";
 
 export type GuardedDraft = DraftResult & { flagged: string[] };
 export type IncomingRow = { topicMessageId: number; createdAt: Date; text: string | null; mediaKind: string | null };
-export type AutopilotReason = "drafted" | "stale" | "voice" | "failed";
+export type { AutopilotReason };
 export type DraftOutcome = "PENDING" | "SHOWN" | "SENT_AS_IS" | "AUTO_SENT" | "AUTO_REVERTED" | "HELD" | "SUPERSEDED" | "DISMISSED" | "OUTDATED" | "FAILED";
 
 export type WorkerDeps = {
@@ -81,13 +82,9 @@ export function defaultWorkerDeps(api: Api): WorkerDeps {
         teamNames: loadTeamNames,
         reschedule: (threadId, topicMessageIds, at) => onStaffQuestion(threadId, topicMessageIds, at),
         onCopilot: (row, result, thread) => showCopilotDraft(row, result, thread, defaultCopilotDeps(api, (id, next) => claimPending(id, next))),
-        // Заглушка до Task 8 — уже за контрактом: спершу claimPending, false — нічого не робити.
-        async onAutopilot(row, _result, _thread, reason) {
-            if (!(await claimPending(row.id, "HELD"))) {
-                logger.info({ draftId: row.id, threadId: row.threadId, reason }, "Support AI draft closed before autopilot");
-                return;
-            }
-            logger.info({ draftId: row.id, threadId: row.threadId, reason }, "Support AI draft ready (Autopilot not wired yet)");
+        async onAutopilot(row, result, thread, reason) {
+            const outcome = await applyAutopilot(api, thread, result, row, new Date(), reason, defaultAutopilotDeps(api, (id, next) => claimPending(id, next)));
+            logger.info({ draftId: row.id, threadId: row.threadId, reason, outcome }, "Support AI autopilot done");
         },
     };
 }

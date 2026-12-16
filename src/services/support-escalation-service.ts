@@ -13,6 +13,8 @@ import { ActionDedupeWindow } from "../utils/action-dedupe.js";
  */
 
 export type EscalationTarget = "kuznetsov" | "hupalova";
+/** Довільна людина за telegramId (черговий помічника); `label` — роль, не ім'я. */
+export type EscalationPerson = { telegramId: number; label: string };
 
 export type EscalationDeps = {
     threads: Pick<SupportThreadService, "applyStatus">;
@@ -40,20 +42,22 @@ export class SupportEscalationService {
 
     constructor(private readonly deps: EscalationDeps) {}
 
-    async call(api: Api, threadId: string, target: EscalationTarget, caller: { id: number; firstName: string }): Promise<void> {
-        const targetId = this.deps.targets()[target];
-        if (!targetId) throw new Error(`Escalation target ${target} is not configured`);
-        const dedupeKey = `${threadId}:${target}`;
+    async call(api: Api, threadId: string, target: EscalationTarget | EscalationPerson, caller: { id: number; firstName: string }): Promise<void> {
+        const named = typeof target === "string";
+        const targetId = named ? this.deps.targets()[target] : target.telegramId;
+        const label = named ? LABELS[target] : escapeHtml(target.label);
+        if (!targetId) throw new Error(`Escalation target ${named ? target : "person"} is not configured`);
+        const dedupeKey = `${threadId}:${named ? target : `tg:${targetId}`}`;
         if (!this.callDedupe.tryAcquire(dedupeKey)) return;
         try {
-            await this.callOnce(api, threadId, target, targetId, caller);
+            await this.callOnce(api, threadId, label, targetId, caller);
         } catch (error) {
             this.callDedupe.release(dedupeKey); // невдале натискання не блокує наступне
             throw error;
         }
     }
 
-    private async callOnce(api: Api, threadId: string, target: EscalationTarget, targetId: number, caller: { id: number; firstName: string }): Promise<void> {
+    private async callOnce(api: Api, threadId: string, label: string, targetId: number, caller: { id: number; firstName: string }): Promise<void> {
         const thread = await this.deps.repo.findById(threadId);
         if (!thread) throw new Error(`Support thread ${threadId} not found`);
 
@@ -62,7 +66,7 @@ export class SupportEscalationService {
 
         await api.sendMessage(
             Number(escalated.chatId),
-            ADMIN_TEXTS["support-thread-called"]({ mention: mention(targetId, LABELS[target]), caller: callerName }),
+            ADMIN_TEXTS["support-thread-called"]({ mention: mention(targetId, label), caller: callerName }),
             { message_thread_id: escalated.topicId, parse_mode: "HTML", reply_markup: backButton(threadId) },
         );
 
@@ -84,7 +88,7 @@ export class SupportEscalationService {
             }
         } catch (error) {
             // Згадка в темі вже сповістила; приватне — запасний канал.
-            logger.warn({ err: error, threadId, target }, "Escalation DM could not be delivered");
+            logger.warn({ err: error, threadId, targetId }, "Escalation DM could not be delivered");
         }
     }
 
@@ -100,6 +104,7 @@ export class SupportEscalationService {
         // Повернули — нове покликання має спрацювати одразу, а не через 15 с.
         this.callDedupe.release(`${threadId}:kuznetsov`);
         this.callDedupe.release(`${threadId}:hupalova`);
+        if (thread.escalatedToTelegramId) this.callDedupe.release(`${threadId}:tg:${Number(thread.escalatedToTelegramId)}`);
         const supportId = this.deps.targets().support;
         const supportMention = supportId ? mention(supportId, LABELS.support) : LABELS.support;
         await api.sendMessage(

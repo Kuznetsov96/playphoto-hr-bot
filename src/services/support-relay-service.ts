@@ -93,6 +93,8 @@ export type SupportAiHooks = {
     onStaffQuestion(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
     onHumanReply(threadId: string, text: string | null): Promise<void>;
     onStaffEdited(threadId: string): Promise<void>;
+    /** Зараз дні автопілота: 6-годинне «Передали в підтримку» замінює утримання помічника. */
+    isAutopilotNow?(at: Date): Promise<boolean>;
 };
 
 /** Від імені групи Telegram підставляє цей службовий акаунт. */
@@ -828,7 +830,7 @@ export class SupportRelayService {
             lastAckMessageId: acked ? message.message_id : null,
         });
         const quiet = !quietSince || now.getTime() - quietSince.getTime() >= ACK_QUIET_MS;
-        if (quiet && !isAck) {
+        if (quiet && !isAck && !(await this.autopilotNow(now))) {
             await api.sendMessage(chatId, STAFF_TEXTS["support-thread-ack"]).catch(error => {
                 logger.warn({ err: error, userId }, "Support acknowledgement could not be sent");
             });
@@ -838,6 +840,16 @@ export class SupportRelayService {
         });
         // Альбом — один тригер: сюди він приходить уже зібраним.
         if (!isAck) this.notifySupportAi(thread.id, ai => ai.onStaffQuestion(thread.id, topicMessageIds, now));
+    }
+
+    /** Збій читання налаштувань — як Copilot: підтвердження краще за тишу. */
+    private async autopilotNow(at: Date): Promise<boolean> {
+        const check = this.deps.supportAi?.isAutopilotNow;
+        if (!check) return false;
+        return check(at).catch(error => {
+            logger.warn({ err: error }, "Support AI mode could not be resolved; acknowledgement kept");
+            return false;
+        });
     }
 
     /** Без await: пересилання не чекає Redis і не падає разом із помічником. */
