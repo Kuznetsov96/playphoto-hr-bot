@@ -19,6 +19,12 @@ vi.mock("../../config.js", async (importOriginal) => {
     return { ...actual, ADMIN_IDS: [111], SUPPORT_AI: { ...actual.SUPPORT_AI, enabled: false } };
 });
 
+const roles = vi.hoisted(() => ({ 111: "SUPER_ADMIN", 333: "SUPPORT", 444: "HR_LEAD", 555: "MENTOR" } as Record<number, string>));
+vi.mock("../../middleware/role-check.js", async (importOriginal) => {
+    const actual: any = await importOriginal();
+    return { ...actual, getCtxAdminRole: vi.fn(async (c: any) => roles[c.from?.id] ?? null) };
+});
+
 import { supportAiAdminHandlers, isSupportAiAdmin, renderSupportAiScreen } from "../admin/support-ai-admin.js";
 import { loadSettings } from "../../services/support-ai/settings.js";
 import { kyivDateStr } from "../../utils/format-deadline.js";
@@ -43,9 +49,28 @@ beforeEach(() => {
 });
 
 describe("support ai admin button", () => {
-    it("item hidden for non-admin", () => {
-        expect(isSupportAiAdmin({ from: { id: 222 } } as any)).toBe(false);
-        expect(isSupportAiAdmin({ from: { id: 111 } } as any)).toBe(true);
+    it("item hidden for HR_LEAD, mentor and non-staff, shown for admin roles", async () => {
+        for (const id of [222, 444, 555]) expect(await isSupportAiAdmin({ from: { id } } as any)).toBe(false);
+        for (const id of [111, 333]) expect(await isSupportAiAdmin({ from: { id } } as any)).toBe(true);
+    });
+
+    it("SUPPORT user can toggle", async () => {
+        await press("sai:a:cat:printer", 333);
+        expect((await loadSettings()).allowedCategories).not.toContain("printer");
+    });
+
+    it.each([222, 444, 555])("callback from %i refused and nothing written", async (id) => {
+        const ctx = await press("sai:a:today:on", id);
+        expect(store.size).toBe(0);
+        expect(ctx.editMessageText).not.toHaveBeenCalled();
+    });
+
+    it("save failure answers with an alert", async () => {
+        const repo = (await import("../../repositories/system-state-repository.js")).systemStateRepository as any;
+        repo.set.mockRejectedValueOnce(new Error("db"));
+        const ctx = await press("sai:a:wd:0", 111);
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "Not saved, try again", show_alert: true });
+        expect(ctx.editMessageText).not.toHaveBeenCalled();
     });
 
     it("non-admin callback refused", async () => {

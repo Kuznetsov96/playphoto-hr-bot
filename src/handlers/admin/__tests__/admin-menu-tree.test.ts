@@ -60,14 +60,14 @@ describe("admin menu tree", () => {
     it("SUPPORT main menu: Team, System and Logistics once, no Finance", async () => {
         const rows = await labelsOf("admin-main", "SUPPORT");
         const flat = rows.flat();
-        expect(flat).toEqual(["Team", "System", "Logistics"]);
+        expect(flat).toEqual(["Team", "System", "Logistics", "Support AI"]);
         expect(flat.filter((l) => l === "Logistics")).toHaveLength(1);
     });
 
     it("SUPER_ADMIN and CO_FOUNDER main menu: Team, Finance, System", async () => {
         for (const role of ["SUPER_ADMIN", "CO_FOUNDER"] as Role[]) {
             const flat = (await labelsOf("admin-main", role)).flat();
-            expect(flat).toEqual(["Team", "Finance", "System"]);
+            expect(flat).toEqual(["Team", "Finance", "System", "Support AI"]);
         }
     });
 
@@ -92,7 +92,7 @@ describe("admin menu tree", () => {
     it("Talent Radar is shown only to Talent Radar members", async () => {
         expect((await labelsOf("admin-main", "SUPER_ADMIN")).flat()).not.toContain("Talent Radar");
         radar.canOpen.mockResolvedValue(true);
-        expect((await labelsOf("admin-main", "SUPER_ADMIN")).flat()).toEqual(["Team", "Finance", "System", "Talent Radar"]);
+        expect((await labelsOf("admin-main", "SUPER_ADMIN")).flat()).toEqual(["Team", "Finance", "System", "Talent Radar", "Support AI"]);
         expect((await labelsOf("admin-main", "SUPPORT")).flat()).toContain("Talent Radar");
     });
 });

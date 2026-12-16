@@ -5,20 +5,16 @@ import prisma from "../../db/core.js";
 import { ADMIN_TEXTS } from "../../constants/admin-texts.js";
 import { kyivDateStr } from "../../utils/format-deadline.js";
 import logger from "../../core/logger.js";
+import { getCtxAdminRole } from "../../middleware/role-check.js";
+import { hasPermission } from "../../config/roles.js";
 import {
+    ALL_CATEGORIES,
     loadSettings,
     saveSettings,
     resolveMode,
     type SupportAiCategory,
     type SupportAiSettings,
 } from "../../services/support-ai/settings.js";
-
-/** Усі теми, що можна дозволити для автопілота (порядок = порядок кнопок). */
-export const SUPPORT_AI_CATEGORIES: readonly SupportAiCategory[] = [
-    "camera", "printer", "laptop_till", "card_reader_import", "power_outage", "air_alert",
-    "schedule_replacement", "late_absent_sick", "permission", "money_salary", "materials_parcels",
-    "digital_photos", "resignation_terms", "complaint_conflict", "other",
-];
 
 const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Mon…Sun
 const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -28,9 +24,9 @@ const OUTCOMES = [
 ] as const;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Кнопка й екран лише для власника (ADMIN_IDS). */
-export function isSupportAiAdmin(ctx: MyContext): boolean {
-    return !!ctx.from && ADMIN_IDS.includes(ctx.from.id);
+/** Кнопка й екран: SUPER_ADMIN, CO_FOUNDER, SUPPORT (та сама група, що й ADMIN_MENU). */
+export async function isSupportAiAdmin(ctx: MyContext): Promise<boolean> {
+    return hasPermission(await getCtxAdminRole(ctx), "ADMIN_MENU");
 }
 
 export async function countOutcomesLast7Days(now = new Date()): Promise<Record<string, number>> {
@@ -73,7 +69,7 @@ export async function renderSupportAiScreen(now = new Date()): Promise<{ text: s
         kb.text(`${s.autopilotWeekdays.includes(d) ? "✅" : "▫️"} ${WEEKDAY_NAMES[d]}`, `sai:a:wd:${d}`);
     }
     kb.row();
-    SUPPORT_AI_CATEGORIES.forEach((c, i) => {
+    ALL_CATEGORIES.forEach((c, i) => {
         kb.text(`${s.allowedCategories.includes(c) ? "✅" : "▫️"} ${c}`, `sai:a:cat:${c}`);
         if (i % 2 === 1) kb.row();
     });
@@ -91,7 +87,7 @@ async function show(ctx: MyContext): Promise<void> {
 
 /** Вхід з адмінки (кнопка «🤖 Support AI»). */
 export async function openSupportAiFromAdmin(ctx: MyContext): Promise<void> {
-    if (!isSupportAiAdmin(ctx)) return;
+    if (!(await isSupportAiAdmin(ctx))) return;
     await show(ctx);
 }
 
@@ -105,13 +101,13 @@ async function mutate(fn: (s: SupportAiSettings) => void): Promise<void> {
 export const supportAiAdminHandlers = new Composer<MyContext>();
 
 supportAiAdminHandlers.callbackQuery(/^sai:a:/, async (ctx) => {
-    if (!isSupportAiAdmin(ctx)) {
+    if (!(await isSupportAiAdmin(ctx))) {
         await ctx.answerCallbackQuery({ text: ADMIN_TEXTS["admin-sai-refused"], show_alert: true }).catch(() => { });
         return;
     }
     const [, , kind, arg] = ctx.callbackQuery.data.split(":");
     try {
-        if (kind === "cat" && (SUPPORT_AI_CATEGORIES as readonly string[]).includes(arg ?? "")) {
+        if (kind === "cat" && (ALL_CATEGORIES as readonly string[]).includes(arg ?? "")) {
             const c = arg as SupportAiCategory;
             await mutate((s) => {
                 s.allowedCategories = s.allowedCategories.includes(c)
@@ -128,9 +124,11 @@ supportAiAdminHandlers.callbackQuery(/^sai:a:/, async (ctx) => {
                     : [...s.autopilotWeekdays, d].sort((a, b) => a - b);
             });
         }
-        await show(ctx);
     } catch (err) {
         logger.error({ err }, "support-ai admin callback failed");
+        await ctx.answerCallbackQuery({ text: ADMIN_TEXTS["admin-sai-save-failed"], show_alert: true }).catch(() => { });
+        return;
     }
+    await show(ctx);
     await ctx.answerCallbackQuery().catch(() => { });
 });

@@ -66,8 +66,8 @@ adminMenu.dynamic(async (ctx, range) => {
         });
     }
 
-    // Support AI: лише власник (ADMIN_IDS); кнопка «← Admin» веде назад тим самим admin_radar_back.
-    if (isSupportAiAdmin(ctx)) {
+    // Support AI: SUPER_ADMIN, CO_FOUNDER, SUPPORT; кнопка «← Admin» веде назад тим самим admin_radar_back.
+    if (await isSupportAiAdmin(ctx)) {
         range.row().text(ADMIN_TEXTS["admin-main-support-ai"], async (ctx) => {
             await openSupportAiFromAdmin(ctx);
         });

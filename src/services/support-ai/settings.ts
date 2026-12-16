@@ -30,7 +30,7 @@ export type SupportAiSettings = {
 
 const SETTINGS_KEY = "support_ai_settings";
 
-const ALL_CATEGORIES: readonly SupportAiCategory[] = [
+export const ALL_CATEGORIES: readonly SupportAiCategory[] = [
   "camera", "printer", "laptop_till", "card_reader_import", "power_outage", "air_alert",
   "schedule_replacement", "late_absent_sick", "permission", "money_salary", "materials_parcels",
   "digital_photos", "resignation_terms", "complaint_conflict", "other",
