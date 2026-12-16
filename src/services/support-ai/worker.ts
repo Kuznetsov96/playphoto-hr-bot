@@ -1,0 +1,238 @@
+import type { Api } from "grammy";
+import type { Prisma, SupportAiDraft, SupportThread } from "@prisma/client";
+import { SUPPORT_AI } from "../../config.js";
+import logger from "../../core/logger.js";
+import prisma from "../../db/core.js";
+import { supportThreadRepository } from "../../repositories/support-thread-repository.js";
+import { supportAiClient } from "./bedrock.js";
+import { buildContext, ThreadNotFound, type DraftContext } from "./context.js";
+import { draft, type DraftResult, type DraftUsage } from "./drafter.js";
+import { enforceGuardrails, loadTeamNames } from "./guardrails.js";
+import { loadKnowledge } from "./knowledge.js";
+import { onStaffQuestion, type SupportAiJobData } from "./scheduler.js";
+import { DEFAULT_SETTINGS, loadSettings, resolveMode, type SupportAiSettings } from "./settings.js";
+
+/**
+ * Одна job теми (spec 2026-12-16 «Потік», уточнення 8–9): контекст → модель → жорсткі
+ * правила → повторна перевірка «людина вже відповіла / прийшло нове» → Copilot чи Autopilot.
+ */
+
+/** Job старша за це від останнього IN: Autopilot — утримання без моделі, Copilot — відкинути. */
+export const STALE_MS = 2 * 60_000;
+/** Контекст і модель разом, від початку job. */
+export const BUDGET_MS = 30_000;
+export const VOICE_HINT = "Voice message — listen in the topic";
+/** `model` рядка, коли модель не викликалась (голосове, застаріла job). */
+export const NO_MODEL = "none";
+
+export type GuardedDraft = DraftResult & { flagged: string[] };
+export type AutopilotReason = "drafted" | "stale" | "voice" | "failed";
+export type DraftOutcome = "PENDING" | "SHOWN" | "SENT_AS_IS" | "AUTO_SENT" | "AUTO_REVERTED" | "HELD" | "SUPERSEDED" | "DISMISSED" | "OUTDATED" | "FAILED";
+
+export type WorkerDeps = {
+    api: Api;
+    model: string;
+    now: () => Date;
+    loadSettings: () => Promise<SupportAiSettings>;
+    findThread(id: string): Promise<SupportThread | null>;
+    /** Тригерні повідомлення фотографині (IN) за номерами копій у темі. */
+    triggerMessages(threadId: string, topicMessageIds: number[]): Promise<{ text: string | null; mediaKind: string | null }[]>;
+    /** Найновіше IN теми: номер у темі зростає з кожним повідомленням чату. */
+    latestIncoming(threadId: string): Promise<{ topicMessageId: number; createdAt: Date } | null>;
+    createDraft(data: Prisma.SupportAiDraftUncheckedCreateInput): Promise<SupportAiDraft>;
+    markDraft(id: string, outcome: DraftOutcome): Promise<void>;
+    buildContext(threadId: string, mode: "COPILOT" | "AUTOPILOT", api: Api, now: Date): Promise<DraftContext>;
+    draft(ctx: DraftContext): Promise<{ result: DraftResult; usage: DraftUsage; latencyMs: number }>;
+    teamNames(photographerFirstName: string | null): Promise<string[]>;
+    /** Нове IN прийшло, поки job виконувалась, а дебаунс його не підхопив. */
+    reschedule(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
+    /** Task 7: чернетка чи підказка в темі; ставить SHOWN. */
+    onCopilot(row: SupportAiDraft, result: GuardedDraft, thread: SupportThread): Promise<void>;
+    /** Task 8: автовідповідь чи утримання; ставить AUTO_SENT / HELD. `result` null — без моделі. */
+    onAutopilot(row: SupportAiDraft, result: GuardedDraft | null, thread: SupportThread, reason: AutopilotReason): Promise<void>;
+    budgetMs?: number;
+};
+
+export function defaultWorkerDeps(api: Api): WorkerDeps {
+    return {
+        api,
+        model: SUPPORT_AI.model,
+        now: () => new Date(),
+        loadSettings,
+        findThread: id => supportThreadRepository.findById(id),
+        triggerMessages: (threadId, topicMessageIds) => prisma.supportMessageLink.findMany({
+            where: { threadId, direction: "IN", topicMessageId: { in: topicMessageIds } },
+            select: { text: true, mediaKind: true },
+        }),
+        latestIncoming: threadId => prisma.supportMessageLink.findFirst({
+            where: { threadId, direction: "IN" },
+            orderBy: { topicMessageId: "desc" },
+            select: { topicMessageId: true, createdAt: true },
+        }),
+        createDraft: data => prisma.supportAiDraft.create({ data }),
+        async markDraft(id, outcome) {
+            await prisma.supportAiDraft.update({ where: { id }, data: { outcome, resolvedAt: new Date() } });
+        },
+        buildContext: (threadId, mode, contextApi, now) => buildContext(threadId, mode, contextApi, now),
+        draft: async ctx => draft(ctx, { client: supportAiClient(), model: SUPPORT_AI.model, knowledge: await loadKnowledge() }),
+        teamNames: loadTeamNames,
+        reschedule: (threadId, topicMessageIds, at) => onStaffQuestion(threadId, topicMessageIds, at),
+        // Заглушки до Task 7 / Task 8: рядок лишається PENDING.
+        async onCopilot(row) {
+            logger.info({ draftId: row.id, threadId: row.threadId }, "Support AI draft ready (Copilot view not wired yet)");
+        },
+        async onAutopilot(row, _result, _thread, reason) {
+            logger.info({ draftId: row.id, threadId: row.threadId, reason }, "Support AI draft ready (Autopilot not wired yet)");
+        },
+    };
+}
+
+const VOICE_KINDS = new Set(["voice", "video_note"]);
+
+/** Лише голосові чи кружечки без жодного слова — модель їх не почує. */
+function isVoiceOnly(triggers: { text: string | null; mediaKind: string | null }[]): boolean {
+    return triggers.length > 0 && triggers.every(t => !t.text && t.mediaKind !== null && VOICE_KINDS.has(t.mediaKind));
+}
+
+const VOICE_DRAFT: GuardedDraft = {
+    reply: null,
+    hint: VOICE_HINT,
+    category: "other",
+    needsHuman: true,
+    urgency: "normal",
+    sensitive: false,
+    confidence: "low",
+    massEvent: null,
+    flagged: [],
+};
+
+class BudgetExceeded extends Error {
+    constructor(ms: number) {
+        super(`Support AI draft exceeded ${ms} ms`);
+        this.name = "BudgetExceeded";
+    }
+}
+
+async function withinBudget<T>(ms: number, work: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new BudgetExceeded(ms)), ms);
+    });
+    try {
+        return await Promise.race([work(), deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDeps): Promise<void> {
+    const { threadId, topicMessageIds } = job;
+    const now = deps.now();
+    const triggeredAt = new Date(job.triggeredAt);
+    const settings = await deps.loadSettings().catch(error => {
+        logger.warn({ err: error, threadId }, "Support AI settings unreadable; using defaults");
+        return DEFAULT_SETTINGS;
+    });
+    const mode = resolveMode(now, settings);
+
+    const thread = await deps.findThread(threadId);
+    if (!thread || thread.status === "ARCHIVED") return;
+    // Відповідь людини після тригера, а job не знялась (вже виконувалась): моделі не питаємо.
+    if (thread.lastSupportAt && thread.lastSupportAt > triggeredAt) {
+        logger.info({ threadId }, "Support AI job dropped: a human already replied");
+        return;
+    }
+
+    const base = { threadId, mode, triggerTopicMessageIds: topicMessageIds };
+
+    if (now.getTime() - triggeredAt.getTime() > STALE_MS) {
+        if (mode === "COPILOT") {
+            logger.info({ threadId, triggeredAt: job.triggeredAt }, "Support AI job stale; dropped in Copilot");
+            return;
+        }
+        const row = await deps.createDraft({ ...base, outcome: "PENDING", model: NO_MODEL });
+        await handOver(deps, row, () => deps.onAutopilot(row, null, thread, "stale"));
+        return;
+    }
+
+    if (isVoiceOnly(await deps.triggerMessages(threadId, topicMessageIds))) {
+        const row = await deps.createDraft({
+            ...base, outcome: "PENDING", model: NO_MODEL,
+            category: VOICE_DRAFT.category, urgency: VOICE_DRAFT.urgency, confidence: VOICE_DRAFT.confidence,
+            needsHuman: true, reply: null, hint: VOICE_HINT,
+        });
+        await handOver(deps, row, () => mode === "COPILOT"
+            ? deps.onCopilot(row, VOICE_DRAFT, thread)
+            : deps.onAutopilot(row, null, thread, "voice"));
+        return;
+    }
+
+    let drafted: { result: GuardedDraft; usage: DraftUsage; latencyMs: number };
+    try {
+        drafted = await withinBudget(deps.budgetMs ?? BUDGET_MS, async () => {
+            const ctx = await deps.buildContext(threadId, mode, deps.api, now);
+            const out = await deps.draft(ctx);
+            const names = await deps.teamNames(ctx.person.firstName);
+            return { ...out, result: enforceGuardrails(out.result, names) };
+        });
+    } catch (error) {
+        if (error instanceof ThreadNotFound) {
+            logger.warn({ threadId }, "Support AI job skipped: thread has no person");
+            return;
+        }
+        logger.warn({ err: error, threadId, mode }, "Support AI draft failed");
+        const row = await deps.createDraft({ ...base, outcome: "FAILED", model: deps.model, resolvedAt: deps.now() });
+        if (mode === "AUTOPILOT") await handOver(deps, row, () => deps.onAutopilot(row, null, thread, "failed"));
+        return;
+    }
+
+    // Поки модель думала: відповіла людина чи фотографиня дописала — чернетка вже не про те.
+    const fresh = (await deps.findThread(threadId)) ?? thread;
+    const latest = await deps.latestIncoming(threadId);
+    const humanReplied = Boolean(fresh.lastSupportAt && fresh.lastSupportAt > triggeredAt);
+    const newerIncoming = latest !== null && (topicMessageIds.length > 0
+        ? latest.topicMessageId > Math.max(...topicMessageIds)
+        : latest.createdAt > triggeredAt);
+    const outdated = humanReplied || newerIncoming;
+
+    const { result, usage, latencyMs } = drafted;
+    const row = await deps.createDraft({
+        ...base,
+        outcome: outdated ? "OUTDATED" : "PENDING",
+        ...(outdated ? { resolvedAt: deps.now() } : {}),
+        category: result.category,
+        urgency: result.urgency,
+        sensitive: result.sensitive,
+        confidence: result.confidence,
+        needsHuman: result.needsHuman,
+        reply: result.reply,
+        hint: result.hint,
+        model: deps.model,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadInputTokens,
+        latencyMs,
+    });
+
+    if (outdated) {
+        logger.info({ threadId, draftId: row.id, humanReplied, newerIncoming }, "Support AI draft outdated before showing");
+        if (!humanReplied && latest) await deps.reschedule(threadId, [latest.topicMessageId], latest.createdAt);
+        return;
+    }
+
+    await handOver(deps, row, () => mode === "COPILOT"
+        ? deps.onCopilot(row, result, fresh)
+        : deps.onAutopilot(row, result, fresh, "drafted"));
+}
+
+/** Збій показу не повторює job: повтор знову викликав би модель і дав би другу чернетку. */
+async function handOver(deps: WorkerDeps, row: SupportAiDraft, handler: () => Promise<void>): Promise<void> {
+    try {
+        await handler();
+    } catch (error) {
+        logger.error({ err: error, draftId: row.id, threadId: row.threadId }, "Support AI draft could not be handed over");
+        await deps.markDraft(row.id, "FAILED").catch(markError => {
+            logger.error({ err: markError, draftId: row.id }, "Support AI draft could not be marked failed");
+        });
+    }
+}

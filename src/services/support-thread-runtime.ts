@@ -1,7 +1,7 @@
-import { ADMIN_IDS, CO_FOUNDER_IDS, SUPPORT_IDS, TEAM_CHATS } from "../config.js";
+import { ADMIN_IDS, CO_FOUNDER_IDS, SUPPORT_AI, SUPPORT_IDS, TEAM_CHATS } from "../config.js";
 import { getAdminRoleByTelegramId, hasPermission } from "../config/roles.js";
 import { AlbumBuffer } from "../utils/album-buffer.js";
-import { SupportRelayService } from "./support-relay-service.js";
+import { SupportRelayService, type SupportAiHooks } from "./support-relay-service.js";
 import { SupportEscalationService } from "./support-escalation-service.js";
 import prisma from "../db/core.js";
 import { supportThreadRepository } from "../repositories/support-thread-repository.js";
@@ -70,6 +70,16 @@ export const supportThreadService = new SupportThreadService({
     callTargets: () => ({ kuznetsov: ADMIN_IDS[0], hupalova: CO_FOUNDER_IDS[0] }),
 });
 
+/** Черга помічника вантажиться лише з прапорцем: без нього бот не чіпає support-ai зовсім. */
+function supportAiHooks(): SupportAiHooks {
+    const scheduler = () => import("./support-ai/scheduler.js");
+    return {
+        onStaffQuestion: async (threadId, topicMessageIds, at) => (await scheduler()).onStaffQuestion(threadId, topicMessageIds, at),
+        onHumanReply: async (threadId, text) => (await scheduler()).onHumanReply(threadId, text),
+        onStaffEdited: async threadId => (await scheduler()).onStaffEdited(threadId),
+    };
+}
+
 export const supportRelayService = new SupportRelayService({
     threads: supportThreadService,
     repo: supportThreadRepository,
@@ -87,6 +97,7 @@ export const supportRelayService = new SupportRelayService({
     },
     isSupportMember: telegramId => hasPermission(getAdminRoleByTelegramId(BigInt(telegramId)), "SUPPORT_CHAT"),
     topicLink,
+    ...(SUPPORT_AI.enabled ? { supportAi: supportAiHooks() } : {}),
 });
 
 export const supportEscalationService = new SupportEscalationService({

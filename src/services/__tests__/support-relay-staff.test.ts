@@ -321,3 +321,46 @@ describe("повідомлення фотографині в тему", () => {
         expect(timeline).toHaveBeenCalledWith("u1", "USER", "Питання", { threadId: "t1" });
     });
 });
+
+describe("помічник: тригер на питання фотографині", () => {
+    const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+    function withAi() {
+        const ctx = setup();
+        const supportAi = { onStaffQuestion: vi.fn(async () => undefined), onHumanReply: vi.fn(async () => undefined), onStaffEdited: vi.fn(async () => undefined) };
+        (ctx.service as Any).deps.supportAi = supportAi;
+        return { ...ctx, supportAi };
+    }
+
+    it("питання — один тригер з номером копії в темі і часом", async () => {
+        const { service, api, supportAi } = withAi();
+        await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(11, "Принтер не друкує"), contexts: [] });
+        await tick();
+        expect(supportAi.onStaffQuestion).toHaveBeenCalledTimes(1);
+        expect(supportAi.onStaffQuestion).toHaveBeenCalledWith("t1", [1001], new Date("2026-10-08T12:00:00Z"));
+    });
+
+    it("«дякую» — без тригера", async () => {
+        const { service, api, supportAi } = withAi();
+        await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(13, "Добре, дякую"), contexts: [] });
+        await tick();
+        expect(supportAi.onStaffQuestion).not.toHaveBeenCalled();
+    });
+
+    it("one job per burst incl. album: альбом із трьох фото — один тригер з трьома копіями", async () => {
+        const { service, api, supportAi } = withAi();
+        const photo = (id: number): Any => ({ message_id: id, chat: { id: STAFF_CHAT }, media_group_id: "g1", photo: [{}] });
+        await Promise.all([21, 22, 23].map(id => service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: photo(id), contexts: [] })));
+        await tick();
+        expect(supportAi.onStaffQuestion).toHaveBeenCalledTimes(1);
+        expect(supportAi.onStaffQuestion).toHaveBeenCalledWith("t1", [1001, 1002, 1003], expect.any(Date));
+    });
+
+    it("збій помічника не ламає пересилання", async () => {
+        const { service, api, supportAi } = withAi();
+        supportAi.onStaffQuestion.mockRejectedValue(new Error("redis down"));
+        await expect(service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(11, "Питання"), contexts: [] })).resolves.toBe("delivered");
+        supportAi.onStaffQuestion.mockImplementation(() => { throw new Error("sync"); });
+        await expect(service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(12, "Питання 2"), contexts: [] })).resolves.toBe("delivered");
+        await tick();
+    });
+});

@@ -54,6 +54,14 @@ export type RelayDeps = {
     /** Ролі підтримки: лише їхні повідомлення в темі йдуть фотографині. */
     isSupportMember: (telegramId: number) => boolean;
     topicLink: (chatId: bigint, topicId: number) => string;
+    /** Помічник підтримки: лише з SUPPORT_AI_ENABLED. Збій чи повільний Redis не зачіпає пересилання. */
+    supportAi?: SupportAiHooks;
+};
+
+export type SupportAiHooks = {
+    onStaffQuestion(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
+    onHumanReply(threadId: string, text: string | null): Promise<void>;
+    onStaffEdited(threadId: string): Promise<void>;
 };
 
 /** Від імені групи Telegram підставляє цей службовий акаунт. */
@@ -187,7 +195,7 @@ export class SupportRelayService {
             privateMessageId: message.message_id,
             ...storedContent(message),
         });
-        await this.afterStaffDelivery(api, thread, userId, chatId, message, isAcknowledgement(message));
+        await this.afterStaffDelivery(api, thread, userId, chatId, message, isAcknowledgement(message), [copiedId]);
         return "delivered";
     }
 
@@ -381,6 +389,7 @@ export class SupportRelayService {
         }
         const expected = side === "staff" ? "IN" : "OUT";
         if (link.direction !== expected) return;
+        if (side === "staff") this.notifySupportAi(link.threadId, ai => ai.onStaffEdited(link.threadId));
 
         const [targetChat, targetMessage] = side === "staff"
             ? [Number(link.topicChatId), link.topicMessageId]
@@ -556,6 +565,8 @@ export class SupportRelayService {
         await this.deps.timeline(thread.userId, "ADMIN", messagePreview(message), { threadId: thread.id, adminId: sender.id }).catch(error => {
             logger.warn({ err: error, threadId: thread.id }, "Support timeline event failed");
         });
+        // Після lastSupportAt: worker, що вже виконується, побачить відповідь і відкине чернетку.
+        this.notifySupportAi(thread.id, ai => ai.onHumanReply(thread.id, storedContent(message).text));
         return updated;
     }
 
@@ -685,10 +696,10 @@ export class SupportRelayService {
                 logger.error({ err: error, userId, threadId: thread.id }, "Staff album links could not be recorded");
             }
         }
-        await this.afterStaffDelivery(api, thread, userId, chatId, messages[0]!, false);
+        await this.afterStaffDelivery(api, thread, userId, chatId, messages[0]!, false, copied.map(item => item.message_id));
     }
 
-    private async afterStaffDelivery(api: Api, thread: SupportThread, userId: string, chatId: number, message: Message, isAck: boolean) {
+    private async afterStaffDelivery(api: Api, thread: SupportThread, userId: string, chatId: number, message: Message, isAck: boolean, topicMessageIds: number[]) {
         const now = this.deps.now();
         const quietSince = thread.lastStaffAt;
         const updated = await this.deps.threads.applyStatus(api, thread, { kind: isAck ? "staff_ack" : "staff_question" });
@@ -721,6 +732,17 @@ export class SupportRelayService {
         await this.deps.timeline(userId, "USER", messagePreview(message), { threadId: thread.id }).catch(error => {
             logger.warn({ err: error, userId }, "Support timeline event failed");
         });
+        // Альбом — один тригер: сюди він приходить уже зібраним.
+        if (!isAck) this.notifySupportAi(thread.id, ai => ai.onStaffQuestion(thread.id, topicMessageIds, now));
+    }
+
+    /** Без await: пересилання не чекає Redis і не падає разом із помічником. */
+    private notifySupportAi(threadId: string, call: (ai: SupportAiHooks) => Promise<void>) {
+        const ai = this.deps.supportAi;
+        if (!ai) return;
+        Promise.resolve()
+            .then(() => call(ai))
+            .catch(error => logger.warn({ err: error, threadId }, "Support AI hook failed"));
     }
 
     private async tellStaffItFailed(api: Api, chatId: number) {

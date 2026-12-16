@@ -1,0 +1,252 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../../core/logger.js", () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock("../../../db/core.js", () => ({ default: {} }));
+vi.mock("../../../core/queue.js", () => ({ supportAiQueue: {} }));
+vi.mock("../../../repositories/support-thread-repository.js", () => ({ supportThreadRepository: {} }));
+vi.mock("../../support-thread-runtime.js", () => ({ threadPeople: {} }));
+vi.mock("../../aws-business-client.js", () => ({ awsBusinessClient: {} }));
+
+const { processSupportAiJob, STALE_MS, VOICE_HINT } = await import("../worker.js");
+const { ThreadNotFound } = await import("../context.js");
+const { DEFAULT_SETTINGS } = await import("../settings.js");
+type WorkerDeps = import("../worker.js").WorkerDeps;
+type DraftResult = import("../drafter.js").DraftResult;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+const NOW = new Date("2026-12-16T12:00:30Z"); // середа: за розкладом — Copilot
+const TRIGGERED = new Date("2026-12-16T12:00:05Z");
+const job = (over: Partial<{ triggeredAt: string; topicMessageIds: number[] }> = {}) => ({
+    threadId: "t1",
+    triggeredAt: TRIGGERED.toISOString(),
+    topicMessageIds: [101, 102],
+    ...over,
+});
+
+const result: DraftResult = {
+    reply: "Перевір, чи є папір у лотку 💛",
+    hint: "Printer paused: PAPER_OUT likely.",
+    category: "printer",
+    needsHuman: false,
+    urgency: "urgent",
+    sensitive: false,
+    confidence: "high",
+    massEvent: null,
+};
+
+const autopilotToday = { ...DEFAULT_SETTINGS, autopilotToday: { day: "2026-12-16", on: true } };
+
+function setup(opts: {
+    settings?: Any;
+    threadAfter?: Any;
+    latestIncoming?: Any;
+    triggers?: { text: string | null; mediaKind: string | null }[];
+    draft?: () => Promise<Any>;
+    budgetMs?: number;
+} = {}) {
+    const thread: Any = { id: "t1", userId: "u1", status: "WAITING", lastSupportAt: new Date("2026-12-16T11:00:00Z") };
+    let reads = 0;
+    const rows: Any[] = [];
+    const deps: WorkerDeps = {
+        api: {} as Any,
+        model: "eu.anthropic.claude-sonnet-4-6",
+        now: () => NOW,
+        loadSettings: vi.fn(async () => opts.settings ?? DEFAULT_SETTINGS),
+        findThread: vi.fn(async () => (reads++ === 0 ? thread : { ...thread, ...opts.threadAfter })),
+        triggerMessages: vi.fn(async () => opts.triggers ?? [{ text: "Принтер не друкує", mediaKind: null }]),
+        latestIncoming: vi.fn(async () => opts.latestIncoming ?? { topicMessageId: 102, createdAt: new Date("2026-12-16T12:00:04Z") }),
+        createDraft: vi.fn(async (data: Any) => {
+            const row = { id: `d${rows.length + 1}`, ...data };
+            rows.push(row);
+            return row;
+        }),
+        markDraft: vi.fn(async () => undefined),
+        buildContext: vi.fn(async () => ({ person: { firstName: "Олена" } }) as Any),
+        draft: vi.fn(opts.draft ?? (async () => ({
+            result,
+            usage: { inputTokens: 1200, outputTokens: 90, cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 },
+            latencyMs: 4100,
+        }))),
+        teamNames: vi.fn(async () => ["рина"]),
+        reschedule: vi.fn(async () => undefined),
+        onCopilot: vi.fn(async () => undefined),
+        onAutopilot: vi.fn(async () => undefined),
+        ...(opts.budgetMs ? { budgetMs: opts.budgetMs } : {}),
+    };
+    return { deps, thread, rows };
+}
+
+beforeEach(() => vi.clearAllMocks());
+
+describe("processSupportAiJob", () => {
+    it("copilot: draft row with model numbers goes to the Copilot handler", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job(), deps);
+        expect(deps.buildContext).toHaveBeenCalledWith("t1", "COPILOT", deps.api, NOW);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+            threadId: "t1", mode: "COPILOT", triggerTopicMessageIds: [101, 102], outcome: "PENDING",
+            category: "printer", urgency: "urgent", sensitive: false, confidence: "high", needsHuman: false,
+            reply: result.reply, hint: result.hint, model: "eu.anthropic.claude-sonnet-4-6",
+            inputTokens: 1200, outputTokens: 90, cacheReadTokens: 1000, latencyMs: 4100,
+        });
+        expect(deps.onCopilot).toHaveBeenCalledWith(rows[0], { ...result, flagged: [] }, expect.objectContaining({ id: "t1" }));
+        expect(deps.onAutopilot).not.toHaveBeenCalled();
+    });
+
+    it("guardrails run on the model result before it is stored or shown", async () => {
+        const { deps, rows } = setup({ draft: async () => ({ result: { ...result, reply: "Напиши Рині" }, usage: { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }, latencyMs: 1 }) });
+        await processSupportAiJob(job(), deps);
+        expect(deps.teamNames).toHaveBeenCalledWith("Олена");
+        expect(rows[0].needsHuman).toBe(true);
+        expect((deps.onCopilot as Any).mock.calls[0][1].flagged).toContain("person_name");
+    });
+
+    it("autopilot day: the result goes to the Autopilot handler", async () => {
+        const { deps, rows } = setup({ settings: autopilotToday });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].mode).toBe("AUTOPILOT");
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], { ...result, flagged: [] }, expect.objectContaining({ id: "t1" }), "drafted");
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+    });
+
+    it("settings unreadable — falls back to the defaults instead of failing", async () => {
+        const { deps } = setup();
+        (deps.loadSettings as Any).mockRejectedValueOnce(new Error("db down"));
+        await processSupportAiJob(job(), deps);
+        expect(deps.onCopilot).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("drops the draft when a support reply landed after the trigger", () => {
+    it("reply during drafting — OUTDATED, nothing shown", async () => {
+        const { deps, rows } = setup({ threadAfter: { lastSupportAt: new Date("2026-12-16T12:00:20Z") } });
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).toHaveBeenCalledTimes(1);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ outcome: "OUTDATED", resolvedAt: NOW, reply: result.reply });
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+        expect(deps.reschedule).not.toHaveBeenCalled();
+    });
+
+    it("reply landed before the job ran — no model call, no row", async () => {
+        const { deps, thread, rows } = setup();
+        thread.lastSupportAt = new Date("2026-12-16T12:00:10Z");
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(rows).toHaveLength(0);
+    });
+
+    it("newer message from her — OUTDATED and a new job for the newer message", async () => {
+        const latest = { topicMessageId: 103, createdAt: new Date("2026-12-16T12:00:25Z") };
+        const { deps, rows } = setup({ latestIncoming: latest });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].outcome).toBe("OUTDATED");
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+        expect(deps.reschedule).toHaveBeenCalledWith("t1", [103], latest.createdAt);
+    });
+});
+
+describe("stale job >2 min goes to hold in autopilot and is dropped in copilot", () => {
+    const stale = { triggeredAt: new Date(NOW.getTime() - STALE_MS - 1_000).toISOString() };
+
+    it("autopilot: hold without the model", async () => {
+        const { deps, rows } = setup({ settings: autopilotToday });
+        await processSupportAiJob(job(stale), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(deps.buildContext).not.toHaveBeenCalled();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ mode: "AUTOPILOT", outcome: "PENDING", model: "none" });
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "stale");
+    });
+
+    it("copilot: dropped, nothing stored or shown", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job(stale), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(rows).toHaveLength(0);
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+        expect(deps.onAutopilot).not.toHaveBeenCalled();
+    });
+
+    it("exactly 2 min is not stale yet", async () => {
+        const { deps } = setup();
+        await processSupportAiJob(job({ triggeredAt: new Date(NOW.getTime() - STALE_MS).toISOString() }), deps);
+        expect(deps.draft).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("voice or video note only", () => {
+    const voice = [{ text: null, mediaKind: "voice" }, { text: null, mediaKind: "video_note" }];
+
+    it("copilot: the info line without the model", async () => {
+        const { deps, rows } = setup({ triggers: voice });
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(rows[0]).toMatchObject({ outcome: "PENDING", model: "none", reply: null, hint: VOICE_HINT, needsHuman: true });
+        expect(VOICE_HINT).toBe("Voice message — listen in the topic");
+        expect(deps.onCopilot).toHaveBeenCalledWith(rows[0], expect.objectContaining({ reply: null, hint: VOICE_HINT, flagged: [] }), expect.objectContaining({ id: "t1" }));
+    });
+
+    it("autopilot: hold without the model", async () => {
+        const { deps, rows } = setup({ triggers: voice, settings: autopilotToday });
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "voice");
+    });
+
+    it("voice with a caption or next to text goes to the model", async () => {
+        const { deps } = setup({ triggers: [{ text: null, mediaKind: "voice" }, { text: "і ще принтер", mediaKind: null }] });
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("model failure", () => {
+    it("copilot: FAILED row, nothing shown", async () => {
+        const { deps, rows } = setup({ draft: async () => { throw new Error("ThrottlingException"); } });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0]).toMatchObject({ outcome: "FAILED", model: "eu.anthropic.claude-sonnet-4-6" });
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+    });
+
+    it("autopilot: FAILED row and the hold handler", async () => {
+        const { deps, rows } = setup({ settings: autopilotToday, draft: async () => { throw new Error("403"); } });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].outcome).toBe("FAILED");
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "failed");
+    });
+
+    it("over the 30 s budget counts as a failure", async () => {
+        const { deps, rows } = setup({ budgetMs: 20, draft: () => new Promise(() => undefined) });
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].outcome).toBe("FAILED");
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+    });
+
+    it("thread lost its person — nothing stored", async () => {
+        const { deps, rows } = setup();
+        (deps.buildContext as Any).mockRejectedValueOnce(new ThreadNotFound("t1"));
+        await processSupportAiJob(job(), deps);
+        expect(rows).toHaveLength(0);
+    });
+
+    it("handler crash marks the row FAILED instead of retrying the model", async () => {
+        const { deps, rows } = setup();
+        (deps.onCopilot as Any).mockRejectedValueOnce(new Error("message thread not found"));
+        await expect(processSupportAiJob(job(), deps)).resolves.toBeUndefined();
+        expect(deps.markDraft).toHaveBeenCalledWith(rows[0].id, "FAILED");
+    });
+});
+
+describe("thread state", () => {
+    it("archived meanwhile — nothing happens", async () => {
+        const { deps, thread, rows } = setup();
+        thread.status = "ARCHIVED";
+        await processSupportAiJob(job(), deps);
+        expect(deps.draft).not.toHaveBeenCalled();
+        expect(rows).toHaveLength(0);
+    });
+});

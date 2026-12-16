@@ -408,3 +408,63 @@ describe("повідомлення з адмінки бота", () => {
         await expect(service.sendFromAdminPanel(api, { adminChatId: ADMIN_CHAT, message: adminMessage, admin: { id: SUPPORT_ACCOUNT, firstName: "Olena" }, userId: "u1" })).resolves.toMatchObject({ topicUrl: "link/77" });
     });
 });
+
+describe("помічник: відповідь людини і правка фотографині", () => {
+    const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+    function withAi() {
+        const ctx = setup();
+        const supportAi = { onStaffQuestion: vi.fn(async () => undefined), onHumanReply: vi.fn(async () => undefined), onStaffEdited: vi.fn(async () => undefined) };
+        (ctx.service as Any).deps.supportAi = supportAi;
+        return { ...ctx, supportAi };
+    }
+
+    it("відповідь у темі — onHumanReply з текстом без кодів", async () => {
+        const { service, api, supportAi } = withAi();
+        await service.relaySupportMessage(api, { message: inTopic(31, { text: "Твій пін 4821" }), sender });
+        await tick();
+        expect(supportAi.onHumanReply).toHaveBeenCalledWith("t1", "Твій пін [пін]");
+    });
+
+    it("альбом підтримки — один виклик з підписом", async () => {
+        const { service, api, supportAi } = withAi();
+        await Promise.all([
+            service.relaySupportMessage(api, { message: inTopic(54, { text: undefined, photo: [{}], media_group_id: "sg2", caption: "Ось так" }), sender }),
+            service.relaySupportMessage(api, { message: inTopic(55, { text: undefined, photo: [{}], media_group_id: "sg2" }), sender }),
+        ]);
+        await tick();
+        expect(supportAi.onHumanReply).toHaveBeenCalledTimes(1);
+        expect(supportAi.onHumanReply).toHaveBeenCalledWith("t1", "Ось так");
+    });
+
+    it("з адмінки бота — теж відповідь людини", async () => {
+        const { service, api, supportAi } = withAi();
+        await service.sendFromAdminPanel(api, { adminChatId: 3, message: { message_id: 70, chat: { id: 3 }, text: "Завтра заміна" } as Any, admin: { id: SUPPORT_ACCOUNT, firstName: "Olena" }, userId: "u1" });
+        await tick();
+        expect(supportAi.onHumanReply).toHaveBeenCalledWith("t1", "Завтра заміна");
+    });
+
+    it("не доставлено — не відповідь", async () => {
+        const { service, api, supportAi } = withAi();
+        await service.relaySupportMessage(api, { message: inTopic(31), sender: { id: 99, firstName: "X" } });
+        await tick();
+        expect(supportAi.onHumanReply).not.toHaveBeenCalled();
+    });
+
+    it("правка фотографині — onStaffEdited; правка підтримки — ні", async () => {
+        const { service, api, repo, supportAi } = withAi();
+        repo.findLinkByPrivateMessage.mockResolvedValue({ threadId: "t1", direction: "IN", topicChatId: BigInt(SUPPORT_CHAT), topicMessageId: 500, privateChatId: BigInt(STAFF_CHAT), privateMessageId: 11 });
+        await service.relayEdit(api, { message_id: 11, chat: { id: STAFF_CHAT }, text: "Нове" } as Any, "staff");
+        repo.findLinkByTopicMessage.mockResolvedValue({ threadId: "t1", direction: "OUT", topicChatId: BigInt(SUPPORT_CHAT), topicMessageId: 31, privateChatId: BigInt(STAFF_CHAT), privateMessageId: 2001, contextText: null });
+        await service.relayEdit(api, { message_id: 31, chat: { id: SUPPORT_CHAT }, text: "Виправила" } as Any, "support");
+        await tick();
+        expect(supportAi.onStaffEdited).toHaveBeenCalledTimes(1);
+        expect(supportAi.onStaffEdited).toHaveBeenCalledWith("t1");
+    });
+
+    it("збій помічника не ламає доставку відповіді", async () => {
+        const { service, api, supportAi } = withAi();
+        supportAi.onHumanReply.mockRejectedValue(new Error("redis down"));
+        await expect(service.relaySupportMessage(api, { message: inTopic(31), sender })).resolves.toBe("delivered");
+        await tick();
+    });
+});

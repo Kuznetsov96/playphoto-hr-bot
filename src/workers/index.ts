@@ -9,6 +9,10 @@ import process from 'process';
 import { sendDailyIncomeReport } from '../services/finance-report.js';
 import { logBusinessEvent } from '../core/log-events.js';
 import { installBlocklistOutgoingGuard } from "../services/telegram-blocklist-outgoing.js";
+import { SUPPORT_AI } from "../config.js";
+
+/** Bedrock дає 10 запитів/хв на модель: черга тримає 8, із запасом. */
+export const SUPPORT_AI_LIMITER = { max: 8, duration: 60_000 } as const;
 
 const connection = redis;
 
@@ -88,6 +92,16 @@ export const startWorkers = () => {
     }, { connection });
 
     const workers = [defaultWorker, broadcastWorker, reportsWorker];
+
+    // Помічник підтримки: без прапорця черга не обробляється зовсім.
+    if (SUPPORT_AI.enabled) {
+        const supportAiBot = new Bot(process.env.BOT_TOKEN!);
+        installBlocklistOutgoingGuard(supportAiBot.api);
+        workers.push(new Worker(QUEUES.SUPPORT_AI, async job => {
+            const { processSupportAiJob, defaultWorkerDeps } = await import('../services/support-ai/worker.js');
+            await processSupportAiJob(job.data, defaultWorkerDeps(supportAiBot.api));
+        }, { connection, limiter: SUPPORT_AI_LIMITER }));
+    }
 
     workers.forEach(worker => {
         worker.on('completed', job => {
