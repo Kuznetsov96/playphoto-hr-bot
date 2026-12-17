@@ -8,7 +8,11 @@ vi.mock("../../constants/staff-texts.js", () => ({
     },
 }));
 
+vi.mock("../../core/queue.js", () => ({ supportAiQueue: {} }));
+vi.mock("../../db/core.js", () => ({ default: {} }));
+
 const { SupportRelayService } = await import("../support-relay-service.js");
+const { onStaffQuestion } = await import("../support-ai/scheduler.js");
 const { AlbumBuffer } = await import("../../utils/album-buffer.js");
 
 const HOUR = 3_600_000;
@@ -396,5 +400,45 @@ describe("6 год підтвердження і автопілот помічн
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe("«не допомогло» після автовідповіді в день Copilot (G1, шлях підтвердження)", () => {
+    // Субота 23:00 Київ — автовідповідь; неділя 00:10 Київ — вона пише знову; неділя — Copilot.
+    const AUTO_SENT_SAT = new Date("2026-12-19T21:00:00Z");
+    const SUN_0010 = new Date("2026-12-19T22:10:00Z");
+
+    const runWithScheduler = async (lastStaffAt: Date | null) => {
+        const add = vi.fn(async () => undefined);
+        const schedulerDeps: Any = {
+            enabled: () => true,
+            now: () => SUN_0010,
+            queue: { add, getDeduplicationJobId: async () => null, getJob: async () => undefined, remove: async () => 1 },
+            threads: { findById: async (id: string) => ({ id, userId: "u1", status: "WAITING", lastSupportAt: null }), isPersonActive: async () => true },
+            drafts: {
+                countSince: async () => 1, listOpen: async () => [], resolve: async () => true,
+                listHeldUnanswered: async () => [], recordHeldReply: async () => true,
+                hasAutoReplySince: async (_t: string, since: Date) => AUTO_SENT_SAT >= since,
+            },
+            mode: async () => "COPILOT",
+            collapse: async () => undefined,
+        };
+        const { service, api, setNow } = setup({ lastStaffAt, queued: async () => null });
+        setNow(SUN_0010);
+        (service as Any).deps.supportAi.onStaffQuestion = (threadId: string, ids: number[], at: Date) => onStaffQuestion(threadId, ids, at, schedulerDeps);
+        await service.relayStaffMessage(api, { userId: "u1", chatId: STAFF_CHAT, message: text(21, "Не допомогло"), contexts: [] });
+        return { api, add };
+    };
+
+    it("її повідомлення <6 год тому: job Autopilot з followUp (кінець — термінове утримання й черговий), не тиша", async () => {
+        const { api, add } = await runWithScheduler(new Date("2026-12-19T20:50:00Z"));
+        expect(add).toHaveBeenCalledWith("support-ai-draft", expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
+        expect(api.sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "ACK");
+    });
+
+    it("тиха тема (6 год+): 6-годинне підтвердження не йде, його замінює термінове утримання", async () => {
+        const { api, add } = await runWithScheduler(null);
+        expect(add).toHaveBeenCalledWith("support-ai-draft", expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
+        expect(api.sendMessage).not.toHaveBeenCalledWith(STAFF_CHAT, "ACK");
     });
 });

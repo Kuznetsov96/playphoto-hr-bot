@@ -100,3 +100,18 @@ export function resolveMode(now: Date, s: SupportAiSettings): "COPILOT" | "AUTOP
   }
   return s.autopilotWeekdays.includes(kyivWeekday(now)) ? "AUTOPILOT" : "COPILOT";
 }
+
+/**
+ * Найближчий день людей (0=Sun…6=Sat, Київ), коли зараз автопілот: перший наступний день не з
+ * `autopilotWeekdays` (ручне перемикання діє лише сьогодні). null — зараз уже день людей
+ * (пізня job з учорашнього автопілота) або автопілот щодня: конкретний день обіцяти не можна.
+ */
+export function nextHumanWeekday(now: Date, s: SupportAiSettings): number | null {
+  if (resolveMode(now, s) === "COPILOT") return null;
+  const today = kyivWeekday(now);
+  for (let ahead = 1; ahead <= 7; ahead++) {
+    const day = (today + ahead) % 7;
+    if (!s.autopilotWeekdays.includes(day)) return day;
+  }
+  return null;
+}

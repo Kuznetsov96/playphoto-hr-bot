@@ -63,8 +63,11 @@ export type WorkerDeps = {
     reschedule(threadId: string, topicMessageIds: number[], at: Date): Promise<void>;
     /** Task 7: чернетка чи підказка в темі; ставить SHOWN. */
     onCopilot(row: SupportAiDraft, result: GuardedDraft, thread: SupportThread): Promise<void>;
-    /** Task 8: автовідповідь чи утримання; ставить AUTO_SENT / HELD. `result` null — без моделі. */
-    onAutopilot(row: SupportAiDraft, result: GuardedDraft | null, thread: SupportThread, reason: AutopilotReason): Promise<void>;
+    /**
+     * Task 8: автовідповідь чи утримання; ставить AUTO_SENT / HELD. `result` null — без моделі.
+     * `opts.followUp` — job «не допомогло» (scheduler): лише термінове утримання й черговий.
+     */
+    onAutopilot(row: SupportAiDraft, result: GuardedDraft | null, thread: SupportThread, reason: AutopilotReason, opts?: { followUp: true }): Promise<void>;
     /** Task 9: масова подія (світло / тривога); не кидає. Відсутній — подія не рахується. */
     noteMassEvent?(type: "power_outage" | "air_alert", threadId: string, city: string, now: Date): Promise<void>;
     budgetMs?: number;
@@ -96,9 +99,9 @@ export function defaultWorkerDeps(api: Api): WorkerDeps {
         },
         noteMassEvent: async (type, threadId, city, now) => noteMassEvent(type, threadId, city, now, await defaultMassEventDeps(api)),
         onCopilot: (row, result, thread) => showCopilotDraft(row, result, thread, defaultCopilotDeps(api, (id, next) => claimPending(id, next))),
-        async onAutopilot(row, result, thread, reason) {
-            const outcome = await applyAutopilot(api, thread, result, row, new Date(), reason, defaultAutopilotDeps(api, (id, next) => claimPending(id, next)));
-            logger.info({ draftId: row.id, threadId: row.threadId, reason, outcome }, "Support AI autopilot done");
+        async onAutopilot(row, result, thread, reason, opts) {
+            const outcome = await applyAutopilot(api, thread, result, row, new Date(), reason, defaultAutopilotDeps(api, (id, next) => claimPending(id, next)), opts);
+            logger.info({ draftId: row.id, threadId: row.threadId, reason, outcome, followUp: opts?.followUp ?? false }, "Support AI autopilot done");
         },
     };
 }
@@ -183,6 +186,9 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
     }
 
     const base = { threadId, mode, triggerTopicMessageIds: topicMessageIds };
+    // «Не допомогло» (scheduler): прапорець іде в Autopilot на кожному шляху — модель, застаріла, голосове, збій.
+    const autopilot = (row: SupportAiDraft, result: GuardedDraft | null, t: SupportThread, reason: AutopilotReason) =>
+        job.followUp ? deps.onAutopilot(row, result, t, reason, { followUp: true }) : deps.onAutopilot(row, result, t, reason);
 
     const age = now.getTime() - triggeredAt.getTime();
     if (age > MAX_HOLD_AGE_MS || (age > MAX_AGE_MS && mode === "COPILOT")) {
@@ -198,7 +204,7 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
             return;
         }
         const row = await deps.createDraft({ ...base, outcome: "PENDING", model: NO_MODEL });
-        await handOver(deps, row, () => deps.onAutopilot(row, null, thread, "stale"));
+        await handOver(deps, row, () => autopilot(row, null, thread, "stale"));
         return;
     }
 
@@ -210,7 +216,7 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
         });
         await handOver(deps, row, () => mode === "COPILOT"
             ? deps.onCopilot(row, VOICE_DRAFT, thread)
-            : deps.onAutopilot(row, null, thread, "voice"));
+            : autopilot(row, null, thread, "voice"));
         return;
     }
 
@@ -229,7 +235,7 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
         }
         logger.warn({ err: error, threadId, mode }, "Support AI draft failed");
         const row = await deps.createDraft({ ...base, outcome: "FAILED", model: deps.model, resolvedAt: deps.now() });
-        if (mode === "AUTOPILOT") await handOver(deps, row, () => deps.onAutopilot(row, null, thread, "failed"));
+        if (mode === "AUTOPILOT") await handOver(deps, row, () => autopilot(row, null, thread, "failed"));
         return;
     }
 
@@ -274,7 +280,7 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
 
     await handOver(deps, row, () => mode === "COPILOT"
         ? deps.onCopilot(row, result, fresh)
-        : deps.onAutopilot(row, result, fresh, "drafted"));
+        : autopilot(row, result, fresh, "drafted"));
 }
 
 /** Збій показу не повторює job: повтор знову викликав би модель і дав би другу чернетку. */

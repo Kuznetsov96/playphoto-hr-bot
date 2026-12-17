@@ -28,7 +28,29 @@ export type SupportAiMode = "COPILOT" | "AUTOPILOT";
  * півночі, лишається Autopilot (утримання чи автовідповідь, бо 6-годинне підтвердження
  * їй не надсилалось). Без `mode` (job, поставлена до цієї версії) — режим на час виконання.
  */
-export type SupportAiJobData = { threadId: string; triggeredAt: string; topicMessageIds: number[]; mode?: SupportAiMode };
+export type SupportAiJobData = {
+    threadId: string;
+    triggeredAt: string;
+    topicMessageIds: number[];
+    mode?: SupportAiMode;
+    /**
+     * Питання після автовідповіді (12 год, людина після неї не відповідала): «не допомогло».
+     * Job — Autopilot у будь-який день, кінець — термінове утримання й черговий, автовідповіді немає.
+     */
+    followUp?: true;
+};
+
+/** Автовідповідь у темі за ці 12 год (і без відповіді людини після неї) — наступне питання вже «не допомогло». */
+export const FOLLOW_UP_WINDOW_MS = 12 * HOUR_MS;
+
+/**
+ * Звідки шукати автовідповідь для «не допомогло»: 12 год тому або остання відповідь людини,
+ * що пізніше. Відповідь людини після автовідповіді — розмову вже веде людина (G3).
+ */
+export function followUpSince(at: Date, lastSupportAt: Date | null): Date {
+    const windowStart = new Date(at.getTime() - FOLLOW_UP_WINDOW_MS);
+    return lastSupportAt && lastSupportAt > windowStart ? lastSupportAt : windowStart;
+}
 
 /** Згорнута чернетка: що зробити з її повідомленням у темі. */
 export type CollapsedDraft = { id: string; threadId: string; topicMessageId: number | null };
@@ -61,6 +83,8 @@ export type SchedulerDeps = {
         listHeldUnanswered(threadId: string, since: Date): Promise<HeldDraft[]>;
         /** HELD лишається HELD, записується перша відповідь людини; false — вже записано чи закрито. */
         recordHeldReply(id: string, humanReplyText: string): Promise<boolean>;
+        /** У темі є AUTO_SENT, створена не раніше `since`. */
+        hasAutoReplySince(threadId: string, since: Date): Promise<boolean>;
     };
     /** Режим на момент повідомлення (налаштування «Support AI»). */
     mode(at: Date): Promise<SupportAiMode>;
@@ -116,6 +140,8 @@ const defaultDeps: SchedulerDeps = {
             const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "HELD", humanReplyText: null }, data: { humanReplyText } });
             return count > 0;
         },
+        hasAutoReplySince: async (threadId, since) =>
+            (await prisma.supportAiDraft.count({ where: { threadId, outcome: "AUTO_SENT", createdAt: { gte: since } } })) > 0,
     },
     mode: async at => resolveMode(at, await loadSettings()),
     // Номер повідомлення перечитується після закриття (copilot.collapseStoredDraft):
@@ -181,6 +207,20 @@ async function modeAt(deps: SchedulerDeps, threadId: string, at: Date): Promise<
 }
 
 /**
+ * «Не допомогло» після автовідповіді. Збій перевірки — ні: режим за днем тижня (Copilot лишає
+ * 6-годинне підтвердження, черговий не смикається помилково; у день автопілота autopilot.ts
+ * перевіряє ще раз і при збої обирає утримання).
+ */
+async function isFollowUp(deps: SchedulerDeps, threadId: string, at: Date, lastSupportAt: Date | null): Promise<boolean> {
+    try {
+        return await deps.drafts.hasAutoReplySince(threadId, followUpSince(at, lastSupportAt));
+    } catch (error) {
+        logger.warn({ err: error, threadId }, "Support AI could not check for a recent auto-reply; mode by weekday");
+        return false;
+    }
+}
+
+/**
  * Питання фотографині (не «дякую»): показана чернетка застаріла, job ставиться чи переставляється.
  * Повертає режим поставленої job, null — нічого не поставлено (прапорець, архів, неактивна,
  * ліміт за годину). Лише "AUTOPILOT" знімає 6-годинне підтвердження; помилка черги — кидається.
@@ -223,9 +263,13 @@ export async function onStaffQuestion(
         });
     }
 
+    // Після автовідповіді — «не допомогло» в будь-який день: Autopilot-job (без 6-годинного
+    // підтвердження, без тихого шляху), кінець — термінове утримання й черговий.
+    const followUp = previous?.data.followUp === true || (await isFollowUp(deps, threadId, at, thread.lastSupportAt));
     // Серія, що почалась у день автопілота, ним і лишається: підтвердження їй уже не надіслано.
-    const mode = previous?.data.mode === "AUTOPILOT" ? "AUTOPILOT" : await modeAt(deps, threadId, at);
-    await deps.queue.add(SUPPORT_AI_JOB, { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids, mode }, supportAiJobOptions(threadId));
+    const mode = followUp || previous?.data.mode === "AUTOPILOT" ? "AUTOPILOT" : await modeAt(deps, threadId, at);
+    const data: SupportAiJobData = { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids, mode, ...(followUp ? { followUp: true as const } : {}) };
+    await deps.queue.add(SUPPORT_AI_JOB, data, supportAiJobOptions(threadId));
     return mode;
 }
 

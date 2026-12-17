@@ -24,6 +24,9 @@ const DRAFT_ID = "cmj8x2k4h0000abcdefghijkl";
 const FOOTER = "🤖 Автовідповідь. Якщо не допомогло — напиши, передамо черговому.";
 const HOLD_URGENT = "Передали черговому, відповімо якнайшвидше 💛";
 const HOLD_NORMAL = "Передали в підтримку. Відповімо в неділю зранку 💛";
+const HOLD_SOON = "Передали в підтримку. Відповімо найближчим часом 💛";
+/** Як у проді після ввімкнення: автопілот у пт і сб. */
+const FRI_SAT = { ...DEFAULT_SETTINGS, autopilotWeekdays: [5, 6], onCallTelegramId: ON_CALL };
 
 function result(over: Any = {}): Any {
     return {
@@ -42,7 +45,7 @@ function result(over: Any = {}): Any {
 
 const draft = { id: DRAFT_ID, threadId: "t1", triggerTopicMessageIds: [501, 503] };
 
-function setup(opts: { thread?: Any; claim?: boolean; recentAutoReply?: boolean } = {}) {
+function setup(opts: { thread?: Any; claim?: boolean; recentAutoReply?: boolean; autoSentAt?: Date; settings?: Any } = {}) {
     const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, status: "WAITING", escalatedToTelegramId: null, lastSupportAt: new Date("2026-12-17T15:00:00Z"), ...opts.thread };
     let messageId = 7000;
     const api: Any = { sendMessage: vi.fn(async () => ({ message_id: ++messageId })) };
@@ -50,7 +53,7 @@ function setup(opts: { thread?: Any; claim?: boolean; recentAutoReply?: boolean 
     const claims: string[] = [];
     const links: Any[] = [];
     const deps: AutopilotDeps = {
-        loadSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, onCallTelegramId: ON_CALL })),
+        loadSettings: vi.fn(async () => opts.settings ?? FRI_SAT),
         claimPending: vi.fn(async (_id: string, next: string) => {
             claims.push(next);
             return opts.claim ?? true;
@@ -73,7 +76,8 @@ function setup(opts: { thread?: Any; claim?: boolean; recentAutoReply?: boolean 
             holds.delete(id);
             if (urgent) holds.delete(`u:${id}`);
         }),
-        hasRecentAutoReply: vi.fn(async () => opts.recentAutoReply ?? false),
+        // Як справжній запит: AUTO_SENT не раніше `since`.
+        hasRecentAutoReply: vi.fn(async (_id: string, since: Date) => opts.recentAutoReply ?? Boolean(opts.autoSentAt && opts.autoSentAt >= since)),
         attachMessage: vi.fn(async () => true),
         markSendFailed: vi.fn(async () => undefined),
         page: vi.fn(async () => undefined),
@@ -321,6 +325,98 @@ describe("follow-up after an auto-reply («Якщо не допомогло — 
         (deps.hasRecentAutoReply as Any).mockRejectedValueOnce(new Error("db down"));
         expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("HELD");
         expect(deps.page).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("follow-up flagged at enqueue (G1): a Copilot day after an autopilot day", () => {
+    // Субота 23:00 Київ — автовідповідь; неділя 00:10 Київ — «не допомогло».
+    const AUTO_SENT_SAT = new Date("2026-12-19T21:00:00Z");
+    const SUN_0010 = new Date("2026-12-19T22:10:00Z");
+
+    it("Sat AUTO_SENT → Sun 00:10 follow-up: urgent hold sent and the on-call paged, never an auto-reply", async () => {
+        const { api, thread, deps, claims } = setup({ autoSentAt: AUTO_SENT_SAT });
+        const outcome = await applyAutopilot(api, thread, result(), draft, SUN_0010, "drafted", deps, { followUp: true });
+        expect(outcome).toBe("HELD");
+        expect(claims).toEqual(["HELD"]);
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+        // Чернетку команда бачить: картка утримання з Copy, без Send.
+        expect(toTopic(api)[0][1]).toContain("🤖 Draft · printer");
+        expect(toTopic(api)[0][1]).toContain("⏸ Hold sent: urgent");
+        expect(deps.page).toHaveBeenCalledTimes(1);
+    });
+
+    it("flag wins even if the auto-reply is no longer found (window ran out while the job waited)", async () => {
+        const { api, thread, deps, claims } = setup({ recentAutoReply: false });
+        expect(await applyAutopilot(api, thread, result(), draft, SUN_0010, "drafted", deps, { followUp: true })).toBe("HELD");
+        expect(claims).toEqual(["HELD"]);
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+        expect(deps.page).toHaveBeenCalledTimes(1);
+    });
+
+    it("stale, voice and failed follow-up jobs also end in the urgent hold and page", async () => {
+        for (const reason of ["stale", "voice", "failed"] as const) {
+            const { api, thread, deps } = setup({ recentAutoReply: false });
+            await applyAutopilot(api, thread, null, draft, SUN_0010, reason, deps, { followUp: true });
+            expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+            expect(deps.page).toHaveBeenCalledTimes(1);
+        }
+    });
+});
+
+describe("follow-up only while no human answered after the auto-reply (G3)", () => {
+    const AUTO_SENT = new Date(NOW.getTime() - 3 * 3_600_000);
+
+    it("no human reply after the AUTO_SENT — follow-up: urgent hold + page", async () => {
+        const { api, thread, deps } = setup({ autoSentAt: AUTO_SENT, thread: { lastSupportAt: new Date(NOW.getTime() - 5 * 3_600_000) } });
+        expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("HELD");
+        expect(toPhotographer(api).map((c: Any[]) => c[1])).toEqual([HOLD_URGENT]);
+        expect(deps.page).toHaveBeenCalledTimes(1);
+    });
+
+    it("a human answered after the AUTO_SENT — the new message is treated normally (auto-reply allowed)", async () => {
+        const answered = new Date(NOW.getTime() - 2 * 3_600_000);
+        const { api, thread, deps } = setup({ autoSentAt: AUTO_SENT, thread: { lastSupportAt: answered } });
+        expect(await applyAutopilot(api, thread, result(), draft, NOW, "drafted", deps)).toBe("AUTO_SENT");
+        expect(deps.hasRecentAutoReply).toHaveBeenCalledWith("t1", answered);
+        expect(deps.page).not.toHaveBeenCalled();
+    });
+});
+
+describe("normal hold names the next human day (G4)", () => {
+    const holdText = async (now: Date, settings: Any) => {
+        const { api, thread, deps } = setup({ settings: { ...settings, onCallTelegramId: ON_CALL } });
+        await applyAutopilot(api, thread, result({ category: "money_salary" }), draft, now, "drafted", deps);
+        return toPhotographer(api).map((c: Any[]) => c[1]);
+    };
+
+    it("Fri+Sat config: Friday and Saturday — «в неділю зранку»", async () => {
+        expect(await holdText(new Date("2026-12-18T10:00:00Z"), FRI_SAT)).toEqual([HOLD_NORMAL]);
+        expect(await holdText(new Date("2026-12-19T21:30:00Z"), FRI_SAT)).toEqual([HOLD_NORMAL]);
+    });
+
+    it("Fri+Sat config: late job held on Sunday evening — «найближчим часом», not «в неділю зранку»", async () => {
+        expect(await holdText(new Date("2026-12-20T17:00:00Z"), FRI_SAT)).toEqual([HOLD_SOON]);
+    });
+
+    it("Fri-only config on Friday — «в суботу зранку»", async () => {
+        expect(await holdText(new Date("2026-12-18T10:00:00Z"), { ...DEFAULT_SETTINGS, autopilotWeekdays: [5] })).toEqual(["Передали в підтримку. Відповімо в суботу зранку 💛"]);
+    });
+
+    it("autopilot switched on for a Wednesday — «в четвер зранку»; every day autopilot — «найближчим часом»", async () => {
+        expect(await holdText(new Date("2026-12-23T10:00:00Z"), { ...FRI_SAT, autopilotToday: { day: "2026-12-23", on: true } }))
+            .toEqual(["Передали в підтримку. Відповімо в четвер зранку 💛"]);
+        expect(await holdText(new Date("2026-12-18T10:00:00Z"), { ...DEFAULT_SETTINGS, autopilotWeekdays: [0, 1, 2, 3, 4, 5, 6] })).toEqual([HOLD_SOON]);
+    });
+
+    it("weekday names in the accusative", async () => {
+        const days = ["понеділок", "вівторок", "середу", "четвер", "п’ятницю", "суботу", "неділю"];
+        // Автопілот — усі дні, крім одного: утримання в будь-який інший день називає саме його.
+        for (const [index, weekday] of [1, 2, 3, 4, 5, 6, 0].entries()) {
+            const others = [0, 1, 2, 3, 4, 5, 6].filter(d => d !== weekday);
+            // Четвер 24.12 — автопілотний для всіх, крім weekday=4; тоді беремо п'ятницю 25.12.
+            const now = weekday === 4 ? new Date("2026-12-25T10:00:00Z") : new Date("2026-12-24T10:00:00Z");
+            expect(await holdText(now, { ...DEFAULT_SETTINGS, autopilotWeekdays: others })).toEqual([`Передали в підтримку. Відповімо в ${days[index]} зранку 💛`]);
+        }
     });
 });
 

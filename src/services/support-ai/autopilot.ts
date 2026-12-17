@@ -9,8 +9,8 @@ import type { EscalationPerson } from "../support-escalation-service.js";
 import { defaultCopilotDeps, DISMISS_CALLBACK, postDraft, renderDraft, showCopilotDraft, VOICE_HINT, type CopilotDeps, type DraftView, type RenderedDraft } from "./copilot.js";
 import type { DraftResult } from "./drafter.js";
 import { redactForAi } from "./redact.js";
-import { claimPending } from "./scheduler.js";
-import { loadSettings, type SupportAiSettings } from "./settings.js";
+import { claimPending, FOLLOW_UP_WINDOW_MS, followUpSince } from "./scheduler.js";
+import { loadSettings, nextHumanWeekday, type SupportAiSettings } from "./settings.js";
 
 /**
  * Autopilot (spec 2026-12-16 «Autopilot: правила», уточнення 3–5): у дні вихідних
@@ -24,11 +24,21 @@ export const HUMAN_ACTIVE_MS = 30 * 60_000;
 /** Утримання фотографині — не частіше разу на 2 год на тему. */
 export const HOLD_COOLDOWN_MS = 7_200_000;
 /**
- * Автовідповідь у темі за ці 12 год: наступне питання — вже «не допомогло». Друга
- * автовідповідь не йде, а черговий отримує сповіщення, як обіцяє підпис
- * «Якщо не допомогло — напиши, передамо черговому».
+ * Автовідповідь у темі за 12 год, після якої людина не відповідала: наступне питання — вже
+ * «не допомогло». Друга автовідповідь не йде, а черговий отримує сповіщення, як обіцяє підпис
+ * «Якщо не допомогло — напиши, передамо черговому». Вікно — scheduler.ts (там же ставиться
+ * `followUp` у job, щоб і в день Copilot це питання дійшло сюди).
  */
-export const FOLLOW_UP_WINDOW_MS = 12 * 3_600_000;
+export { FOLLOW_UP_WINDOW_MS };
+
+/** Дні тижня в знахідному відмінку для «Відповімо в … зранку» (0=Sun…6=Sat). */
+export const WEEKDAY_ACCUSATIVE = ["неділю", "понеділок", "вівторок", "середу", "четвер", "п’ятницю", "суботу"] as const;
+
+/** Звичайне утримання: день людей, якщо він ще попереду; інакше — без дня. */
+export function normalHoldText(now: Date, settings: SupportAiSettings): string {
+    const day = nextHumanWeekday(now, settings);
+    return day === null ? STAFF_TEXTS["support-ai-hold-normal-soon"] : STAFF_TEXTS["support-ai-hold-normal"]({ day: WEEKDAY_ACCUSATIVE[day]! });
+}
 
 export type AutopilotResult = DraftResult & { flagged: string[] };
 export type AutopilotReason = "drafted" | "stale" | "voice" | "failed";
@@ -56,7 +66,7 @@ export type AutopilotDeps = {
     acquireHold(threadId: string, urgent: boolean): Promise<boolean>;
     /** Утримання не дійшло: термінове звільняє і свій, і звичайний ключ, який поставило. */
     releaseHold(threadId: string, urgent: boolean): Promise<void>;
-    /** У темі є AUTO_SENT, створена після `since`. */
+    /** У темі є AUTO_SENT, створена не раніше `since`. */
     hasRecentAutoReply(threadId: string, since: Date): Promise<boolean>;
     /** Номер повідомлення в темі для рядка; false — рядок уже не в `outcome`. */
     attachMessage(id: string, outcome: "AUTO_SENT" | "HELD", topicMessageId: number): Promise<boolean>;
@@ -186,12 +196,17 @@ async function sendToPhotographer(api: Api, deps: AutopilotDeps, thread: Thread,
     return { staffChatId, messageId: sent.message_id };
 }
 
-/** Чи була автовідповідь у темі за 12 год; збій перевірки — як була: краще сповіщення, ніж друга автовідповідь. */
-async function isFollowUp(deps: AutopilotDeps, threadId: string, now: Date): Promise<boolean> {
+/**
+ * Чи була автовідповідь у темі за 12 год без відповіді людини після неї; збій перевірки — як
+ * була: краще сповіщення, ніж друга автовідповідь. `flagged` — scheduler уже визначив
+ * «не допомогло» при постановці job: так і лишається, навіть якщо вікно минуло, поки job чекала.
+ */
+async function isFollowUp(deps: AutopilotDeps, thread: Thread, now: Date, flagged: boolean): Promise<boolean> {
+    if (flagged) return true;
     try {
-        return await deps.hasRecentAutoReply(threadId, new Date(now.getTime() - FOLLOW_UP_WINDOW_MS));
+        return await deps.hasRecentAutoReply(thread.id, followUpSince(now, thread.lastSupportAt));
     } catch (error) {
-        logger.warn({ err: error, threadId }, "Support AI could not check for a recent auto-reply; treating as a follow-up");
+        logger.warn({ err: error, threadId: thread.id }, "Support AI could not check for a recent auto-reply; treating as a follow-up");
         return true;
     }
 }
@@ -255,9 +270,9 @@ async function autoSend(api: Api, deps: AutopilotDeps, thread: Thread, draft: Dr
     return "AUTO_SENT";
 }
 
-async function sendHold(api: Api, deps: AutopilotDeps, thread: Thread, draft: DraftRow, urgent: boolean): Promise<boolean> {
+async function sendHold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, thread: Thread, draft: DraftRow, urgent: boolean, now: Date): Promise<boolean> {
     if (!(await deps.acquireHold(thread.id, urgent))) return false;
-    const text = STAFF_TEXTS[urgent ? "support-ai-hold-urgent" : "support-ai-hold-normal"];
+    const text = urgent ? STAFF_TEXTS["support-ai-hold-urgent"] : normalHoldText(now, settings);
     let delivered: { staffChatId: number; messageId: number } | null;
     try {
         delivered = await sendToPhotographer(api, deps, thread, draft, text);
@@ -278,8 +293,8 @@ async function sendHold(api: Api, deps: AutopilotDeps, thread: Thread, draft: Dr
     return true;
 }
 
-async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, thread: Thread, draft: DraftRow, view: DraftView | null, opts: { urgent: boolean; page: boolean }): Promise<void> {
-    const sent = await sendHold(api, deps, thread, draft, opts.urgent);
+async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, thread: Thread, draft: DraftRow, view: DraftView | null, opts: { urgent: boolean; page: boolean; now: Date }): Promise<void> {
+    const sent = await sendHold(api, deps, settings, thread, draft, opts.urgent, opts.now);
     // Слід утримання в темі: команда бачить, що фотографиня вже отримала відповідь бота.
     const note = sent ? ADMIN_TEXTS["support-ai-hold-sent"]({ urgency: opts.urgent ? "urgent" : "normal" }) : null;
 
@@ -309,6 +324,8 @@ async function hold(api: Api, deps: AutopilotDeps, settings: SupportAiSettings, 
  * автовідповідь; інакше утримання. Перед будь-яким надсиланням —
  * `claimPending`: false означає, що відповіла людина чи прийшло нове, — нічого не шлемо.
  * `r` null — без моделі: застаріла job, голосове чи збій (рядок уже FAILED).
+ * `opts.followUp` — job поставлена як «не допомогло» (scheduler): лише термінове утримання й
+ * черговий, також у день Copilot; модельна чернетка — карткою утримання в темі (Copy, без Send).
  */
 export async function applyAutopilot(
     api: Api,
@@ -318,7 +335,9 @@ export async function applyAutopilot(
     now: Date,
     reason: AutopilotReason,
     deps: AutopilotDeps = defaultAutopilotDeps(api),
+    opts: { followUp?: boolean } = {},
 ): Promise<AutopilotOutcome> {
+    const flagged = opts.followUp === true;
     const settings = await deps.loadSettings();
     const fresh = (await deps.findThread(thread.id)) ?? thread;
     const humanActive = Boolean(fresh.lastSupportAt && now.getTime() - fresh.lastSupportAt.getTime() < HUMAN_ACTIVE_MS);
@@ -326,8 +345,8 @@ export async function applyAutopilot(
     if (reason === "failed") {
         // Рядок уже FAILED (worker): claim не потрібен; людина в розмові — тиша.
         if (humanActive) return "COPILOT";
-        const followUp = await isFollowUp(deps, fresh.id, now);
-        await hold(api, deps, settings, fresh, draft, null, { urgent: followUp, page: followUp });
+        const followUp = await isFollowUp(deps, fresh, now, flagged);
+        await hold(api, deps, settings, fresh, draft, null, { urgent: followUp, page: followUp, now });
         return "FAILED";
     }
 
@@ -343,10 +362,10 @@ export async function applyAutopilot(
     }
 
     const view = r ?? (reason === "voice" ? VOICE_VIEW : null);
-    if (await isFollowUp(deps, fresh.id, now)) {
+    if (await isFollowUp(deps, fresh, now, flagged)) {
         // Після автовідповіді вона пише знову — значить, не допомогло: до чергового.
         if (!(await deps.claimPending(draft.id, "HELD"))) return "CLOSED";
-        await hold(api, deps, settings, fresh, draft, view, { urgent: true, page: true });
+        await hold(api, deps, settings, fresh, draft, view, { urgent: true, page: true, now });
         return "HELD";
     }
 
@@ -357,7 +376,7 @@ export async function applyAutopilot(
 
     if (!(await deps.claimPending(draft.id, "HELD"))) return "CLOSED";
     const urgent = r?.urgency === "urgent";
-    await hold(api, deps, settings, fresh, draft, view, { urgent, page: urgent || Boolean(r?.sensitive) || reason === "voice" });
+    await hold(api, deps, settings, fresh, draft, view, { urgent, page: urgent || Boolean(r?.sensitive) || reason === "voice", now });
     return "HELD";
 }
 

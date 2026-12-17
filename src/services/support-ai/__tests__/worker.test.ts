@@ -18,7 +18,7 @@ type Any = any;
 
 const NOW = new Date("2026-12-16T12:00:30Z"); // середа: за розкладом — Copilot
 const TRIGGERED = new Date("2026-12-16T12:00:05Z");
-const job = (over: Partial<{ triggeredAt: string; topicMessageIds: number[]; mode: "COPILOT" | "AUTOPILOT" }> = {}) => ({
+const job = (over: Partial<{ triggeredAt: string; topicMessageIds: number[]; mode: "COPILOT" | "AUTOPILOT"; followUp: true }> = {}) => ({
     threadId: "t1",
     triggeredAt: TRIGGERED.toISOString(),
     topicMessageIds: [101, 102],
@@ -266,6 +266,30 @@ describe("mode fixed when the job was queued", () => {
         const { deps, rows } = setup();
         await processSupportAiJob(job({ mode: "AUTOPILOT", triggeredAt: new Date(NOW.getTime() - STALE_MS - 1_000).toISOString() }), deps);
         expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], null, expect.objectContaining({ id: "t1" }), "stale");
+    });
+});
+
+describe("follow-up job (G1: «не допомогло» after an auto-reply, queued on a Copilot day)", () => {
+    it("drafted: Autopilot handler with the follow-up flag (urgent hold + page there), never Copilot", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job({ mode: "AUTOPILOT", followUp: true }), deps);
+        expect(rows[0].mode).toBe("AUTOPILOT");
+        expect(deps.onAutopilot).toHaveBeenCalledWith(rows[0], { ...result, flagged: [] }, expect.objectContaining({ id: "t1" }), "drafted", { followUp: true });
+        expect(deps.onCopilot).not.toHaveBeenCalled();
+    });
+
+    it("stale, voice and failed follow-up jobs keep the flag (no silent path)", async () => {
+        const stale = setup();
+        await processSupportAiJob(job({ mode: "AUTOPILOT", followUp: true, triggeredAt: new Date(NOW.getTime() - STALE_MS - 1_000).toISOString() }), stale.deps);
+        expect(stale.deps.onAutopilot).toHaveBeenCalledWith(stale.rows[0], null, expect.anything(), "stale", { followUp: true });
+
+        const voice = setup({ triggers: [{ text: null, mediaKind: "voice" }] });
+        await processSupportAiJob(job({ mode: "AUTOPILOT", followUp: true }), voice.deps);
+        expect(voice.deps.onAutopilot).toHaveBeenCalledWith(voice.rows[0], null, expect.anything(), "voice", { followUp: true });
+
+        const failed = setup({ draft: async () => { throw new Error("bedrock down"); } });
+        await processSupportAiJob(job({ mode: "AUTOPILOT", followUp: true }), failed.deps);
+        expect(failed.deps.onAutopilot).toHaveBeenCalledWith(failed.rows[0], null, expect.anything(), "failed", { followUp: true });
     });
 });
 
