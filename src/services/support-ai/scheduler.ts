@@ -239,11 +239,14 @@ export async function onStaffQuestion(
     await closeOpenDrafts(deps, threadId, "OUTDATED");
     if (!(await deps.threads.isPersonActive(thread.userId))) return null;
 
+    // «Не допомогло» після автовідповіді — до чергового навіть понад ліміт за годину.
+    const followUpNow = await isFollowUp(deps, threadId, at, thread.lastSupportAt);
+
     // «Не більше 6 за годину; далі тиша до відповіді людини»: відповідь обнуляє лічильник.
     const hourAgo = new Date(deps.now().getTime() - HOUR_MS);
     const since = thread.lastSupportAt && thread.lastSupportAt > hourAgo ? thread.lastSupportAt : hourAgo;
     const recent = await deps.drafts.countSince(threadId, since);
-    if (recent >= DRAFTS_PER_HOUR) {
+    if (recent >= DRAFTS_PER_HOUR && !followUpNow) {
         logger.info({ threadId, recent }, "Support AI hourly draft cap reached; waiting for a human");
         return null;
     }
@@ -265,7 +268,7 @@ export async function onStaffQuestion(
 
     // Після автовідповіді — «не допомогло» в будь-який день: Autopilot-job (без 6-годинного
     // підтвердження, без тихого шляху), кінець — термінове утримання й черговий.
-    const followUp = previous?.data.followUp === true || (await isFollowUp(deps, threadId, at, thread.lastSupportAt));
+    const followUp = previous?.data.followUp === true || followUpNow;
     // Серія, що почалась у день автопілота, ним і лишається: підтвердження їй уже не надіслано.
     const mode = followUp || previous?.data.mode === "AUTOPILOT" ? "AUTOPILOT" : await modeAt(deps, threadId, at);
     const data: SupportAiJobData = { threadId, triggeredAt: at.toISOString(), topicMessageIds: ids, mode, ...(followUp ? { followUp: true as const } : {}) };

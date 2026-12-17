@@ -191,6 +191,16 @@ describe("follow-up after an auto-reply (G1/G3): Autopilot job whatever the week
         expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
     });
 
+    it("bypasses the 6/hour cap: «не допомогло» must reach the on-call even after six drafts", async () => {
+        const { deps, queue } = doubles({ mode: "COPILOT", recent: 6, autoSentAt: AUTO_SENT_SAT });
+        expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("AUTOPILOT");
+        expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
+        // Без автовідповіді ліміт діє як раніше.
+        const capped = doubles({ mode: "COPILOT", recent: 6 });
+        expect(await onStaffQuestion("t1", [101], SUN_0010, capped.deps)).toBeNull();
+        expect(capped.queue.add).not.toHaveBeenCalled();
+    });
+
     it("check failed — the mode by weekday (Copilot keeps the 6 h ack, nobody is paged by mistake)", async () => {
         const { deps, drafts } = doubles({ mode: "COPILOT" });
         drafts.hasAutoReplySince.mockRejectedValueOnce(new Error("db down"));
