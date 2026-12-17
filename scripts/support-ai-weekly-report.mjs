@@ -5,14 +5,14 @@
 //
 //   node scripts/support-ai-weekly-report.mjs [--days 7]
 //
-// Read-only. Uses the bot's own Prisma client from dist/db/core.js so that the
-// encrypted reply/humanReplyText are decrypted; samples are redacted once more
-// and truncated. No person names (no User joins). Output is kept under ~18 KB
+// Read-only. Prints NO message texts: the output stays in SSM StandardOutputContent
+// in AWS. A sample is category, date (Kyiv), outcome, draft id and a Telegram link
+// to the copilot card in the support topic; the texts are read in Telegram.
+// No person names (no User joins, no thread titles). Output is kept under ~18 KB
 // because SSM output is capped at 24,000 chars.
-//
-// Writes no files: decrypted samples go to stdout only. The runner saves stdout
-// to a local file; docs/support-ai-release.md (section 4) wraps the call so that
-// copy is removed on exit.
+
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Prices in USD per 1M tokens for Sonnet 4.6 on Bedrock. These are placeholders:
 // CHECK THEM AGAINST THE CURRENT AWS BEDROCK PRICE LIST before trusting the cost line.
@@ -23,7 +23,6 @@ const PRICE_CACHE_READ_PER_MTOK = 0.3;
 const PRICE_CACHE_WRITE_PER_MTOK = PRICE_INPUT_PER_MTOK * 1.25;
 
 const SAMPLE_LIMIT = 3;
-const SAMPLE_CHARS = 200;
 const MAX_BYTES = 18_000;
 const SHOWN_OUTCOMES = ["SHOWN", "SENT_AS_IS", "SUPERSEDED", "DISMISSED", "OUTDATED"];
 const OUTCOMES = ["SENT_AS_IS", "SUPERSEDED", "DISMISSED", "OUTDATED", "SHOWN", "PENDING", "AUTO_SENT", "AUTO_REVERTED", "HELD", "FAILED"];
@@ -43,6 +42,33 @@ function median(values) {
     return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
 }
 
+const KYIV_TIME = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+/**
+ * One sample without any text: Kyiv date, outcome, draft id, link to the card in the topic.
+ * `chatIds` — threadId → support chat id; `link(chatId, messageId)` — topicLink from the bot.
+ */
+export function sampleLine(r, chatIds, link) {
+    const chatId = chatIds.get(r.threadId);
+    const where = chatId !== undefined && r.topicMessageId ? link(chatId, r.topicMessageId) : "no card in the topic";
+    return `  ${KYIV_TIME.format(r.createdAt)} Kyiv | ${r.outcome} | draft ${r.id} | ${where}`;
+}
+
+/** Last SAMPLE_LIMIT matching drafts per category; [] when nothing matches. */
+export function sampleBlock(title, categories, pick, chatIds, link) {
+    const lines = [];
+    for (const [cat, list] of categories) {
+        const matching = list.filter(pick);
+        if (matching.length === 0) continue;
+        const picked = matching.slice(-SAMPLE_LIMIT);
+        lines.push(`[${cat}] (${matching.length} total, last ${picked.length})`);
+        for (const r of picked) lines.push(sampleLine(r, chatIds, link));
+    }
+    return lines.length > 0 ? ["", title, ...lines] : [];
+}
+
 const sec = (ms) => (ms === null ? "-" : `${(ms / 1000).toFixed(1)}s`);
 const usd = (n) => `$${n.toFixed(2)}`;
 const pct = (a, b) => (b === 0 ? "-" : `${Math.round((a / b) * 100)}%`);
@@ -52,17 +78,19 @@ async function main() {
     try {
         const days = parseDays();
         ({ default: prisma } = await import(new URL("../dist/db/core.js", import.meta.url).href));
-        const { redactForAi } = await import(new URL("../dist/services/support-ai/redact.js", import.meta.url).href);
-        const clean = (text) => {
-            const flat = redactForAi(text ?? "").replace(/\s+/g, " ").trim();
-            return flat.length > SAMPLE_CHARS ? `${flat.slice(0, SAMPLE_CHARS)}…` : flat;
-        };
+        // Same t.me/c/<chat without -100>/<id> link the bot builds for topics.
+        const { topicLink } = await import(new URL("../dist/services/support-thread-service.js", import.meta.url).href);
 
         const since = new Date(Date.now() - days * 86_400_000);
-        const rows = await prisma.supportAiDraft.findMany({
+        // No reply/hint: texts are not needed. humanReplyText only becomes a yes/no below.
+        const rows = (await prisma.supportAiDraft.findMany({
             where: { createdAt: { gte: since } },
             orderBy: { createdAt: "asc" },
-        });
+            select: {
+                id: true, threadId: true, category: true, outcome: true, createdAt: true, topicMessageId: true, latencyMs: true,
+                inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, humanReplyText: true,
+            },
+        })).map(({ humanReplyText, ...r }) => ({ ...r, answered: Boolean(humanReplyText) }));
 
         const out = [];
         out.push(`Support AI report: last ${days} d since ${since.toISOString().slice(0, 16)}Z, ${rows.length} drafts`);
@@ -95,7 +123,6 @@ async function main() {
         const count = (list, o) => list.filter((r) => r.outcome === o).length;
         const categories = [...byCategory.entries()].sort((a, b) => b[1].length - a[1].length);
 
-        out.push("Note: humanReplyText samples may contain names written by people; card/phone/PIN masked only.");
         out.push("");
         out.push(`Per category (n=drafts; shown = ${SHOWN_OUTCOMES.join("+")}; percentages are of shown)`);
         for (const [cat, list] of categories) {
@@ -121,27 +148,17 @@ async function main() {
         out.push(`Tokens: input ${totals.input}, output ${totals.output}, cache-read ${totals.cache}, cache-write ${totals.write}`);
         out.push(`Cost estimate: ${usd(cost(totals))} (input ${PRICE_INPUT_PER_MTOK}/M, output ${PRICE_OUTPUT_PER_MTOK}/M, cache-read ${PRICE_CACHE_READ_PER_MTOK}/M, cache-write ${PRICE_CACHE_WRITE_PER_MTOK}/M USD; check against the AWS price list)`);
 
-        const sampleBlock = (title, pick) => {
-            const lines = [];
-            for (const [cat, list] of categories) {
-                const matching = list.filter(pick);
-                if (matching.length === 0) continue;
-                const picked = matching.slice(-SAMPLE_LIMIT);
-                lines.push(`[${cat}] (${matching.length} total, last ${picked.length})`);
-                for (const r of picked) {
-                    lines.push(`  AI:    ${clean(r.reply)}`);
-                    lines.push(`  Human: ${clean(r.humanReplyText)}`);
-                }
-            }
-            if (lines.length > 0) {
-                out.push("");
-                out.push(title);
-                out.push(...lines);
-            }
-        };
+        // Chat id only (no titles: they carry the photographer's name).
+        const threadIds = [...new Set(rows.filter((r) => r.topicMessageId).map((r) => r.threadId))];
+        const threads = threadIds.length > 0
+            ? await prisma.supportThread.findMany({ where: { id: { in: threadIds } }, select: { id: true, chatId: true } })
+            : [];
+        const chatIds = new Map(threads.map((t) => [t.id, t.chatId]));
 
-        sampleBlock("SUPERSEDED samples (draft vs human reply)", (r) => r.outcome === "SUPERSEDED" && r.humanReplyText);
-        sampleBlock("HELD answered samples (autopilot held; draft vs first human reply)", (r) => r.outcome === "HELD" && r.humanReplyText);
+        out.push("");
+        out.push("Samples: no texts here (they would stay in SSM output); open the card link in Telegram.");
+        out.push(...sampleBlock("SUPERSEDED samples (draft vs human reply)", categories, (r) => r.outcome === "SUPERSEDED" && r.answered, chatIds, topicLink));
+        out.push(...sampleBlock("HELD answered samples (autopilot held; draft vs first human reply)", categories, (r) => r.outcome === "HELD" && r.answered, chatIds, topicLink));
 
         let text = out.join("\n");
         if (Buffer.byteLength(text) > MAX_BYTES) {
@@ -165,7 +182,10 @@ async function main() {
     }
 }
 
-// Declared last: main() uses the helper consts above (no TDZ).
-const code = await main();
-process.exitCode = code;
-setTimeout(() => process.exit(code), 200).unref();
+// Declared last: main() uses the helper consts above (no TDZ). Imported by a test — no run.
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+    const code = await main();
+    process.exitCode = code;
+    setTimeout(() => process.exit(code), 200).unref();
+}
