@@ -233,25 +233,33 @@ export function clearNameCache(): void {
 
 async function readNameTokens(): Promise<string[]> {
     const telegramIds = [...ADMIN_IDS, ...CO_FOUNDER_IDS, ...SUPPORT_IDS, ...HR_IDS].map(id => BigInt(id));
-    const users = await prisma.user.findMany({
+    // Команда — як раніше: Telegram-імена й ім'я з профілю.
+    const team = await prisma.user.findMany({
         where: {
             OR: [
                 { telegramId: { in: telegramIds } },
                 { role: { in: ["ADMIN", "HR", "MENTOR"] } },
                 { adminRole: { not: null } },
                 { mentorProfile: { isNot: null } },
-                // Усі співробітниці з профілем, будь-який статус: ім'я іншої фотографині — теж не для автовідповіді.
-                { staffProfile: { isNot: null } },
             ],
         },
         select: { firstName: true, lastName: true, staffProfile: { select: { fullName: true } } },
     });
-    return [...new Set(users.flatMap(user => nameTokens(user.firstName, user.lastName, user.staffProfile?.fullName)))];
+    // Усі співробітниці з профілем, будь-який статус — лише staffProfile.fullName: Telegram-імена
+    // фотографинь («Мама», «Фото Київ», ніки) дали б хибні збіги зі звичайними словами.
+    const staff = await prisma.user.findMany({
+        where: { staffProfile: { isNot: null } },
+        select: { staffProfile: { select: { fullName: true } } },
+    });
+    return [...new Set([
+        ...team.flatMap(user => nameTokens(user.firstName, user.lastName, user.staffProfile?.fullName)),
+        ...staff.flatMap(user => nameTokens(user.staffProfile?.fullName)),
+    ])];
 }
 
 /**
- * Імена команди (ADMIN/CO_FOUNDER/SUPPORT/HR з конфігу, ролі ADMIN/HR/MENTOR, адмінські ролі)
- * і всіх співробітниць з профілем у базі бота. Список кешується на 10 хв. Ім'я самої
+ * Імена команди (ADMIN/CO_FOUNDER/SUPPORT/HR з конфігу, ролі ADMIN/HR/MENTOR, адмінські ролі;
+ * Telegram-імена й профіль) і всіх співробітниць з профілем у базі бота (лише ПІБ профілю). Список кешується на 10 хв. Ім'я самої
  * фотографині не входить: звертатися до неї можна.
  */
 export async function loadTeamNames(photographerFirstName: string | null): Promise<string[]> {

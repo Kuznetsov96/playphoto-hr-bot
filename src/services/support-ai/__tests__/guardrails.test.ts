@@ -6,6 +6,9 @@ vi.mock("../../../db/core.js", () => ({ default: { user: { findMany: (...args: u
 import { clearNameCache, enforceGuardrails, loadTeamNames, NAME_CACHE_MS, nameTokens, PERMISSION_REPLY } from "../guardrails.js";
 import type { DraftResult } from "../drafter.js";
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
 const base: DraftResult = {
     reply: "Привіт! Перезапусти вікно і скинь фото екрана 💛",
     hint: "Restart the photo window.",
@@ -172,37 +175,43 @@ describe("loadTeamNames", () => {
         findMany.mockReset();
     });
 
+    // Два запити: команда (OR за ролями) і всі співробітниці (staffProfile). Дубль розрізняє їх за where.
+    const users = (team: Any[], staff: Any[] = []) =>
+        findMany.mockImplementation(async (args: Any) => (args.where.OR ? team : staff));
+
     it("lower-cases, keeps ≥3 letters, drops the photographer's own first name", async () => {
-        findMany.mockResolvedValueOnce([
+        users([
             { firstName: "Рина", lastName: "Ли" },
             { firstName: "Олена", lastName: null },
             { firstName: "Max 🔧", lastName: "O'Neil" },
             { firstName: "PlayPhoto", lastName: "Support", staffProfile: { fullName: "Гнатюк Ірина" } },
         ]);
         expect(await loadTeamNames("Олена")).toEqual(["рина", "max", "o'neil", "гнатюк", "ірина"]);
-        const where = findMany.mock.calls[0]![0].where;
-        expect(where.OR).toEqual(expect.arrayContaining([{ role: { in: ["ADMIN", "HR", "MENTOR"] } }]));
+        const teamWhere = findMany.mock.calls.map(c => c[0].where).find((w: Any) => w.OR);
+        expect(teamWhere.OR).toEqual(expect.arrayContaining([{ role: { in: ["ADMIN", "HR", "MENTOR"] } }]));
     });
 
-    it("covers every staff member in the bot DB (any status), not only the team (G2)", async () => {
-        findMany.mockResolvedValueOnce([
-            { firstName: "Kate", lastName: null, staffProfile: { fullName: "Коваленко Катерина Олегівна" } },
-            { firstName: "Олена", lastName: "Мельник", staffProfile: { fullName: "Мельник Олена" } },
+    it("covers every staff member in the bot DB (any status), but only by staffProfile.fullName (G2)", async () => {
+        users([], [
+            { staffProfile: { fullName: "Коваленко Катерина Олегівна" } },
+            { staffProfile: { fullName: "Мельник Олена" } },
         ]);
         const names = await loadTeamNames("Олена");
-        expect(findMany.mock.calls[0]![0].where.OR).toEqual(expect.arrayContaining([{ staffProfile: { isNot: null } }]));
-        // Без фільтра за статусом: звільнені теж — їхні імена так само не для автовідповіді.
-        expect(JSON.stringify(findMany.mock.calls[0]![0].where, (_k, v) => (typeof v === "bigint" ? String(v) : v))).not.toContain("isActive");
-        expect(names).toEqual(expect.arrayContaining(["kate", "коваленко", "катерина", "мельник"]));
+        const staffArgs = findMany.mock.calls.map(c => c[0]).find((a: Any) => !a.where.OR);
+        expect(staffArgs.where).toEqual({ staffProfile: { isNot: null } });
+        // Telegram-імена не читаються: «Kate», «Мама», «Фото Київ» не стають «іменами».
+        expect(staffArgs.select).toEqual({ staffProfile: { select: { fullName: true } } });
+        expect(names).toEqual(expect.arrayContaining(["коваленко", "катерина", "олегівна", "мельник"]));
         expect(names).not.toContain("олена");
     });
 
     it("another photographer's name in a draft is flagged; her own name is not; «надія є» is not", async () => {
-        findMany.mockResolvedValue([
-            { firstName: "Катя", lastName: null, staffProfile: { fullName: "Шевчук Катерина" } },
-            { firstName: "Олена", lastName: null, staffProfile: { fullName: "Бойко Олена" } },
-            { firstName: "Надія", lastName: null, staffProfile: { fullName: "Ткачук Надія" } },
-            { firstName: "Віра", lastName: "Мир", staffProfile: { fullName: "Слава Любов" } },
+        users([], [
+            { staffProfile: { fullName: "Шевчук Катерина" } },
+            { staffProfile: { fullName: "Бойко Олена" } },
+            { staffProfile: { fullName: "Ткачук Надія" } },
+            { staffProfile: { fullName: "Слава Любов Мир" } },
+            { staffProfile: { fullName: "Віра" } },
         ]);
         const names = await loadTeamNames("Олена");
         expect(check("Катерина з тієї ж точки теж так робила, спитай у неї", names).flagged).toContain("person_name");
@@ -216,16 +225,16 @@ describe("loadTeamNames", () => {
     it("the staff list is read once per 10 min; her own name is dropped on every call", async () => {
         vi.useFakeTimers();
         try {
-            findMany.mockResolvedValue([{ firstName: "Ірина", lastName: null }, { firstName: "Олена", lastName: null }]);
+            users([{ firstName: "Ірина", lastName: null }], [{ staffProfile: { fullName: "Олена" } }]);
             expect(await loadTeamNames("Олена")).toEqual(["ірина"]);
             expect(await loadTeamNames("Ірина")).toEqual(["олена"]);
-            expect(findMany).toHaveBeenCalledTimes(1);
+            expect(findMany).toHaveBeenCalledTimes(2);
             vi.advanceTimersByTime(NAME_CACHE_MS - 1);
             await loadTeamNames(null);
-            expect(findMany).toHaveBeenCalledTimes(1);
+            expect(findMany).toHaveBeenCalledTimes(2);
             vi.advanceTimersByTime(2);
             await loadTeamNames(null);
-            expect(findMany).toHaveBeenCalledTimes(2);
+            expect(findMany).toHaveBeenCalledTimes(4);
             expect(NAME_CACHE_MS).toBe(10 * 60_000);
         } finally {
             vi.useRealTimers();
