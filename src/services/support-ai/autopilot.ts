@@ -34,10 +34,16 @@ export { FOLLOW_UP_WINDOW_MS };
 /** Дні тижня в знахідному відмінку для «Відповімо в … зранку» (0=Sun…6=Sat). */
 export const WEEKDAY_ACCUSATIVE = ["неділю", "понеділок", "вівторок", "середу", "четвер", "п’ятницю", "суботу"] as const;
 
+/** «у» перед в/ф (милозвучність: «у вівторок»), інакше «в»: «в неділю», «в п’ятницю». */
+export function onWeekday(day: number): string {
+    const name = WEEKDAY_ACCUSATIVE[day]!;
+    return `${/^[вф]/u.test(name) ? "у" : "в"} ${name}`;
+}
+
 /** Звичайне утримання: день людей, якщо він ще попереду; інакше — без дня. */
 export function normalHoldText(now: Date, settings: SupportAiSettings): string {
     const day = nextHumanWeekday(now, settings);
-    return day === null ? STAFF_TEXTS["support-ai-hold-normal-soon"] : STAFF_TEXTS["support-ai-hold-normal"]({ day: WEEKDAY_ACCUSATIVE[day]! });
+    return day === null ? STAFF_TEXTS["support-ai-hold-normal-soon"] : STAFF_TEXTS["support-ai-hold-normal"]({ when: onWeekday(day) });
 }
 
 export type AutopilotResult = DraftResult & { flagged: string[] };

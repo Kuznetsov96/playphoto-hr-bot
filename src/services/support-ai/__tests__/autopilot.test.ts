@@ -408,14 +408,15 @@ describe("normal hold names the next human day (G4)", () => {
         expect(await holdText(new Date("2026-12-18T10:00:00Z"), { ...DEFAULT_SETTINGS, autopilotWeekdays: [0, 1, 2, 3, 4, 5, 6] })).toEqual([HOLD_SOON]);
     });
 
-    it("weekday names in the accusative", async () => {
-        const days = ["понеділок", "вівторок", "середу", "четвер", "п’ятницю", "суботу", "неділю"];
+    it("all 7 days: accusative and the preposition by euphony", async () => {
+        // «у» перед в/ф (милозвучність: «у вівторок»), інакше «в».
+        const days = ["в понеділок", "у вівторок", "в середу", "в четвер", "в п’ятницю", "в суботу", "в неділю"];
         // Автопілот — усі дні, крім одного: утримання в будь-який інший день називає саме його.
         for (const [index, weekday] of [1, 2, 3, 4, 5, 6, 0].entries()) {
             const others = [0, 1, 2, 3, 4, 5, 6].filter(d => d !== weekday);
             // Четвер 24.12 — автопілотний для всіх, крім weekday=4; тоді беремо п'ятницю 25.12.
             const now = weekday === 4 ? new Date("2026-12-25T10:00:00Z") : new Date("2026-12-24T10:00:00Z");
-            expect(await holdText(now, { ...DEFAULT_SETTINGS, autopilotWeekdays: others })).toEqual([`Передали в підтримку. Відповімо в ${days[index]} зранку 💛`]);
+            expect(await holdText(now, { ...DEFAULT_SETTINGS, autopilotWeekdays: others })).toEqual([`Передали в підтримку. Відповімо ${days[index]} зранку 💛`]);
         }
     });
 });
