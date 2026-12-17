@@ -206,6 +206,11 @@ const NOT_NAMES = new Set([
     "playphoto", "play", "photo", "support", "admin", "manager", "team", "bot", "office", "hr",
     "підтримка", "фото", "адмін", "менеджер", "менеджерка", "команда", "офіс", "плейфото",
     "поддержка", "админ",
+    // Імена й прізвища, що збігаються зі звичайними словами відповіді (у формах namePatternSource):
+    // «надія є», «віру», «слава Україні», «миру», «любові»; «Надя» → «над», «Валя» → «вал»
+    // (вал принтера), «Ніка» → «нік», «Віка» → «вік», «Дана» → «дані», «Мороз» → «мороз».
+    // Людину з таким ім'ям правило не впізнає — ціна меншої кількості хибних утримань.
+    "віра", "надія", "любов", "слава", "мир", "надя", "валя", "ніка", "віка", "дана", "мороз",
 ]);
 
 /** Слова імені/прізвища: нижній регістр, лише літери (з апострофом), від 3 літер. */
@@ -216,11 +221,17 @@ export function nameTokens(...values: (string | null | undefined)[]): string[] {
         .filter(token => [...token].filter(ch => /\p{L}/u.test(ch)).length >= 3 && !NOT_NAMES.has(token));
 }
 
-/**
- * Імена команди (ADMIN/CO_FOUNDER/SUPPORT/HR з конфігу, а також ролі ADMIN/HR/MENTOR
- * і адмінські ролі в базі бота). Ім'я самої фотографині не входить: звертатися до неї можна.
- */
-export async function loadTeamNames(photographerFirstName: string | null): Promise<string[]> {
+/** Скільки живе список імен у пам'яті процесу. */
+export const NAME_CACHE_MS = 10 * 60_000;
+
+let nameCache: { at: number; tokens: string[] } | null = null;
+
+/** Для тестів: наступний виклик прочитає базу. */
+export function clearNameCache(): void {
+    nameCache = null;
+}
+
+async function readNameTokens(): Promise<string[]> {
     const telegramIds = [...ADMIN_IDS, ...CO_FOUNDER_IDS, ...SUPPORT_IDS, ...HR_IDS].map(id => BigInt(id));
     const users = await prisma.user.findMany({
         where: {
@@ -229,11 +240,25 @@ export async function loadTeamNames(photographerFirstName: string | null): Promi
                 { role: { in: ["ADMIN", "HR", "MENTOR"] } },
                 { adminRole: { not: null } },
                 { mentorProfile: { isNot: null } },
+                // Усі співробітниці з профілем, будь-який статус: ім'я іншої фотографині — теж не для автовідповіді.
+                { staffProfile: { isNot: null } },
             ],
         },
         select: { firstName: true, lastName: true, staffProfile: { select: { fullName: true } } },
     });
+    return [...new Set(users.flatMap(user => nameTokens(user.firstName, user.lastName, user.staffProfile?.fullName)))];
+}
+
+/**
+ * Імена команди (ADMIN/CO_FOUNDER/SUPPORT/HR з конфігу, ролі ADMIN/HR/MENTOR, адмінські ролі)
+ * і всіх співробітниць з профілем у базі бота. Список кешується на 10 хв. Ім'я самої
+ * фотографині не входить: звертатися до неї можна.
+ */
+export async function loadTeamNames(photographerFirstName: string | null): Promise<string[]> {
+    const now = Date.now();
+    if (!nameCache || now - nameCache.at >= NAME_CACHE_MS) {
+        nameCache = { at: now, tokens: await readNameTokens() };
+    }
     const own = new Set(nameTokens(photographerFirstName));
-    const names = users.flatMap(user => nameTokens(user.firstName, user.lastName, user.staffProfile?.fullName));
-    return [...new Set(names)].filter(name => !own.has(name));
+    return nameCache.tokens.filter(name => !own.has(name));
 }

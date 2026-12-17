@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const findMany = vi.fn();
 vi.mock("../../../db/core.js", () => ({ default: { user: { findMany: (...args: unknown[]) => findMany(...args) } } }));
 
-import { enforceGuardrails, loadTeamNames, nameTokens, PERMISSION_REPLY } from "../guardrails.js";
+import { clearNameCache, enforceGuardrails, loadTeamNames, NAME_CACHE_MS, nameTokens, PERMISSION_REPLY } from "../guardrails.js";
 import type { DraftResult } from "../drafter.js";
 
 const base: DraftResult = {
@@ -167,6 +167,11 @@ describe("enforceGuardrails", () => {
 });
 
 describe("loadTeamNames", () => {
+    beforeEach(() => {
+        clearNameCache();
+        findMany.mockReset();
+    });
+
     it("lower-cases, keeps ≥3 letters, drops the photographer's own first name", async () => {
         findMany.mockResolvedValueOnce([
             { firstName: "Рина", lastName: "Ли" },
@@ -177,6 +182,54 @@ describe("loadTeamNames", () => {
         expect(await loadTeamNames("Олена")).toEqual(["рина", "max", "o'neil", "гнатюк", "ірина"]);
         const where = findMany.mock.calls[0]![0].where;
         expect(where.OR).toEqual(expect.arrayContaining([{ role: { in: ["ADMIN", "HR", "MENTOR"] } }]));
+    });
+
+    it("covers every staff member in the bot DB (any status), not only the team (G2)", async () => {
+        findMany.mockResolvedValueOnce([
+            { firstName: "Kate", lastName: null, staffProfile: { fullName: "Коваленко Катерина Олегівна" } },
+            { firstName: "Олена", lastName: "Мельник", staffProfile: { fullName: "Мельник Олена" } },
+        ]);
+        const names = await loadTeamNames("Олена");
+        expect(findMany.mock.calls[0]![0].where.OR).toEqual(expect.arrayContaining([{ staffProfile: { isNot: null } }]));
+        // Без фільтра за статусом: звільнені теж — їхні імена так само не для автовідповіді.
+        expect(JSON.stringify(findMany.mock.calls[0]![0].where, (_k, v) => (typeof v === "bigint" ? String(v) : v))).not.toContain("isActive");
+        expect(names).toEqual(expect.arrayContaining(["kate", "коваленко", "катерина", "мельник"]));
+        expect(names).not.toContain("олена");
+    });
+
+    it("another photographer's name in a draft is flagged; her own name is not; «надія є» is not", async () => {
+        findMany.mockResolvedValue([
+            { firstName: "Катя", lastName: null, staffProfile: { fullName: "Шевчук Катерина" } },
+            { firstName: "Олена", lastName: null, staffProfile: { fullName: "Бойко Олена" } },
+            { firstName: "Надія", lastName: null, staffProfile: { fullName: "Ткачук Надія" } },
+            { firstName: "Віра", lastName: "Мир", staffProfile: { fullName: "Слава Любов" } },
+        ]);
+        const names = await loadTeamNames("Олена");
+        expect(check("Катерина з тієї ж точки теж так робила, спитай у неї", names).flagged).toContain("person_name");
+        expect(check("Спитай у Шевчук, вона знає", names).flagged).toContain("person_name");
+        expect(check("Олено, перезапусти вікно 💛", names).flagged).toEqual([]);
+        for (const text of ["Надія є, що після перезапуску запрацює 💛", "Віри в те, що само мине, мало", "Миру й спокою, перезапусти вікно", "Слава Україні! Перезапусти вікно", "Це з любові до клієнтів"]) {
+            expect(check(text, names).flagged, text).toEqual([]);
+        }
+    });
+
+    it("the staff list is read once per 10 min; her own name is dropped on every call", async () => {
+        vi.useFakeTimers();
+        try {
+            findMany.mockResolvedValue([{ firstName: "Ірина", lastName: null }, { firstName: "Олена", lastName: null }]);
+            expect(await loadTeamNames("Олена")).toEqual(["ірина"]);
+            expect(await loadTeamNames("Ірина")).toEqual(["олена"]);
+            expect(findMany).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(NAME_CACHE_MS - 1);
+            await loadTeamNames(null);
+            expect(findMany).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(2);
+            await loadTeamNames(null);
+            expect(findMany).toHaveBeenCalledTimes(2);
+            expect(NAME_CACHE_MS).toBe(10 * 60_000);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it("nameTokens splits and filters", () => {
