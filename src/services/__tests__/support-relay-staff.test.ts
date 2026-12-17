@@ -418,7 +418,8 @@ describe("«не допомогло» після автовідповіді в �
             drafts: {
                 countSince: async () => 1, listOpen: async () => [], resolve: async () => true,
                 listHeldUnanswered: async () => [], recordHeldReply: async () => true,
-                hasAutoReplySince: async (_t: string, since: Date) => AUTO_SENT_SAT >= since,
+                lastAutoReplySince: async (_t: string, since: Date) => (AUTO_SENT_SAT >= since ? AUTO_SENT_SAT : null),
+                countAfter: async () => 0,
             },
             mode: async () => "COPILOT",
             collapse: async () => undefined,

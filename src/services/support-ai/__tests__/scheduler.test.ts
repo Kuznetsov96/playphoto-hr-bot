@@ -17,7 +17,7 @@ const HOUR_MS = 3_600_000;
 type OpenDraft = import("../scheduler.js").OpenDraft;
 const shownDraft = (over: Partial<OpenDraft> = {}): OpenDraft => ({ id: "d1", threadId: "t1", topicMessageId: 900, triggerTopicMessageIds: [101], outcome: "SHOWN", ...over });
 
-function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null; mode?: "COPILOT" | "AUTOPILOT"; autoSentAt?: Date | null } = {}) {
+function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent?: number; open?: OpenDraft[]; pendingJobId?: string | null; enabled?: boolean; lastSupportAt?: Date | null; mode?: "COPILOT" | "AUTOPILOT"; autoSentAt?: Date | null; draftsAfterAuto?: number } = {}) {
     const queue = {
         add: vi.fn(async () => undefined),
         getDeduplicationJobId: vi.fn(async () => opts.pendingJobId ?? null),
@@ -35,7 +35,8 @@ function doubles(opts: { held?: Any[]; status?: string; active?: boolean; recent
         listHeldUnanswered: vi.fn(async (): Promise<Any[]> => opts.held ?? []),
         recordHeldReply: vi.fn(async () => true),
         // Як справжній запит: AUTO_SENT, створена не раніше `since`.
-        hasAutoReplySince: vi.fn(async (_threadId: string, since: Date) => Boolean(opts.autoSentAt && opts.autoSentAt >= since)),
+        lastAutoReplySince: vi.fn(async (_threadId: string, since: Date) => (opts.autoSentAt && opts.autoSentAt >= since ? opts.autoSentAt : null)),
+        countAfter: vi.fn(async (_threadId: string, _after: Date) => opts.draftsAfterAuto ?? 0),
     };
     const collapse = vi.fn(async () => undefined);
     const mode = vi.fn(async (_at: Date): Promise<"COPILOT" | "AUTOPILOT"> => opts.mode ?? "COPILOT");
@@ -168,13 +169,13 @@ describe("follow-up after an auto-reply (G1/G3): Autopilot job whatever the week
         expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("AUTOPILOT");
         expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
         // Вікно 12 год від повідомлення; людина відповідала раніше за вікно.
-        expect(drafts.hasAutoReplySince).toHaveBeenCalledWith("t1", new Date(SUN_0010.getTime() - 12 * HOUR_MS));
+        expect(drafts.lastAutoReplySince).toHaveBeenCalledWith("t1", new Date(SUN_0010.getTime() - 12 * HOUR_MS));
     });
 
     it("a human answered after the auto-reply (G3) — a normal Copilot job, no follow-up", async () => {
         const { deps, queue, drafts } = doubles({ mode: "COPILOT", autoSentAt: AUTO_SENT_SAT, lastSupportAt: new Date("2026-12-19T21:30:00Z") });
         expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("COPILOT");
-        expect(drafts.hasAutoReplySince).toHaveBeenCalledWith("t1", new Date("2026-12-19T21:30:00Z"));
+        expect(drafts.lastAutoReplySince).toHaveBeenCalledWith("t1", new Date("2026-12-19T21:30:00Z"));
         const data = (queue.add.mock.calls[0] as Any)[1];
         expect(data.mode).toBe("COPILOT");
         expect(data.followUp).toBeUndefined();
@@ -191,19 +192,32 @@ describe("follow-up after an auto-reply (G1/G3): Autopilot job whatever the week
         expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
     });
 
-    it("bypasses the 6/hour cap: «не допомогло» must reach the on-call even after six drafts", async () => {
-        const { deps, queue } = doubles({ mode: "COPILOT", recent: 6, autoSentAt: AUTO_SENT_SAT });
+    it("bypasses the 6/hour cap once per auto-reply: no draft yet after the AUTO_SENT", async () => {
+        const { deps, queue, drafts } = doubles({ mode: "COPILOT", recent: 6, autoSentAt: AUTO_SENT_SAT, draftsAfterAuto: 0 });
         expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("AUTOPILOT");
         expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
+        expect(drafts.countAfter).toHaveBeenCalledWith("t1", AUTO_SENT_SAT);
         // Без автовідповіді ліміт діє як раніше.
         const capped = doubles({ mode: "COPILOT", recent: 6 });
         expect(await onStaffQuestion("t1", [101], SUN_0010, capped.deps)).toBeNull();
         expect(capped.queue.add).not.toHaveBeenCalled();
     });
 
+    it("a draft already made after the AUTO_SENT — the cap applies again (no rate-limit bypass by spamming)", async () => {
+        const { deps, queue } = doubles({ mode: "COPILOT", recent: 6, autoSentAt: AUTO_SENT_SAT, draftsAfterAuto: 1 });
+        expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBeNull();
+        expect(queue.add).not.toHaveBeenCalled();
+    });
+
+    it("later messages under the cap in the 12 h window still get follow-up handling", async () => {
+        const { deps, queue } = doubles({ mode: "COPILOT", recent: 3, autoSentAt: AUTO_SENT_SAT, draftsAfterAuto: 3 });
+        expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("AUTOPILOT");
+        expect(queue.add).toHaveBeenCalledWith(SUPPORT_AI_JOB, expect.objectContaining({ mode: "AUTOPILOT", followUp: true }), expect.anything());
+    });
+
     it("check failed — the mode by weekday (Copilot keeps the 6 h ack, nobody is paged by mistake)", async () => {
         const { deps, drafts } = doubles({ mode: "COPILOT" });
-        drafts.hasAutoReplySince.mockRejectedValueOnce(new Error("db down"));
+        drafts.lastAutoReplySince.mockRejectedValueOnce(new Error("db down"));
         expect(await onStaffQuestion("t1", [101], SUN_0010, deps)).toBe("COPILOT");
     });
 });

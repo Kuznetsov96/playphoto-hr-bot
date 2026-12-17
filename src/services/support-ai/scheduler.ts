@@ -83,8 +83,10 @@ export type SchedulerDeps = {
         listHeldUnanswered(threadId: string, since: Date): Promise<HeldDraft[]>;
         /** HELD лишається HELD, записується перша відповідь людини; false — вже записано чи закрито. */
         recordHeldReply(id: string, humanReplyText: string): Promise<boolean>;
-        /** У темі є AUTO_SENT, створена не раніше `since`. */
-        hasAutoReplySince(threadId: string, since: Date): Promise<boolean>;
+        /** Час останньої AUTO_SENT теми, створеної не раніше `since`; null — немає. */
+        lastAutoReplySince(threadId: string, since: Date): Promise<Date | null>;
+        /** Скільки чернеток теми створено строго після `after`. */
+        countAfter(threadId: string, after: Date): Promise<number>;
     };
     /** Режим на момент повідомлення (налаштування «Support AI»). */
     mode(at: Date): Promise<SupportAiMode>;
@@ -140,8 +142,12 @@ const defaultDeps: SchedulerDeps = {
             const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: "HELD", humanReplyText: null }, data: { humanReplyText } });
             return count > 0;
         },
-        hasAutoReplySince: async (threadId, since) =>
-            (await prisma.supportAiDraft.count({ where: { threadId, outcome: "AUTO_SENT", createdAt: { gte: since } } })) > 0,
+        lastAutoReplySince: async (threadId, since) => (await prisma.supportAiDraft.findFirst({
+            where: { threadId, outcome: "AUTO_SENT", createdAt: { gte: since } },
+            orderBy: { createdAt: "desc" },
+            select: { createdAt: true },
+        }))?.createdAt ?? null,
+        countAfter: (threadId, after) => prisma.supportAiDraft.count({ where: { threadId, createdAt: { gt: after } } }),
     },
     mode: async at => resolveMode(at, await loadSettings()),
     // Номер повідомлення перечитується після закриття (copilot.collapseStoredDraft):
@@ -211,11 +217,25 @@ async function modeAt(deps: SchedulerDeps, threadId: string, at: Date): Promise<
  * 6-годинне підтвердження, черговий не смикається помилково; у день автопілота autopilot.ts
  * перевіряє ще раз і при збої обирає утримання).
  */
-async function isFollowUp(deps: SchedulerDeps, threadId: string, at: Date, lastSupportAt: Date | null): Promise<boolean> {
+async function followUpAutoReply(deps: SchedulerDeps, threadId: string, at: Date, lastSupportAt: Date | null): Promise<Date | null> {
     try {
-        return await deps.drafts.hasAutoReplySince(threadId, followUpSince(at, lastSupportAt));
+        return await deps.drafts.lastAutoReplySince(threadId, followUpSince(at, lastSupportAt));
     } catch (error) {
         logger.warn({ err: error, threadId }, "Support AI could not check for a recent auto-reply; mode by weekday");
+        return null;
+    }
+}
+
+/**
+ * Ліміт за годину «не допомогло» минає лише раз на автовідповідь: поки після неї не створено
+ * жодної чернетки. Далі — звичайний ліміт (інакше потік повідомлень обходив би його).
+ * Збій перевірки — ліміт діє.
+ */
+async function firstAfterAutoReply(deps: SchedulerDeps, threadId: string, autoSentAt: Date): Promise<boolean> {
+    try {
+        return (await deps.drafts.countAfter(threadId, autoSentAt)) === 0;
+    } catch (error) {
+        logger.warn({ err: error, threadId }, "Support AI could not count drafts after the auto-reply; hourly cap applies");
         return false;
     }
 }
@@ -239,14 +259,15 @@ export async function onStaffQuestion(
     await closeOpenDrafts(deps, threadId, "OUTDATED");
     if (!(await deps.threads.isPersonActive(thread.userId))) return null;
 
-    // «Не допомогло» після автовідповіді — до чергового навіть понад ліміт за годину.
-    const followUpNow = await isFollowUp(deps, threadId, at, thread.lastSupportAt);
+    // «Не допомогло» після автовідповіді: перше після неї — до чергового навіть понад ліміт за годину.
+    const autoSentAt = await followUpAutoReply(deps, threadId, at, thread.lastSupportAt);
+    const followUpNow = autoSentAt !== null;
 
     // «Не більше 6 за годину; далі тиша до відповіді людини»: відповідь обнуляє лічильник.
     const hourAgo = new Date(deps.now().getTime() - HOUR_MS);
     const since = thread.lastSupportAt && thread.lastSupportAt > hourAgo ? thread.lastSupportAt : hourAgo;
     const recent = await deps.drafts.countSince(threadId, since);
-    if (recent >= DRAFTS_PER_HOUR && !followUpNow) {
+    if (recent >= DRAFTS_PER_HOUR && !(autoSentAt && (await firstAfterAutoReply(deps, threadId, autoSentAt)))) {
         logger.info({ threadId, recent }, "Support AI hourly draft cap reached; waiting for a human");
         return null;
     }
