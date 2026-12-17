@@ -84,7 +84,7 @@ function supportAiHooks(): SupportAiHooks {
 const supportAiDrafts: SupportAiDraftStore = {
     find: id => prisma.supportAiDraft.findUnique({
         where: { id },
-        select: { id: true, threadId: true, outcome: true, reply: true, sensitive: true, topicMessageId: true, triggerTopicMessageIds: true, createdAt: true },
+        select: { id: true, threadId: true, outcome: true, reply: true, sensitive: true, flags: true, topicMessageId: true, triggerTopicMessageIds: true, createdAt: true },
     }),
     async hasNewerQuestion(threadId, afterTopicMessageId) {
         const rows = await prisma.supportMessageLink.findMany({

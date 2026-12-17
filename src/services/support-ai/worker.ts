@@ -261,6 +261,8 @@ export async function processSupportAiJob(job: SupportAiJobData, deps: WorkerDep
         sensitive: result.sensitive,
         confidence: result.confidence,
         needsHuman: result.needsHuman,
+        // Причини жорстких правил без тексту: Send відмовляє, тижневий звіт рахує.
+        flags: result.flagged,
         reply: result.reply,
         hint: result.hint,
         model: deps.model,

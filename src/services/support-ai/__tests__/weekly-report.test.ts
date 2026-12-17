@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error — .mjs без типів
-import { sampleBlock, sampleLine } from "../../../../scripts/support-ai-weekly-report.mjs";
+import { flagCountsLine, sampleBlock, sampleLine } from "../../../../scripts/support-ai-weekly-report.mjs";
 
 /**
  * G5: вивід звіту лишається в SSM StandardOutputContent — у ньому не має бути жодного тексту
@@ -49,5 +49,16 @@ describe("weekly report samples carry no message texts", () => {
 
     it("nothing matching — no block at all", () => {
         expect(sampleBlock("Samples", [["printer", [row()]]], () => false, new Map(), link)).toEqual([]);
+    });
+});
+
+describe("flag counts per guardrail reason", () => {
+    it("counts each reason once per draft, person_name included, most frequent first", () => {
+        const rows = [{ flags: ["person_name", "money"] }, { flags: ["person_name"] }, { flags: [] }, { flags: ["link_in_hint"] }];
+        expect(flagCountsLine(rows)).toBe("Flags (drafts with each guardrail reason): person_name=2 money=1 link_in_hint=1; flagged drafts 3 of 4");
+    });
+
+    it("no flags — said so", () => {
+        expect(flagCountsLine([{ flags: [] }])).toBe("Flags (drafts with each guardrail reason): none; flagged drafts 0 of 1");
     });
 });

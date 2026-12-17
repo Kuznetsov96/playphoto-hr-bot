@@ -104,6 +104,14 @@ describe("processSupportAiJob", () => {
         expect(deps.teamNames).toHaveBeenCalledWith("Олена");
         expect(rows[0].needsHuman).toBe(true);
         expect((deps.onCopilot as Any).mock.calls[0][1].flagged).toContain("person_name");
+        // Причини зберігаються на рядку (без тексту): Send їх перевіряє, звіт рахує.
+        expect(rows[0].flags).toEqual(["person_name"]);
+    });
+
+    it("a clean draft stores empty flags", async () => {
+        const { deps, rows } = setup();
+        await processSupportAiJob(job(), deps);
+        expect(rows[0].flags).toEqual([]);
     });
 
     it("autopilot day: the result goes to the Autopilot handler", async () => {

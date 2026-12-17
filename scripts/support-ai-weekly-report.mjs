@@ -56,6 +56,19 @@ export function sampleLine(r, chatIds, link) {
     return `  ${KYIV_TIME.format(r.createdAt)} Kyiv | ${r.outcome} | draft ${r.id} | ${where}`;
 }
 
+/** Drafts per guardrail reason (each reason once per draft), most frequent first. */
+export function flagCountsLine(rows) {
+    const counts = new Map();
+    let flagged = 0;
+    for (const r of rows) {
+        const reasons = new Set(r.flags ?? []);
+        if (reasons.size > 0) flagged++;
+        for (const reason of reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+    }
+    const parts = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([reason, n]) => `${reason}=${n}`);
+    return `Flags (drafts with each guardrail reason): ${parts.length > 0 ? parts.join(" ") : "none"}; flagged drafts ${flagged} of ${rows.length}`;
+}
+
 /** Last SAMPLE_LIMIT matching drafts per category; [] when nothing matches. */
 export function sampleBlock(title, categories, pick, chatIds, link) {
     const lines = [];
@@ -88,7 +101,7 @@ async function main() {
             orderBy: { createdAt: "asc" },
             select: {
                 id: true, threadId: true, category: true, outcome: true, createdAt: true, topicMessageId: true, latencyMs: true,
-                inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, humanReplyText: true,
+                inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, humanReplyText: true, flags: true,
             },
         })).map(({ humanReplyText, ...r }) => ({ ...r, answered: Boolean(humanReplyText) }));
 
@@ -147,6 +160,7 @@ async function main() {
         out.push(`Overall: median latency ${sec(allLat)}`);
         out.push(`Tokens: input ${totals.input}, output ${totals.output}, cache-read ${totals.cache}, cache-write ${totals.write}`);
         out.push(`Cost estimate: ${usd(cost(totals))} (input ${PRICE_INPUT_PER_MTOK}/M, output ${PRICE_OUTPUT_PER_MTOK}/M, cache-read ${PRICE_CACHE_READ_PER_MTOK}/M, cache-write ${PRICE_CACHE_WRITE_PER_MTOK}/M USD; check against the AWS price list)`);
+        out.push(flagCountsLine(rows));
 
         // Chat id only (no titles: they carry the photographer's name).
         const threadIds = [...new Set(rows.filter((r) => r.topicMessageId).map((r) => r.threadId))];

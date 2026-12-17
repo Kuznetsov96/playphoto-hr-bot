@@ -1150,6 +1150,8 @@ model SupportAiDraft {
   cacheReadTokens        Int?
   cacheWriteTokens       Int?
   latencyMs              Int?
+  /// Причини жорстких правил (person_name, money, link…), без тексту. Send з непорожнім — відмова.
+  flags                  String[]  @default([])
   createdAt              DateTime  @default(now())
   resolvedAt             DateTime?
 

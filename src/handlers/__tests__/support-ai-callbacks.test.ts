@@ -23,7 +23,7 @@ const REPLY = "Привіт! Зайди у вікно → Принтер → «�
 
 function setup(opts: { draft?: Any; thread?: Any; laterIn?: Any[] } = {}) {
     const thread: Any = { id: "t1", userId: "u1", chatId: BigInt(SUPPORT_CHAT), topicId: 77, title: "Бланк · Lviv · Dragon Park 2", status: "WAITING", escalatedToTelegramId: null, lastSupportAt: null, ...opts.thread };
-    const draft: Any = { id: DRAFT_ID, threadId: "t1", outcome: "SHOWN", reply: REPLY, sensitive: false, topicMessageId: 900, triggerTopicMessageIds: [501, 503], createdAt: DRAFTED_AT, ...opts.draft };
+    const draft: Any = { id: DRAFT_ID, threadId: "t1", outcome: "SHOWN", reply: REPLY, sensitive: false, flags: [], topicMessageId: 900, triggerTopicMessageIds: [501, 503], createdAt: DRAFTED_AT, ...opts.draft };
     const links: Any[] = [];
     const humanReplies: Any[] = [];
     const api: Any = { sendMessage: vi.fn(async () => ({ message_id: 7001 })) };
@@ -164,6 +164,18 @@ describe("✅ Send", () => {
         await supportAiCallback(ctx, deps);
         expect(api.sendMessage).not.toHaveBeenCalled();
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "⚠ Outdated, not sent", show_alert: true });
+    });
+
+    it("refuses server-side a sensitive or flagged draft (even if a stale card still shows Send)", async () => {
+        for (const over of [{ sensitive: true }, { flags: ["person_name"] }]) {
+            const { api, draft, links, deps } = setup({ draft: over });
+            const ctx = press(api, `sai:s:${DRAFT_ID}`);
+            await supportAiCallback(ctx, deps);
+            expect(api.sendMessage).not.toHaveBeenCalled();
+            expect(links).toEqual([]);
+            expect(draft.outcome).toBe("SHOWN");
+            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "⚠ Outdated, not sent", show_alert: true });
+        }
     });
 
     it("refuses a draft that is no longer SHOWN", async () => {
