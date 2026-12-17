@@ -172,6 +172,8 @@ async function main() {
         out.push("");
         out.push("Samples: no texts here (they would stay in SSM output); open the card link in Telegram.");
         out.push(...sampleBlock("SUPERSEDED samples (draft vs human reply)", categories, (r) => r.outcome === "SUPERSEDED" && r.answered, chatIds, topicLink));
+        // Перевірка хибних person_name: картки за посиланнями, без тексту тут.
+        out.push(...sampleBlock("person_name samples (flagged: check the card for a real name)", categories, (r) => r.flags?.includes("person_name"), chatIds, topicLink));
         out.push(...sampleBlock("HELD answered samples (autopilot held; draft vs first human reply)", categories, (r) => r.outcome === "HELD" && r.answered, chatIds, topicLink));
 
         let text = out.join("\n");

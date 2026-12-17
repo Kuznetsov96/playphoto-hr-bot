@@ -52,6 +52,14 @@ describe("weekly report samples carry no message texts", () => {
     });
 });
 
+describe("person_name samples (false-flag review)", () => {
+    it("links only, no text: sampleBlock picks drafts flagged person_name", () => {
+        const rows = [row({ flags: ["person_name"] }), row({ id: "d2", flags: ["money"] }), row({ id: "d3", flags: [] })];
+        const lines: string[] = sampleBlock("person_name samples", [["printer", rows]], (r: { flags?: string[] }) => r.flags?.includes("person_name"), new Map([["t1", SUPPORT_CHAT]]), link);
+        expect(lines).toEqual(["", "person_name samples", "[printer] (1 total, last 1)", "  2026-12-19 23:10 Kyiv | SUPERSEDED | draft cmj8x2k4h0000abcdefghijkl | https://t.me/c/1234567890/4321"]);
+    });
+});
+
 describe("flag counts per guardrail reason", () => {
     it("counts each reason once per draft, person_name included, most frequent first", () => {
         const rows = [{ flags: ["person_name", "money"] }, { flags: ["person_name"] }, { flags: [] }, { flags: ["link_in_hint"] }];

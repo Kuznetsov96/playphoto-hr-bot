@@ -92,6 +92,10 @@ async function send(ctx: MyContext, draftId: string, actor: { id: number; firstN
     }
     // Не надіслано — лок знімаємо: після помилки можна натиснути ще раз.
     await deps.releaseSendLock(draftId).catch(() => undefined);
+    if (result.kind === "manual") {
+        await ctx.answerCallbackQuery({ text: ADMIN_TEXTS["support-ai-ans-manual"], show_alert: true }).catch(() => undefined);
+        return;
+    }
     if (result.kind === "outdated") {
         if (result.collapse) await collapseHere(ctx, collapsedDraft("OUTDATED", result.reply));
         await ctx.answerCallbackQuery({ text: ADMIN_TEXTS["support-ai-ans-outdated"], show_alert: true }).catch(() => undefined);

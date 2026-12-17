@@ -174,7 +174,8 @@ describe("✅ Send", () => {
             expect(api.sendMessage).not.toHaveBeenCalled();
             expect(links).toEqual([]);
             expect(draft.outcome).toBe("SHOWN");
-            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "⚠ Outdated, not sent", show_alert: true });
+            expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "⚠ Needs a manual reply", show_alert: true });
+            expect(deps.releaseSendLock).toHaveBeenCalledWith(DRAFT_ID);
         }
     });
 

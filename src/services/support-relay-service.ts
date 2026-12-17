@@ -89,6 +89,8 @@ export type DraftDelivery =
     | { kind: "sent"; reply: string }
     /** `collapse` — Send сам закрив чернетку як OUTDATED: повідомлення згорнути (з текстом `reply`). */
     | { kind: "outdated"; collapse: boolean; reply?: string | null }
+    /** Чутлива чи з причинами жорстких правил — лише вручну, Send не надсилає. */
+    | { kind: "manual" }
     | { kind: "failed"; text: string };
 
 export type SupportAiHooks = {
@@ -423,8 +425,10 @@ export class SupportRelayService {
         const store = this.deps.supportAiDrafts;
         if (!store) throw new Error("Support AI drafts are not configured");
         const draft = await store.find(draftId);
+        if (!draft || draft.outcome !== "SHOWN") return { kind: "outdated", collapse: false };
         // Чутливе чи з порушенням правил — лише вручну, навіть якщо в старій картці ще є Send.
-        if (!draft || draft.outcome !== "SHOWN" || !draft.reply || draft.sensitive || (draft.flags ?? []).length > 0 || draft.topicMessageId === null) {
+        if (draft.sensitive || (draft.flags ?? []).length > 0) return { kind: "manual" };
+        if (!draft.reply || draft.topicMessageId === null) {
             return { kind: "outdated", collapse: false };
         }
         let thread = await this.deps.repo.findById(draft.threadId);
