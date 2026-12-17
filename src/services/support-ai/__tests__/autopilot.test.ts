@@ -445,7 +445,7 @@ describe("revertAutoReply", () => {
 
         expect(deps.revert).toHaveBeenCalledWith(DRAFT_ID, NOW);
         expect(page).toHaveBeenCalledWith(api, "t1", { telegramId: ON_CALL, label: "On-call" }, { id: 77, firstName: "Rina" });
-        expect(out).toEqual({ kind: "reverted", html: "↩ Auto-reply taken back by Rina\n<blockquote>Зайди у &lt;вікно&gt;</blockquote>" });
+        expect(out).toEqual({ kind: "reverted", html: "↩ Auto-reply taken back by Rina\n<blockquote expandable>Зайди у &lt;вікно&gt;</blockquote>" });
 
         deps.revert.mockResolvedValueOnce(null as Any);
         expect(await revertAutoReply(api, DRAFT_ID, { id: 77, firstName: "Rina" }, deps)).toEqual({ kind: "closed" });

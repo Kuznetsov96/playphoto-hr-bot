@@ -6,7 +6,7 @@ import logger from "../../core/logger.js";
 import prisma from "../../db/core.js";
 import type { NewLink } from "../../repositories/support-thread-repository.js";
 import type { EscalationPerson } from "../support-escalation-service.js";
-import { defaultCopilotDeps, DISMISS_CALLBACK, postDraft, renderDraft, showCopilotDraft, VOICE_HINT, type CopilotDeps, type DraftView, type RenderedDraft } from "./copilot.js";
+import { collapsedCard, defaultCopilotDeps, DISMISS_CALLBACK, postDraft, renderDraft, showCopilotDraft, VOICE_HINT, type CopilotDeps, type DraftView, type RenderedDraft } from "./copilot.js";
 import type { DraftResult } from "./drafter.js";
 import { redactForAi } from "./redact.js";
 import { claimPending, FOLLOW_UP_WINDOW_MS, followUpSince } from "./scheduler.js";
@@ -180,7 +180,7 @@ export function renderAutoSent(reply: string, draftId: string): RenderedDraft {
 }
 
 export function renderReverted(name: string, reply: string): string {
-    return `${ADMIN_TEXTS["support-ai-reverted-by"]({ name: escapeHtml(name) })}\n<blockquote>${escapeHtml(reply)}</blockquote>`;
+    return collapsedCard(ADMIN_TEXTS["support-ai-reverted-by"]({ name: escapeHtml(name) }), reply);
 }
 
 /** Текст фотографині цитатою до її останнього повідомлення, як звичайна відповідь з теми. */

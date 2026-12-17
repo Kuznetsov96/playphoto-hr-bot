@@ -8,7 +8,7 @@ vi.mock("../../../db/core.js", () => ({
     default: { supportAiDraft: { findUnique: findDraft, updateMany: updateDrafts }, supportThread: { findUnique: findThread } },
 }));
 
-const { renderDraft, showCopilotDraft, collapseStoredDraft, dismissDraft, COPY_TEXT_LIMIT } = await import("../copilot.js");
+const { renderDraft, showCopilotDraft, collapseStoredDraft, dismissDraft, collapsedCard, COPY_TEXT_LIMIT, MESSAGE_TEXT_LIMIT } = await import("../copilot.js");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -36,6 +36,38 @@ function buttons(rendered: { reply_markup?: Any }): Any[] {
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+const REPLY = "Привіт! Зайди у вікно → Принтер → «Чистка дюз» 💛";
+const withDraft = (status: string, reply = REPLY) => `${status}\n<blockquote expandable>${reply}</blockquote>`;
+
+describe("collapsedCard: status line + the draft as an expandable quote, no buttons", () => {
+    it("escapes the draft", () => {
+        expect(collapsedCard("✖ Draft superseded", "1 < 2 & <b>x</b>")).toBe("✖ Draft superseded\n<blockquote expandable>1 &lt; 2 &amp; &lt;b&gt;x&lt;/b&gt;</blockquote>");
+    });
+
+    it("no draft text (hint-only, voice, stale hold) — only the status line", () => {
+        expect(collapsedCard("✔ Answered", null)).toBe("✔ Answered");
+        expect(collapsedCard("✔ Answered", "")).toBe("✔ Answered");
+    });
+
+    it("stays within the 4096-character message limit: the quote is cut with «…»", () => {
+        expect(MESSAGE_TEXT_LIMIT).toBe(4096);
+        const long = "я".repeat(5000);
+        const html = collapsedCard("✖ Draft superseded", long);
+        const visible = html.replace(/<[^>]+>/g, "");
+        expect(visible.length).toBeLessThanOrEqual(4096);
+        expect(html.endsWith("…</blockquote>")).toBe(true);
+        // Обрізаємо видимий текст, а не HTML: «&amp;» — один знак для Telegram.
+        const amps = collapsedCard("✖ Draft superseded", "&".repeat(5000));
+        expect(amps.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").length).toBeLessThanOrEqual(4096);
+        expect(amps).not.toMatch(/&am…|&a…|&…/);
+    });
+
+    it("does not cut an emoji in half", () => {
+        const html = collapsedCard("✖ Draft superseded", "💛".repeat(3000));
+        expect(html).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
+    });
+});
 
 describe("renderDraft", () => {
     it("header, reply in a blockquote, hint; Send / Copy / ✖", () => {
@@ -138,13 +170,13 @@ describe("showCopilotDraft", () => {
     it("superseded between posting and recording → collapses its own message", async () => {
         const d = deps({ attachMessage: vi.fn(async () => false), outcomeOf: vi.fn(async () => "SUPERSEDED") });
         await showCopilotDraft(row, result(), thread, d);
-        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft superseded", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, withDraft("✖ Draft superseded"), { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     });
 
     it("outdated between posting and recording → outdated line", async () => {
         const d = deps({ attachMessage: vi.fn(async () => false), outcomeOf: vi.fn(async () => "OUTDATED") });
         await showCopilotDraft(row, result(), thread, d);
-        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft outdated", expect.anything());
+        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, withDraft("✖ Draft outdated"), expect.anything());
     });
 
     it("posting fails after the claim → row FAILED, not left SHOWN", async () => {
@@ -159,7 +191,7 @@ describe("showCopilotDraft", () => {
         const d = deps({ attachMessage: vi.fn(async () => { throw new Error("db down"); }) });
         await expect(showCopilotDraft(row, result(), thread, d)).resolves.toBeUndefined();
         expect(d.markFailed).toHaveBeenCalledWith(DRAFT_ID, new Date("2026-12-16T10:00:00Z"));
-        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft failed", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(d.api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, withDraft("✖ Draft failed"), { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     });
 
     it("…and marking FAILED or collapsing failing too is swallowed", async () => {
@@ -183,20 +215,26 @@ describe("showCopilotDraft", () => {
 
 describe("collapseStoredDraft (scheduler's close path)", () => {
     it("reads topicMessageId after the close, not the stale value from listOpen", async () => {
-        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 900 });
+        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 900, reply: REPLY });
         findThread.mockResolvedValueOnce({ chatId: BigInt(SUPPORT_CHAT) });
         const api: Any = { editMessageText: vi.fn(async () => true) };
         await collapseStoredDraft(DRAFT_ID, "SUPERSEDED", api);
-        expect(findDraft).toHaveBeenCalledWith({ where: { id: DRAFT_ID }, select: { threadId: true, topicMessageId: true } });
-        expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, "✖ Draft superseded", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(findDraft).toHaveBeenCalledWith({ where: { id: DRAFT_ID }, select: { threadId: true, topicMessageId: true, reply: true } });
+        // Чернетка лишається в картці: після відповіді людини її видно поруч з відповіддю.
+        expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 900, withDraft("✖ Draft superseded"), { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     });
 
-    it("answered held draft collapses to ✔ Answered", async () => {
-        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 910 });
+    it("answered held draft collapses to ✔ Answered with its draft; a held card without a draft (voice) — the line only", async () => {
+        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 910, reply: REPLY });
         findThread.mockResolvedValueOnce({ chatId: BigInt(SUPPORT_CHAT) });
         const api: Any = { editMessageText: vi.fn(async () => true) };
         await collapseStoredDraft(DRAFT_ID, "ANSWERED", api);
-        expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 910, "✔ Answered", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(api.editMessageText).toHaveBeenCalledWith(SUPPORT_CHAT, 910, withDraft("✔ Answered"), { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+
+        findDraft.mockResolvedValueOnce({ threadId: "t1", topicMessageId: 911, reply: null });
+        findThread.mockResolvedValueOnce({ chatId: BigInt(SUPPORT_CHAT) });
+        await collapseStoredDraft(DRAFT_ID, "ANSWERED", api);
+        expect(api.editMessageText).toHaveBeenLastCalledWith(SUPPORT_CHAT, 911, "✔ Answered", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
     });
 
     it("no message yet → nothing to edit (Copilot collapses its own)", async () => {
@@ -217,9 +255,10 @@ describe("collapseStoredDraft (scheduler's close path)", () => {
 describe("dismissDraft", () => {
     it("closes a shown or autopilot-held draft; anything else stays", async () => {
         const at = new Date("2026-12-18T10:00:00Z");
-        await expect(dismissDraft(DRAFT_ID, at)).resolves.toBe(true);
+        findDraft.mockResolvedValueOnce({ reply: REPLY });
+        await expect(dismissDraft(DRAFT_ID, at)).resolves.toEqual({ reply: REPLY });
         expect(updateDrafts).toHaveBeenCalledWith({ where: { id: DRAFT_ID, outcome: { in: ["SHOWN", "HELD"] } }, data: { outcome: "DISMISSED", resolvedAt: at } });
         updateDrafts.mockResolvedValueOnce({ count: 0 });
-        await expect(dismissDraft(DRAFT_ID, at)).resolves.toBe(false);
+        await expect(dismissDraft(DRAFT_ID, at)).resolves.toBeNull();
     });
 });

@@ -5,7 +5,7 @@ import logger from "../core/logger.js";
 import { getAdminRoleByTelegramId, hasPermission } from "../config/roles.js";
 import { ADMIN_TEXTS } from "../constants/admin-texts.js";
 import type { DraftDelivery } from "../services/support-relay-service.js";
-import { collapsedLine, dismissDraft, dismissedLine, renderSent } from "../services/support-ai/copilot.js";
+import { collapsedCard, collapsedDraft, dismissDraft, dismissedLine, renderSent } from "../services/support-ai/copilot.js";
 import type { RevertResult } from "../services/support-ai/autopilot.js";
 
 /**
@@ -26,7 +26,8 @@ export type SupportAiCallbackDeps = {
     acquireSendLock(draftId: string): Promise<boolean>;
     releaseSendLock(draftId: string): Promise<void>;
     sendDraft(api: Api, draftId: string, actor: { id: number; firstName: string }): Promise<DraftDelivery>;
-    dismiss(draftId: string, at: Date): Promise<boolean>;
+    /** Текст чернетки для згорнутої картки; null — вже надіслано чи закрито. */
+    dismiss(draftId: string, at: Date): Promise<{ reply: string | null } | null>;
     /** `SET support-ai:revert:<draftId> NX PX 30000`; false — хтось уже скасовує. */
     acquireRevertLock(draftId: string): Promise<boolean>;
     revert(api: Api, draftId: string, actor: { id: number; firstName: string }): Promise<RevertResult>;
@@ -92,7 +93,7 @@ async function send(ctx: MyContext, draftId: string, actor: { id: number; firstN
     // Не надіслано — лок знімаємо: після помилки можна натиснути ще раз.
     await deps.releaseSendLock(draftId).catch(() => undefined);
     if (result.kind === "outdated") {
-        if (result.collapse) await collapseHere(ctx, collapsedLine("OUTDATED"));
+        if (result.collapse) await collapseHere(ctx, collapsedDraft("OUTDATED", result.reply));
         await ctx.answerCallbackQuery({ text: ADMIN_TEXTS["support-ai-ans-outdated"], show_alert: true }).catch(() => undefined);
         return;
     }
@@ -100,11 +101,12 @@ async function send(ctx: MyContext, draftId: string, actor: { id: number; firstN
 }
 
 async function dismiss(ctx: MyContext, draftId: string, actor: { id: number; firstName: string }, deps: SupportAiCallbackDeps): Promise<void> {
-    if (!(await deps.dismiss(draftId, deps.now()))) {
+    const dismissed = await deps.dismiss(draftId, deps.now());
+    if (!dismissed) {
         await ctx.answerCallbackQuery(ADMIN_TEXTS["support-ai-ans-closed"]).catch(() => undefined);
         return;
     }
-    await collapseHere(ctx, dismissedLine(actor.firstName));
+    await collapseHere(ctx, collapsedCard(dismissedLine(actor.firstName), dismissed.reply));
     await ctx.answerCallbackQuery(ADMIN_TEXTS["support-ai-ans-dismissed"]).catch(() => undefined);
 }
 

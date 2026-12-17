@@ -14,6 +14,9 @@ import prisma from "../../db/core.js";
 /** Ліміт Bot API для `copy_text`; довша чернетка копіюється дотиком по `<code>`. */
 export const COPY_TEXT_LIMIT = 256;
 
+/** Ліміт тексту повідомлення Bot API (UTF-16 знаки видимого тексту, без тегів). */
+export const MESSAGE_TEXT_LIMIT = 4096;
+
 /** Підказка під голосовим чи кружечком: модель їх не чує. */
 export const VOICE_HINT = "Voice message — listen in the topic";
 
@@ -71,9 +74,33 @@ export function renderDraft(r: DraftView, draftId: string): RenderedDraft {
     };
 }
 
+/** Видимий текст HTML-рядка, як його рахує Telegram: без тегів, сутності — один знак. */
+function visibleLength(html: string): number {
+    return html.replace(/<[^>]*>/g, "").replace(/&(?:amp|lt|gt|quot);/g, "_").length;
+}
+
+/**
+ * Згорнута картка (будь-яка: superseded, answered, outdated, dismissed, sent, failed): рядок
+ * стану і чернетка цитатою, що розгортається, без кнопок. Так тижневий звіт веде на картку,
+ * де чернетка видна поруч із відповіддю людини. Немає тексту — лише рядок. Довга — обрізана «…»,
+ * щоб повідомлення лишилось у 4096 знаках.
+ */
+export function collapsedCard(statusHtml: string, reply: string | null | undefined): string {
+    if (!reply) return statusHtml;
+    const budget = MESSAGE_TEXT_LIMIT - visibleLength(statusHtml) - 1;
+    let text = reply;
+    if (text.length > budget) {
+        let cut = text.slice(0, Math.max(0, budget - 1));
+        // Не різати емодзі навпіл: висячий старший сурогат — геть.
+        if (/[\uD800-\uDBFF]$/u.test(cut)) cut = cut.slice(0, -1);
+        text = `${cut}…`;
+    }
+    return `${statusHtml}\n<blockquote expandable>${escapeHtml(text)}</blockquote>`;
+}
+
 /** Після Send: хто надіслав і що саме — розмова в темі читається без кнопок. */
 export function renderSent(senderFirstName: string, reply: string): string {
-    return `${ADMIN_TEXTS["support-ai-sent-by"]({ name: escapeHtml(senderFirstName) })}\n${quoted(reply, false)}`;
+    return collapsedCard(ADMIN_TEXTS["support-ai-sent-by"]({ name: escapeHtml(senderFirstName) }), reply);
 }
 
 export function collapsedLine(outcome: CollapseOutcome): string {
@@ -83,6 +110,11 @@ export function collapsedLine(outcome: CollapseOutcome): string {
 
 export function dismissedLine(firstName: string): string {
     return ADMIN_TEXTS["support-ai-collapsed-dismissed"]({ name: escapeHtml(firstName) });
+}
+
+/** Згортання на місці (Copilot сам згортає своє повідомлення): рядок стану + чернетка. */
+export function collapsedDraft(outcome: CollapseOutcome, reply: string | null | undefined): string {
+    return collapsedCard(collapsedLine(outcome), reply);
 }
 
 export async function postDraft(
@@ -101,7 +133,7 @@ export async function postDraft(
     return sent.message_id;
 }
 
-/** Повідомлення чернетки → один рядок без кнопок. Видалене чи вже таке саме — не помилка. */
+/** Повідомлення чернетки → згорнута картка без кнопок. Видалене чи вже таке саме — не помилка. */
 export async function collapseMessage(api: Api, chatId: number, topicMessageId: number, html: string): Promise<void> {
     try {
         await api.editMessageText(chatId, topicMessageId, html, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
@@ -159,14 +191,14 @@ export async function showCopilotDraft(
             logger.error({ err: markError, draftId: row.id }, "Support AI draft could not be marked failed");
         });
         // collapseMessage сам ковтає й журналює помилки Telegram.
-        await collapseMessage(deps.api, Number(thread.chatId), topicMessageId, ADMIN_TEXTS["support-ai-collapsed-failed"]);
+        await collapseMessage(deps.api, Number(thread.chatId), topicMessageId, collapsedCard(ADMIN_TEXTS["support-ai-collapsed-failed"], result.reply));
         return;
     }
     if (attached) return;
     // Людина відповіла чи фотографиня дописала між claim і записом номера: закривач
     // повідомлення ще не бачив — згортаємо самі.
     const outcome = await deps.outcomeOf(row.id);
-    await collapseMessage(deps.api, Number(thread.chatId), topicMessageId, collapsedLine(outcome === "OUTDATED" ? "OUTDATED" : "SUPERSEDED"));
+    await collapseMessage(deps.api, Number(thread.chatId), topicMessageId, collapsedDraft(outcome === "OUTDATED" ? "OUTDATED" : "SUPERSEDED", result.reply));
 }
 
 /** `claimPending` — із scheduler (єдиний вихід з PENDING); передає worker, щоб не було циклу імпортів. */
@@ -188,10 +220,15 @@ export function defaultCopilotDeps(api: Api, claim: CopilotDeps["claimPending"])
     };
 }
 
-/** ✖: SHOWN чи утримана автопілотом HELD → DISMISSED. false — чернетку вже надіслали чи закрили. */
-export async function dismissDraft(id: string, at: Date): Promise<boolean> {
+/**
+ * ✖: SHOWN чи утримана автопілотом HELD → DISMISSED; повертає текст чернетки для згорнутої
+ * картки. null — чернетку вже надіслали чи закрили.
+ */
+export async function dismissDraft(id: string, at: Date): Promise<{ reply: string | null } | null> {
     const { count } = await prisma.supportAiDraft.updateMany({ where: { id, outcome: { in: ["SHOWN", "HELD"] } }, data: { outcome: "DISMISSED", resolvedAt: at } });
-    return count > 0;
+    if (count === 0) return null;
+    const row = await prisma.supportAiDraft.findUnique({ where: { id }, select: { reply: true } });
+    return { reply: row?.reply ?? null };
 }
 
 let collapseApi: Api | null = null;
@@ -202,10 +239,10 @@ let collapseApi: Api | null = null;
  * якщо Copilot записав номер між читанням і закриттям.
  */
 export async function collapseStoredDraft(draftId: string, outcome: CollapseOutcome, api?: Api): Promise<void> {
-    const row = await prisma.supportAiDraft.findUnique({ where: { id: draftId }, select: { threadId: true, topicMessageId: true } });
+    const row = await prisma.supportAiDraft.findUnique({ where: { id: draftId }, select: { threadId: true, topicMessageId: true, reply: true } });
     if (!row?.topicMessageId) return;
     const thread = await prisma.supportThread.findUnique({ where: { id: row.threadId }, select: { chatId: true } });
     if (!thread) return;
     collapseApi ??= new Api(BOT_TOKEN);
-    await collapseMessage(api ?? collapseApi, Number(thread.chatId), row.topicMessageId, collapsedLine(outcome));
+    await collapseMessage(api ?? collapseApi, Number(thread.chatId), row.topicMessageId, collapsedDraft(outcome, row.reply));
 }

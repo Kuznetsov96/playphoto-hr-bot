@@ -85,8 +85,8 @@ export type SupportAiDraftStore = {
 
 export type DraftDelivery =
     | { kind: "sent"; reply: string }
-    /** `collapse` — Send сам закрив чернетку як OUTDATED: повідомлення згорнути. */
-    | { kind: "outdated"; collapse: boolean }
+    /** `collapse` — Send сам закрив чернетку як OUTDATED: повідомлення згорнути (з текстом `reply`). */
+    | { kind: "outdated"; collapse: boolean; reply?: string | null }
     | { kind: "failed"; text: string };
 
 export type SupportAiHooks = {
@@ -432,7 +432,7 @@ export class SupportRelayService {
         const humanReplied = Boolean(thread.lastSupportAt && thread.lastSupportAt > draft.createdAt);
         const newerQuestion = lastTrigger !== null && (await store.hasNewerQuestion(thread.id, lastTrigger));
         if (humanReplied || newerQuestion) {
-            return { kind: "outdated", collapse: await store.markOutdated(draft.id, this.deps.now()) };
+            return { kind: "outdated", collapse: await store.markOutdated(draft.id, this.deps.now()), reply: draft.reply };
         }
 
         const staffChatId = await this.deps.getStaffChatId(thread.userId);

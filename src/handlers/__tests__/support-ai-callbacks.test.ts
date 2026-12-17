@@ -85,9 +85,9 @@ function setup(opts: { draft?: Any; thread?: Any; laterIn?: Any[] } = {}) {
         releaseSendLock: vi.fn(async (id: string) => { locks.delete(id); }),
         sendDraft: (a: Any, id: string, actor: Any) => service.sendDraftToStaff(a, id, actor),
         dismiss: vi.fn(async () => {
-            if (draft.outcome !== "SHOWN") return false;
+            if (draft.outcome !== "SHOWN") return null;
             draft.outcome = "DISMISSED";
-            return true;
+            return { reply: draft.reply };
         }),
         acquireRevertLock: vi.fn(async (id: string) => {
             if (locks.has(`r:${id}`)) return false;
@@ -135,7 +135,7 @@ describe("✅ Send", () => {
         expect(draft.outcome).toBe("SENT_AS_IS");
         // onHumanReply бачить уже SENT_AS_IS — не перетирає на SUPERSEDED.
         expect(humanReplies).toEqual([{ text: REPLY, outcomeSeen: "SENT_AS_IS" }]);
-        expect(ctx.editMessageText).toHaveBeenCalledWith(`✅ Sent by Rina\n<blockquote>${REPLY}</blockquote>`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(ctx.editMessageText).toHaveBeenCalledWith(`✅ Sent by Rina\n<blockquote expandable>${REPLY}</blockquote>`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith("Sent.");
     });
 
@@ -152,7 +152,8 @@ describe("✅ Send", () => {
         expect(api.sendMessage).not.toHaveBeenCalled();
         expect(links).toEqual([]);
         expect(draft.outcome).toBe("OUTDATED");
-        expect(ctx.editMessageText).toHaveBeenCalledWith("✖ Draft outdated", expect.anything());
+        // Згорнута картка лишає чернетку: тижневий звіт веде сюди, текст читається в Telegram.
+        expect(ctx.editMessageText).toHaveBeenCalledWith(`✖ Draft outdated\n<blockquote expandable>${REPLY}</blockquote>`, expect.anything());
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: "⚠ Outdated, not sent", show_alert: true });
         expect(deps.releaseSendLock).toHaveBeenCalledWith(DRAFT_ID);
     });
@@ -212,7 +213,7 @@ describe("✖", () => {
         await supportAiCallback(ctx, deps);
         expect(draft.outcome).toBe("DISMISSED");
         expect(deps.dismiss).toHaveBeenCalledWith(DRAFT_ID, NOW);
-        expect(ctx.editMessageText).toHaveBeenCalledWith("✖ Draft dismissed by Rina", { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+        expect(ctx.editMessageText).toHaveBeenCalledWith(`✖ Draft dismissed by Rina\n<blockquote expandable>${REPLY}</blockquote>`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith("Dismissed.");
     });
 
