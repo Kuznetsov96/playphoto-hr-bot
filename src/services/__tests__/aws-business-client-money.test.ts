@@ -58,6 +58,26 @@ describe("AwsBusinessClient.employeeMoney", () => {
         );
     });
 
+    it("reads onlineTopUp when the webapp sends it, and a webapp without the field", async () => {
+        const { AwsBusinessClient } = await import("../aws-business-client.js");
+        const withTopUp = { ...body, onlineTopUp: { amount: "183.00", orders: 3 } };
+        vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(withTopUp), { status: 200 }));
+        await expect(new AwsBusinessClient().employeeMoney(ID, 1n)).resolves.toEqual(withTopUp);
+
+        vi.mocked(fetch).mockResolvedValueOnce(
+            new Response(JSON.stringify({ ...body, onlineTopUp: null }), { status: 200 }),
+        );
+        await expect(new AwsBusinessClient().employeeMoney(ID, 1n)).resolves.toMatchObject({ onlineTopUp: null });
+    });
+
+    it("rejects a malformed onlineTopUp", async () => {
+        const { AwsBusinessClient } = await import("../aws-business-client.js");
+        vi.mocked(fetch).mockResolvedValueOnce(
+            new Response(JSON.stringify({ ...body, onlineTopUp: { amount: "183", orders: 3 } }), { status: 200 }),
+        );
+        await expect(new AwsBusinessClient().employeeMoney(ID, 1n)).rejects.toThrow();
+    });
+
     it("rejects a response without salaryOwed", async () => {
         const { salaryOwed: _omit, ...rest } = body;
         vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify(rest), { status: 200 }));

@@ -360,6 +360,15 @@ const botMoneySchema = z.object({
     }).strict()),
     unassigned: botMoneyAmount,
     salaryOwed: botMoneyAmount,
+    /**
+     * Онлайн-доплата за замовлення гостей MAVKA: нарахована й ще не виплачена (окремо від
+     * `salaryOwed`, прийде найближчою виплатою). Optional: вебапп до цього поля мусить і далі
+     * читатися. `null` — нарахувань немає.
+     */
+    onlineTopUp: z.object({
+        amount: botMoneyAmount,
+        orders: z.number().int().positive(),
+    }).strict().nullable().optional(),
 }).strict();
 export type BotMoney = z.infer<typeof botMoneySchema>;
 

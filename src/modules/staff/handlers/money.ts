@@ -6,6 +6,7 @@ import { awsBusinessClient, type BotMoney } from "../../../services/aws-business
 import { ScreenManager } from "../../../utils/screen-manager.js";
 import { escapeHtml } from "../../../handlers/admin/utils.js";
 import logger from "../../../core/logger.js";
+import { ukPlural } from "../../../utils/uk-plural.js";
 
 /**
  * «Готівка і зарплата» (Посилання на оплату, етап 3): що фотограф має здати і
@@ -70,6 +71,13 @@ function buildMoneyScreen(money: BotMoney): { text: string; kb: InlineKeyboard }
     const sections = [handInLines.join("\n"), howTo.join("\n")];
     if (isPositive(money.salaryOwed)) {
         sections.push(STAFF_TEXTS["money-salary-owed"]({ amount: formatMoneyAmount(money.salaryOwed) }));
+    }
+    const topUp = money.onlineTopUp;
+    if (topUp && isPositive(topUp.amount)) {
+        sections.push(STAFF_TEXTS["money-online-topup"]({
+            amount: formatMoneyAmount(topUp.amount),
+            orders: `${topUp.orders} ${ukPlural(topUp.orders, { one: "замовлення", few: "замовлення", many: "замовлень" })}`,
+        }));
     }
     const nonEmpty = sections.filter((section) => section.length > 0);
     const body = nonEmpty.length > 0 ? nonEmpty.join("\n\n") : STAFF_TEXTS["money-all-clear"];
