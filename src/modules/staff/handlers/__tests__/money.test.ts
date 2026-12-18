@@ -197,6 +197,50 @@ describe("showStaffMoney", () => {
         expect(lastRender().text).toBe(money("<b>Готівка і зарплата</b>\n\nМи винні тобі: 340 грн"));
     });
 
+    it("онлайн-доплата — отдельной строкой под долгом, с числом заказов", async () => {
+        employeeMoney.mockResolvedValue({
+            handIn: [],
+            unassigned: "0.00",
+            salaryOwed: "340.00",
+            onlineTopUp: { amount: "1183.00", orders: 5 },
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toBe(money(
+            "<b>Готівка і зарплата</b>\n\nМи винні тобі: 340 грн\n\n" +
+            "Доплата за онлайн-замовлення гостей: 1 183 грн за 5 замовлень. Додамо до найближчої виплати.",
+        ));
+    });
+
+    it("только онлайн-доплата — не «ми нічого не винні»", async () => {
+        employeeMoney.mockResolvedValue({
+            handIn: [],
+            unassigned: "0.00",
+            salaryOwed: "0.00",
+            onlineTopUp: { amount: "61.00", orders: 1 },
+        });
+        const { showStaffMoney } = await import("../money.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toBe(money(
+            "<b>Готівка і зарплата</b>\n\n" +
+            "Доплата за онлайн-замовлення гостей: 61 грн за 1 замовлення. Додамо до найближчої виплати.",
+        ));
+    });
+
+    it("онлайн-доплаты нет (null или старый вебапп без поля) — экран прежний", async () => {
+        employeeMoney.mockResolvedValue({ handIn: [], unassigned: "0.00", salaryOwed: "0.00", onlineTopUp: null });
+        const { showStaffMoney } = await import("../money.js");
+        const { STAFF_TEXTS } = await import("../../../../constants/staff-texts.js");
+
+        await showStaffMoney(makeCtx());
+
+        expect(lastRender().text).toContain(STAFF_TEXTS["money-all-clear"]);
+    });
+
     it("всё нули → money-all-clear", async () => {
         employeeMoney.mockResolvedValue({ handIn: [], unassigned: "0.00", salaryOwed: "0.00" });
         const { showStaffMoney } = await import("../money.js");

@@ -854,6 +854,9 @@ Please check bot permissions (Manage Topics).`,
   "money-unassigned": (p: { amount: string; more?: boolean }) =>
     `До здачі ${p.more ? "ще " : ""}${p.amount} — реквізити уточни в керівника.`,
   "money-salary-owed": (p: { amount: string }) => `Ми винні тобі: ${p.amount}`,
+  /** Онлайн-доплата MAVKA: не входить у «Ми винні тобі», додається до найближчої виплати. */
+  "money-online-topup": (p: { amount: string; orders: string }) =>
+    `Доплата за онлайн-замовлення гостей: ${p.amount} за ${p.orders}. Додамо до найближчої виплати.`,
   /** Хоч один рядок має кнопку переказу. */
   "money-hand-in-hint": `Переказуй за кнопкою — сума й призначення вже вказані. Або скопіюй реквізити.`,
   /** Кнопок переказу немає — лише реквізити. */
