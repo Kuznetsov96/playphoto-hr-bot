@@ -1,0 +1,6 @@
+# Принятые риски сканера ECR: «CVE-ID ГГГГ-ММ-ДД причина». До даты включительно (UTC) находка не блокирует выкат.
+# Решение владельца 18.12.2026: busybox 1.38.0-r9 в node:22-alpine (Alpine 3.25), исправления в Alpine ещё нет.
+# Код не запускает sh/awk на чужом вводе и не качает по FTP. Убрать строки, когда выйдет busybox с исправлением.
+CVE-2026-38755 2027-01-15 busybox ash evalcommand heap overflow (DoS)
+CVE-2026-38753 2027-01-15 busybox awk awk_sub use-after-free (DoS)
+CVE-2026-124747 2027-01-15 busybox wget FTP resume heap overflow
