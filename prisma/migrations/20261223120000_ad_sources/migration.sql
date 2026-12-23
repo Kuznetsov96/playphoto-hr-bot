@@ -27,6 +27,7 @@ CREATE TABLE "HrDialog" (
     "enquiryPublicId" TEXT,
     "cardMessageId" INTEGER,
     "cardReservedAt" TIMESTAMP(3),
+    "cardAttempts" INTEGER NOT NULL DEFAULT 0,
     "cardTouchKey" TEXT,
 
     CONSTRAINT "HrDialog_pkey" PRIMARY KEY ("telegramId")

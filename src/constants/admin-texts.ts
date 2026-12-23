@@ -470,8 +470,10 @@ Deadline ${p.deadline}`,
   "ad-card-btn-not-candidate": `Not a candidate`,
   "ad-card-btn-other": `Other`,
   "ad-card-btn-open": `Open Enquiries`,
+  "ad-card-btn-open-sources": `Open Ad sources`,
   "ad-card-ans-saved": `Saved`,
   "ad-card-ans-failed": `Not saved. Try again.`,
+  "ad-card-ans-unconfirmed": `Could not confirm. Try again.`,
   "ad-card-ans-forbidden": `Only HR can use this card.`,
   "ad-card-ans-hired": `Not saved. This person is already hired and cannot be marked as not a candidate.`,
   "ad-card-ans-source-known": `Not saved. The source is already known from the link.`,
@@ -487,5 +489,13 @@ New enquiries are saved in the web app.`,
 
 New people who write to HR are not counted.
 Ask HR to connect the bot again: Telegram Settings → Chat Automation. Add the people you missed in Enquiries.`,
+  "ad-alert-username-changed": `<b>HR username has changed</b>
+
+Posts with the old link no longer lead to HR.
+Open Ad sources, copy the new link for each active post and update the posts.`,
+  "ad-alert-username-removed": `<b>HR account has no username</b>
+
+Posts with the old link no longer lead to HR, and new links to HR cannot be built.
+Ask HR to set the same username again in Telegram Settings. If it is taken, set a new one and update the posts.`,
   "hr-error-overlap": `✨ This time slot is already occupied. Please choose another window. 📅`
 };

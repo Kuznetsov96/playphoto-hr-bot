@@ -4,11 +4,12 @@ import logger from "../core/logger.js";
 import prisma from "../db/core.js";
 import type { AwsBusinessClient } from "../services/aws-business-client.js";
 import { inTurn } from "../utils/in-turn.js";
+import { kyivClock } from "../utils/kyiv-clock.js";
 import { tellHrUnreachable } from "./admin-alerts.js";
-import { renderAdCard } from "./card.js";
+import { renderAdCard, renderErasedCard } from "./card.js";
 import type { AdCard, AdTouchPayload, AdTouchResult } from "./contract.js";
 import { lockDialog } from "./dialog.js";
-import { deadline, editPrivate, isRefused, isUnreachable, sendPrivate, settled, type PrivateApi } from "./hr-chat.js";
+import { deadline, editPrivate, isDefiniteFailure, isRefused, isUnreachable, sendPrivate, settled, type PrivateApi } from "./hr-chat.js";
 import { describeError, type AdTouchDelivered } from "./outbox.js";
 
 /**
@@ -23,8 +24,13 @@ type CardClient = Pick<AwsBusinessClient, "pushAdTouch">;
 /** Меньше срока обработчика очереди (10 с). */
 const TELEGRAM_MS = 6_000;
 const READ_MS = 3_000;
-/** Дольше любой живой отправки: такая отметка осталась от упавшего процесса. */
-const RESERVED_MS = 60_000;
+const NOT_CANDIDATE = "NOT_CANDIDATE";
+/**
+ * Через сколько пробовать снова, когда Telegram не ответил или бот упал: сообщение могло дойти, и
+ * каждая такая попытка может оставить у HR строку без кнопок. После последней больше не шлём.
+ */
+const ATTEMPT_PAUSES_MS = [60_000, 600_000, 3_600_000];
+const MAX_ATTEMPTS = ATTEMPT_PAUSES_MS.length + 1;
 
 class CardBusyError extends Error {
     override name = "CardBusyError";
@@ -35,28 +41,28 @@ export const cardTurn = <T>(person: bigint | string, work: () => Promise<T>): Pr
 
 /** Бросает только то, что поможет повтор: очередь касаний вызовет снова. */
 export function createCardDelivery(api: PrivateApi, client: CardClient): AdTouchDelivered {
-    return async (touch, { enquiry }) => {
-        // Пришедших через бота ведёт воронка.
-        if (enquiry?.channel !== "HR") return;
-        await cardTurn(BigInt(touch.telegramId), () => deliver(api, client, touch, enquiry));
+    return async (touch, result) => {
+        // Пришедших через бота ведёт воронка. «Не кандидат» без карточки ничего не меняет.
+        if (result.enquiry ? result.enquiry.channel !== "HR" : result.skipped !== NOT_CANDIDATE) return;
+        await cardTurn(BigInt(touch.telegramId), () => deliver(api, client, touch, result));
     };
 }
 
-async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayload, enquiry: AdCard): Promise<void> {
-    const telegramId = BigInt(touch.telegramId);
-    const dialog = await prisma.hrDialog.findUnique({ where: { telegramId } });
+async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayload, result: AdTouchResult): Promise<void> {
+    const dialog = await prisma.hrDialog.findUnique({ where: { telegramId: BigInt(touch.telegramId) } });
     // Опоздавшее касание прошлого разговора: карточка по нему уже была.
     if (!dialog || new Date(touch.at) < dialog.startedAt) return;
+    const publicId = result.enquiry?.publicId ?? dialog.enquiryPublicId;
     try {
-        if (dialog.cardMessageId === null) await sendCard(api, touch, enquiry);
-        else await refreshCard(api, client, dialog.cardMessageId, touch);
+        if (dialog.cardMessageId !== null) await refreshCard(api, client, dialog, dialog.cardMessageId, touch, result);
+        else if (result.enquiry) await sendCard(api, touch, result.enquiry);
     } catch (error) {
         const reason = describeError(error);
         if (isUnreachable(error)) {
-            logger.warn({ event: "ad_card.hr_unreachable", publicId: enquiry.publicId, reason }, "HR cannot be reached, card not sent");
+            logger.warn({ event: "ad_card.hr_unreachable", publicId, reason }, "HR cannot be reached, card not sent");
             await tellHrUnreachable(api);
         } else if (isRefused(error)) {
-            logger.error({ event: "ad_card.refused", publicId: enquiry.publicId, reason }, "Telegram refused the card");
+            logger.error({ event: "ad_card.refused", publicId, reason }, "Telegram refused the card");
         } else {
             throw error;
         }
@@ -65,50 +71,73 @@ async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayloa
 
 async function sendCard(api: PrivateApi, touch: AdTouchPayload, card: AdCard): Promise<void> {
     const telegramId = BigInt(touch.telegramId);
-    const reservedAt = new Date();
-    const reserved = await writeDialog(
-        {
-            telegramId, cardMessageId: null,
-            OR: [{ cardReservedAt: null }, { cardReservedAt: { lt: new Date(reservedAt.getTime() - RESERVED_MS) } }],
-        },
-        telegramId,
-        { enquiryPublicId: card.publicId, cardTouchKey: touch.key, cardReservedAt: reservedAt },
-    );
-    if (!reserved) throw new CardBusyError();
-
+    const reservation = await reserve(telegramId, { enquiryPublicId: card.publicId, cardTouchKey: touch.key });
+    if (reservation === null) {
+        logger.error({ event: "ad_card.gave_up", publicId: card.publicId, attempts: MAX_ATTEMPTS }, "Telegram does not confirm the card, not sending again");
+        return;
+    }
+    const ours = { telegramId, cardReservedAt: reservation.at };
     const { text, keyboard } = renderAdCard(card, touch.telegramId);
     const signal = deadline(TELEGRAM_MS);
     let messageId: number;
     try {
         messageId = await sendPrivate(api, hrChat(), text, null, signal);
-        await writeDialog({ telegramId, cardReservedAt: reservedAt }, telegramId, { cardMessageId: messageId, cardReservedAt: null });
     } catch (error) {
-        // Место свободно сразу, повтор не ждёт минуту. База недоступна — освободит срок.
-        await writeDialog({ telegramId, cardReservedAt: reservedAt }, telegramId, { cardReservedAt: null }).catch(() => undefined);
+        // Точно не дошло — место свободно сразу. Неизвестно — остаётся занятым на паузу.
+        if (isDefiniteFailure(error)) await writeDialog(ours, telegramId, { cardReservedAt: null, cardAttempts: reservation.attempts - 1 });
         throw error;
     }
+    // Место уже не наше: карточку ведёт кто-то другой, вторая с кнопками не нужна.
+    if (!(await writeDialog(ours, telegramId, { cardMessageId: messageId, cardReservedAt: null }))) throw new CardBusyError();
     await settled(api.editMessageReplyMarkup(hrChat(), messageId, { reply_markup: keyboard }, signal));
     logger.info({ event: "ad_card.sent", publicId: card.publicId }, "HR card sent");
 }
 
+/** Занимает место. Занято или пауза не прошла — ошибка, `null` — попытки кончились. */
+function reserve(telegramId: bigint, data: Partial<HrDialog>): Promise<{ at: Date; attempts: number } | null> {
+    return prisma.$transaction(async (tx) => {
+        await lockDialog(tx, telegramId);
+        const row = await tx.hrDialog.findUnique({ where: { telegramId } });
+        if (!row || row.cardMessageId !== null) throw new CardBusyError();
+        if (row.cardAttempts >= MAX_ATTEMPTS) return null;
+        const at = new Date();
+        const pauseMs = ATTEMPT_PAUSES_MS[Math.max(row.cardAttempts - 1, 0)]!;
+        if (row.cardReservedAt && at.getTime() < row.cardReservedAt.getTime() + pauseMs) throw new CardBusyError();
+        const attempts = row.cardAttempts + 1;
+        await tx.hrDialog.update({ where: { telegramId }, data: { ...data, cardReservedAt: at, cardAttempts: attempts } });
+        return { at, attempts };
+    });
+}
+
 /** Ответ касания мог устареть, пока HR нажимал кнопку: состояние читаем заново. */
-async function refreshCard(api: PrivateApi, client: CardClient, messageId: number, touch: AdTouchPayload): Promise<void> {
-    const card = await readCard(client, touch.telegramId, touch.key);
-    if (!card) return;
-    const telegramId = BigInt(touch.telegramId);
-    // После слияния обращение другое, а человек и карточка те же.
-    await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: card.publicId, cardTouchKey: touch.key });
-    const { text, keyboard } = renderAdCard(card, touch.telegramId);
-    await editPrivate(api, hrChat(), messageId, text, keyboard, deadline(TELEGRAM_MS));
+async function refreshCard(
+    api: PrivateApi, client: CardClient, dialog: HrDialog, messageId: number, touch: AdTouchPayload, delivered: AdTouchResult,
+): Promise<void> {
+    const result = delivered.enquiry ? await readCard(client, touch.telegramId, touch.key) : delivered;
+    const { telegramId } = dialog;
+    if (result.enquiry) {
+        // После слияния обращение другое, а человек и карточка те же.
+        await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: result.enquiry.publicId, cardTouchKey: touch.key });
+    }
+    const shown = renderResult(result, dialog);
+    if (shown) await editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS));
 }
 
 /**
  * Отдельного чтения обращения у вебаппа нет, но на повтор доставленного касания он ничего не
- * меняет и отвечает нынешним состоянием. `null` — «не кандидат» или обращения уже нет.
+ * меняет и отвечает нынешним состоянием.
  */
-export async function readCard(client: CardClient, telegramId: string, key: string): Promise<AdCard | null> {
-    const { enquiry }: AdTouchResult = await client.pushAdTouch({ key, telegramId, channel: "HR", at: new Date().toISOString() }, READ_MS);
-    return enquiry;
+export function readCard(client: CardClient, telegramId: string, key: string): Promise<AdTouchResult> {
+    return client.pushAdTouch({ key, telegramId, channel: "HR", at: new Date().toISOString() }, READ_MS);
+}
+
+/** Как теперь выглядит карточка; `null` — вебаппу сказать о ней нечего. */
+export function renderResult(
+    { enquiry, skipped }: AdTouchResult, dialog: Pick<HrDialog, "telegramId" | "enquiryPublicId" | "startedAt"> | null,
+): ReturnType<typeof renderAdCard> | null {
+    if (enquiry) return renderAdCard(enquiry, dialog ? String(dialog.telegramId) : undefined);
+    if (skipped !== NOT_CANDIDATE || !dialog?.enquiryPublicId) return null;
+    return renderErasedCard(dialog.enquiryPublicId, kyivClock(dialog.startedAt).day);
 }
 
 const hrChat = (): number => {

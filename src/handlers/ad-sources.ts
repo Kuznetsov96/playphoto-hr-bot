@@ -1,10 +1,11 @@
+import type { HrDialog } from "@prisma/client";
 import { Composer } from "grammy";
 import { deadline, editPrivate, settled } from "../ad-sources/hr-chat.js";
-import { parsePress, renderAdCard, type AdPress } from "../ad-sources/card.js";
-import { cardTurn, readCard } from "../ad-sources/card-delivery.js";
-import type { AdCard } from "../ad-sources/contract.js";
+import { parsePress, platformLabel, type AdPress } from "../ad-sources/card.js";
+import { cardTurn, readCard, renderResult } from "../ad-sources/card-delivery.js";
+import type { AdTouchResult } from "../ad-sources/contract.js";
 import { describeError } from "../ad-sources/outbox.js";
-import { ADMIN_IDS, HR_BUSINESS_TELEGRAM_ID } from "../config.js";
+import { ADMIN_IDS, HR_BUSINESS_TELEGRAM_ID, HR_INTAKE_ENABLED } from "../config.js";
 import { ADMIN_TEXTS } from "../constants/admin-texts.js";
 import logger from "../core/logger.js";
 import prisma from "../db/core.js";
@@ -16,6 +17,8 @@ type PressClient = Pick<AwsBusinessClient, "setAdDecision" | "setAdPlatform" | "
 /** Telegram ждёт ответа на нажатие недолго. */
 const SAVE_MS = 8_000;
 const EDIT_MS = 5_000;
+/** Отвечает прокси, а не вебапп: сохранилось ли, неизвестно. */
+const UNCERTAIN = [502, 504];
 
 /** Отказы, после которых карточку надо показать заново, и что о них сказать. */
 const REFUSALS: Record<string, string> = {
@@ -28,6 +31,7 @@ const REFUSALS: Record<string, string> = {
 export function createAdSourceHandlers(client: PressClient): Composer<MyContext> {
     const composer = new Composer<MyContext>();
     composer.callbackQuery(/^ad:/u, async (ctx) => {
+        if (!HR_INTAKE_ENABLED) return answer(ctx, ADMIN_TEXTS["admin-notification-expired"]);
         if (ctx.from.id !== HR_BUSINESS_TELEGRAM_ID && !ADMIN_IDS.includes(ctx.from.id)) {
             return answer(ctx, ADMIN_TEXTS["ad-card-ans-forbidden"]);
         }
@@ -38,8 +42,8 @@ export function createAdSourceHandlers(client: PressClient): Composer<MyContext>
             return answer(ctx, ADMIN_TEXTS["admin-notification-expired"]);
         }
         try {
-            const dialog = await prisma.hrDialog.findFirst({ where: { enquiryPublicId: press.publicId } });
-            await cardTurn(dialog?.telegramId ?? press.publicId, () => handle(ctx, client, press, dialog));
+            const dialog = await findDialog(press, message);
+            await cardTurn(dialog?.telegramId ?? press.publicId, () => handle(ctx, client, press));
         } catch (error) {
             logger.warn({ event: "ad_card.press_failed", publicId: press.publicId, reason: describeError(error) }, "HR card press failed");
             await answer(ctx, ADMIN_TEXTS["ad-card-ans-failed"], true);
@@ -50,33 +54,60 @@ export function createAdSourceHandlers(client: PressClient): Composer<MyContext>
 
 export const adSourceHandlers = createAdSourceHandlers(awsBusinessClient);
 
-type Dialog = { telegramId: bigint; cardTouchKey: string | null } | null;
+/** Карточка HR — по номеру сообщения: после слияния на старой кнопке прежнее обращение. */
+async function findDialog({ publicId }: AdPress, message: { chat: { id: number }; message_id: number }): Promise<HrDialog | null> {
+    const byCard = message.chat.id === HR_BUSINESS_TELEGRAM_ID
+        ? await prisma.hrDialog.findFirst({ where: { cardMessageId: message.message_id } })
+        : null;
+    return byCard ?? prisma.hrDialog.findFirst({ where: { enquiryPublicId: publicId } });
+}
 
-/** Бросает, только если решение не сохранено. */
-async function handle(ctx: MyContext, client: PressClient, press: AdPress, dialog: Dialog): Promise<void> {
-    let card: AdCard | null;
+/** Бросает, только если решение точно не сохранено. */
+async function handle(ctx: MyContext, client: PressClient, press: AdPress): Promise<void> {
+    const message = ctx.callbackQuery!.message!;
+    // Пока ждали очередь, касание могло обновить карточку.
+    const dialog = await findDialog(press, message);
+    let result: AdTouchResult | null;
     try {
-        card = "decision" in press
+        const enquiry = "decision" in press
             ? await client.setAdDecision(press.publicId, press.decision, SAVE_MS)
             : await client.setAdPlatform(press.publicId, press.platformCode, SAVE_MS);
         await answer(ctx, ADMIN_TEXTS["ad-card-ans-saved"]);
+        result = { enquiry, created: false, skipped: null };
     } catch (error) {
-        const code = error instanceof AwsBusinessApiError ? error.code ?? "" : "";
+        const { status, code = "" } = error instanceof AwsBusinessApiError ? error : { status: undefined };
+        const read = async () => dialog?.cardTouchKey
+            ? readCard(client, String(dialog.telegramId), dialog.cardTouchKey).catch(() => null)
+            : null;
         if (code === "AD_ENQUIRY_NOT_FOUND") {
             await answer(ctx, ADMIN_TEXTS["ad-card-gone"]);
-            return quietly(press, () => closeCard(ctx));
+            const showsAnother = dialog?.cardMessageId === message.message_id && dialog.enquiryPublicId !== press.publicId;
+            if (!showsAnother) return quietly(press, () => closeCard(ctx));
+            result = await read();
+        } else if (REFUSALS[code]) {
+            await answer(ctx, REFUSALS[code], true);
+            result = await read();
+        } else if (status === undefined || UNCERTAIN.includes(status)) {
+            logger.warn({ event: "ad_card.save_unconfirmed", publicId: press.publicId, reason: describeError(error) }, "HR card press not confirmed");
+            result = await read();
+            if (!result) return answer(ctx, ADMIN_TEXTS["ad-card-ans-unconfirmed"], true);
+            const saved = isSaved(ctx, press, result);
+            await answer(ctx, ADMIN_TEXTS[saved ? "ad-card-ans-saved" : "ad-card-ans-failed"], !saved);
+        } else {
+            throw error;
         }
-        const refusal = REFUSALS[code];
-        if (!refusal) throw error;
-        await answer(ctx, refusal, true);
-        if (!dialog?.cardTouchKey) return;
-        const { telegramId, cardTouchKey } = dialog;
-        card = await readCard(client, String(telegramId), cardTouchKey).catch(() => null);
     }
-    if (!card) return;
-    const { text, keyboard } = renderAdCard(card, dialog ? String(dialog.telegramId) : undefined);
-    const { chat, message_id: messageId } = ctx.callbackQuery!.message!;
-    await quietly(press, () => editPrivate(ctx.api, chat.id, messageId, text, keyboard, deadline(EDIT_MS)));
+    const shown = result && renderResult(result, dialog);
+    if (shown) await quietly(press, () => editPrivate(ctx.api, message.chat.id, message.message_id, shown.text, shown.keyboard, deadline(EDIT_MS)));
+}
+
+/** Стоит ли в вебаппе то, что нажали. Код площадки карточка не отдаёт, поэтому сверяем подпись кнопки. */
+function isSaved(ctx: MyContext, press: AdPress, { enquiry, skipped }: AdTouchResult): boolean {
+    if ("decision" in press) return (enquiry ? enquiry.decision : skipped) === press.decision;
+    const { data, message } = ctx.callbackQuery!;
+    const buttons = message && "reply_markup" in message ? message.reply_markup?.inline_keyboard.flat() ?? [] : [];
+    const pressed = buttons.find((button) => "callback_data" in button && button.callback_data === data);
+    return pressed !== undefined && enquiry?.platformName != null && platformLabel(enquiry.platformName) === pressed.text;
 }
 
 /** Обращение слили или удалили: прежний текст остаётся, кнопки уходят. */

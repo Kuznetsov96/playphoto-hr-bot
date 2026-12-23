@@ -6,7 +6,7 @@ import { systemStateRepository } from "../repositories/system-state-repository.j
 import { awsBusinessClient } from "../services/aws-business-client.js";
 import { within } from "../utils/within.js";
 import type { AdConnection } from "./contract.js";
-import { noticeConnection } from "./admin-alerts.js";
+import { noticeConnection } from "./connection-alerts.js";
 import { describeError } from "./outbox.js";
 
 /**
@@ -92,6 +92,21 @@ export function noticeHrUsername(user: User, at: Date): void {
     const username = user.username ?? null;
     if (username === current.username) current.seenAt = at.getTime();
     else setCurrent({ ...current, username, seenAt: at.getTime() });
+}
+
+/**
+ * Какой ник у HR сейчас. Обновление могло опоздать и вернуть старый — тогда ответ исправляет и нас,
+ * и вебапп. `undefined` — спросить не о чем или за это время узнали новее. Сбой Telegram бросает.
+ */
+export async function confirmHrUsername(api: ConnectionApi): Promise<string | null | undefined> {
+    if (!current?.enabled) return undefined;
+    const asked = current;
+    const askedAt = Date.now();
+    const { user } = await askOnce(asked.id, api);
+    if (current !== asked || user.id !== HR_BUSINESS_TELEGRAM_ID) return undefined;
+    const username = user.username ?? null;
+    if (username !== current.username) setCurrent({ ...current, username, seenAt: askedAt });
+    return username;
 }
 
 /**

@@ -6,7 +6,7 @@ import type { AwsBusinessClient } from "../services/aws-business-client.js";
 import { kyivClock } from "../utils/kyiv-clock.js";
 import { tellHrUnreachable } from "./admin-alerts.js";
 import { openEnquiries, renderReminder } from "./card.js";
-import { deadline, editPrivate, isRefused, isUnreachable, sendPrivate, type PrivateApi } from "./hr-chat.js";
+import { deadline, editPrivate, isDefiniteFailure, isRefused, isUnreachable, sendPrivate, type PrivateApi } from "./hr-chat.js";
 import { describeError } from "./outbox.js";
 
 /** Раз в день в 10:00 по Киеву: люди без решения три дня, одним сообщением и по одному разу. */
@@ -16,10 +16,19 @@ const FROM_MINUTE = 10 * 60;
 /** Бот или вебапп лежали утром — напоминаем позже, но не на ночь. */
 const UNTIL_MINUTE = 20 * 60;
 const MAX_PEOPLE = 20;
-const TELEGRAM_MS = 10_000;
+/** Ждём долго: молчание — не отказ, а повтор заголовка HR увидит. */
+const TELEGRAM_MS = 60_000;
+const MAX_ATTEMPTS = 2;
+const ATTEMPT_PAUSE_MINUTES = 30;
 
-/** `listed` — список у HR, вебапп об этом ещё не знает. */
-type Reminder = { day: string; stage: "sent" | "listed" | "done"; messageId?: number; publicIds?: string[] };
+/**
+ * `sending` — заголовок отправляли, ответа нет: `attempts` раз, последний в `minute`.
+ * `listed` — список у HR, вебапп об этом ещё не знает.
+ */
+type Reminder = {
+    day: string; stage: "sending" | "sent" | "listed" | "done";
+    attempts?: number; minute?: number; messageId?: number; publicIds?: string[];
+};
 type ReminderClient = Pick<AwsBusinessClient, "overdueAdEnquiries" | "markAdReminded">;
 
 /**
@@ -35,6 +44,16 @@ export async function remindHr(api: PrivateApi, client: ReminderClient, now = ne
     if (state?.stage === "listed") state = await confirm(client, state);
     if (state?.day === day && state.stage === "done") return;
     if (minute < FROM_MINUTE || minute >= UNTIL_MINUTE) return;
+    const today = state?.day === day ? state : null;
+    const attempts = today?.attempts ?? 0;
+    if (today?.stage === "sending") {
+        if (minute < (today.minute ?? 0) + ATTEMPT_PAUSE_MINUTES) return;
+        if (attempts >= MAX_ATTEMPTS) {
+            // Люди не отмечены и придут завтра.
+            logger.error({ event: "ad_reminder.gave_up", attempts }, "HR reminder: Telegram does not answer");
+            return save({ day, stage: "done" });
+        }
+    }
 
     const { items } = await client.overdueAdEnquiries();
     if (items.length === 0) return save({ day, stage: "done" });
@@ -43,9 +62,16 @@ export async function remindHr(api: PrivateApi, client: ReminderClient, now = ne
     const { heading, text } = renderReminder(people, items.length > people.length, await telegramIds(publicIds));
     const keyboard = openEnquiries("NO_DECISION");
     try {
-        let messageId = state?.day === day ? state.messageId : undefined;
+        let messageId = today?.messageId;
         if (messageId === undefined) {
-            messageId = await sendPrivate(api, HR_BUSINESS_TELEGRAM_ID, heading, keyboard, deadline(TELEGRAM_MS));
+            // Отметка до отправки: упавший или не дождавшийся бот не начнёт слать заново каждую минуту.
+            await save({ day, stage: "sending", attempts: attempts + 1, minute });
+            try {
+                messageId = await sendPrivate(api, HR_BUSINESS_TELEGRAM_ID, heading, keyboard, deadline(TELEGRAM_MS));
+            } catch (error) {
+                if (isDefiniteFailure(error)) await save({ day, stage: "sending", attempts, minute: minute - ATTEMPT_PAUSE_MINUTES });
+                throw error;
+            }
             await save({ day, stage: "sent", messageId });
         }
         await editPrivate(api, HR_BUSINESS_TELEGRAM_ID, messageId, text, keyboard, deadline(TELEGRAM_MS));

@@ -7,13 +7,13 @@ import { labels } from "./helpers/fake-telegram.js";
 import { CHOICES, ENQUIRY, makeCard } from "./helpers/fake-webapp.js";
 
 const unknown = { platformName: null, variantLetter: null, platformChoices: CHOICES };
-const DECISIONS = ["Suitable", "Not suitable", "Not a candidate"];
+const DECISIONS = [["Suitable", "Not suitable"], ["Not a candidate"]];
 
 describe("карточка HR", () => {
     it("текст и кнопки точно по спеке", () => {
         const { text, keyboard } = renderAdCard(makeCard(), "111");
         expect(text).toBe("New enquiry: Оля, @olya\nБорщагівка · variant A · 23.12");
-        expect(labels(keyboard.inline_keyboard)).toEqual([DECISIONS]);
+        expect(labels(keyboard.inline_keyboard)).toEqual(DECISIONS);
     });
 
     it("вариант неизвестен — его просто нет", () => {
@@ -23,23 +23,23 @@ describe("карточка HR", () => {
     it("источник неизвестен: сверху площадки по две и Other со ссылкой на Enquiries", () => {
         const { text, keyboard } = renderAdCard(makeCard(unknown));
         expect(text).toBe("New enquiry: Оля, @olya\nUnknown source · 23.12");
-        expect(labels(keyboard.inline_keyboard)).toEqual([["Борщагівка", "Позняки"], ["OLX"], ["Other"], DECISIONS]);
+        expect(labels(keyboard.inline_keyboard)).toEqual([["Борщагівка", "Позняки"], ["OLX"], ["Other"], ...DECISIONS]);
         expect(keyboard.inline_keyboard[2]![0]).toEqual({
             text: "Other", url: "https://webapp.playphoto.com.ua/owner/recruiting/ad-sources/enquiries?filter=UNKNOWN",
         });
     });
 
     it.each([
-        ["SUITABLE", ["✓ Suitable", "Not suitable", "Not a candidate"]],
-        ["NOT_SUITABLE", ["Suitable", "✓ Not suitable", "Not a candidate"]],
+        ["SUITABLE", [["✓ Suitable", "Not suitable"], ["Not a candidate"]]],
+        ["NOT_SUITABLE", [["Suitable", "✓ Not suitable"], ["Not a candidate"]]],
     ] as const)("решение %s отмечено, остальные кнопки на месте", (decision, expected) => {
-        expect(labels(renderAdCard(makeCard({ decision })).keyboard.inline_keyboard)).toEqual([expected]);
+        expect(labels(renderAdCard(makeCard({ decision })).keyboard.inline_keyboard)).toEqual(expected);
     });
 
     it("не кандидат: имени уже нет, площадку не спрашиваем", () => {
         const { text, keyboard } = renderAdCard(makeCard({ ...unknown, platformChoices: [], name: null, username: null, decision: "NOT_CANDIDATE" }), "111");
         expect(text).toBe("New enquiry: Name erased\nUnknown source · 23.12");
-        expect(labels(keyboard.inline_keyboard)).toEqual([["Suitable", "Not suitable", "✓ Not a candidate"]]);
+        expect(labels(keyboard.inline_keyboard)).toEqual([["Suitable", "Not suitable"], ["✓ Not a candidate"]]);
     });
 
     it("имя, ник и площадка экранируются; в кнопке экранирования нет", () => {

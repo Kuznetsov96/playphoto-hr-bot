@@ -299,4 +299,38 @@ describe("подключение", () => {
         await tick();
         expect(putAdConnection.mock.calls.map(([sent]) => sent.username)).toEqual(["hr_new", "hr_newest"]);
     });
+
+    describe("ник по вопросу", () => {
+        const ask = (answer: () => Promise<any>) => module.confirmHrUsername({ getBusinessConnection: answer });
+
+        it("опоздавшее обновление вернуло старый ник: ответ Telegram исправляет и нас, и вебапп", async () => {
+            await module.takeConnectionUpdate(connection({ user: user("hr_old") }));
+            expect(await ask(async () => connection({ user: user("hr_new") }))).toBe("hr_new");
+            await tick();
+            expect(putAdConnection.mock.calls.map(([sent]) => sent.username)).toEqual(["hr_old", "hr_new"]);
+            expect(logged()).not.toMatch(/hr_old|hr_new/u);
+        });
+
+        it("нет подключения, оно выключено или за время вопроса узнали новее: ответа нет", async () => {
+            const never = vi.fn();
+            expect(await ask(never)).toBeUndefined();
+            await module.takeConnectionUpdate(connection({ is_enabled: false }));
+            expect(await ask(never)).toBeUndefined();
+            expect(never).not.toHaveBeenCalled();
+            await module.takeConnectionUpdate(connection());
+            expect(await ask(async () => {
+                module.noticeHrUsername(user("hr_newest"), later());
+                return connection();
+            })).toBeUndefined();
+            await tick();
+            expect(putAdConnection).toHaveBeenLastCalledWith(expect.objectContaining({ username: "hr_newest" }));
+        });
+
+        it("Telegram отказал: ошибка доходит до вызывающего, состояние прежнее", async () => {
+            await module.takeConnectionUpdate(connection());
+            await tick();
+            await expect(ask(async () => { throw new Error("502"); })).rejects.toThrow();
+            expect(reported()).toEqual([true]);
+        });
+    });
 });

@@ -7,7 +7,7 @@ const DAY = 86_400_000;
 const at = (ms: number) => new Date(START + ms);
 const row = (fields: object = {}) => ({
     telegramId: 111n, startedAt: at(0), startedBy: "IN" as const, incomingCount: 1, lastAt: at(0),
-    resolvedAt: null, enquiryPublicId: "e1", cardMessageId: 5, cardReservedAt: null, cardTouchKey: "k", ...fields,
+    resolvedAt: null, enquiryPublicId: "e1", cardMessageId: 5, cardReservedAt: null, cardAttempts: 0, cardTouchKey: "k", ...fields,
 });
 
 describe("nextDialog", () => {

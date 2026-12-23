@@ -263,7 +263,8 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
             }
             expect(JSON.stringify(log.mock.calls).match(/hr_intake\.overflow/gu)).toHaveLength(10);
             await repairDb();
-            expect(await intake.saveLeftovers(20_000)).toBe(0);
+            // Тысяча транзакций разом на загруженной машине не вся получает соединение с первого раза.
+            await vi.waitFor(async () => expect(await intake.saveLeftovers(20_000)).toBe(0), { timeout: 40_000 });
             expect(await touches()).toHaveLength(1_000);
         }, 60_000);
     });

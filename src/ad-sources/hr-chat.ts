@@ -1,4 +1,4 @@
-import { GrammyError, type Api } from "grammy";
+import { GrammyError, HttpError, type Api } from "grammy";
 import type { InlineKeyboardMarkup } from "grammy/types";
 import { isBlocklistedRecipientError } from "../services/telegram-blocklist-outgoing.js";
 
@@ -36,6 +36,15 @@ export async function settled(edit: Promise<unknown>): Promise<void> {
 export function isUnreachable(error: unknown): boolean {
     return isBlocklistedRecipientError(error) ||
         (error instanceof GrammyError && (error.error_code === 403 || error.description.includes("chat not found")));
+}
+
+/** До Telegram даже не дозвонились. */
+const NOT_CONNECTED = ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH"];
+
+/** Сообщения точно нет: Telegram отказал или соединения не было. Тайм-аут и обрыв этого не доказывают. */
+export function isDefiniteFailure(error: unknown): boolean {
+    if (error instanceof HttpError) return NOT_CONNECTED.includes((error.error as { code?: string } | null)?.code ?? "");
+    return error instanceof GrammyError || isUnreachable(error);
 }
 
 /** Telegram отклонил сам запрос: повтор даст то же. */

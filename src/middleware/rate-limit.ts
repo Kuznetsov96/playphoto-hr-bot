@@ -3,7 +3,7 @@ import type { MyContext } from "../types/context.js";
 import logger from "../core/logger.js";
 import { 
     ADMIN_IDS, SUPPORT_IDS, HR_IDS, 
-    CO_FOUNDER_IDS, FINANCE_IDS, TEAM_CHATS 
+    CO_FOUNDER_IDS, FINANCE_IDS, TEAM_CHATS, HR_BUSINESS_TELEGRAM_ID
 } from "../config.js";
 
 let candidateLimit: any = null;
@@ -99,7 +99,9 @@ export function createRateLimitMiddleware(redis: any, userRepositoryResolver: ()
         if (
             SUPPORT_IDS.includes(userId) ||
             HR_IDS.includes(userId) ||
-            FINANCE_IDS.includes(userId)
+            FINANCE_IDS.includes(userId) ||
+            // Лише кнопки карток: решта дій цього акаунта — за звичайними правилами.
+            (userId === HR_BUSINESS_TELEGRAM_ID && ctx.callbackQuery?.data?.startsWith("ad:"))
         ) {
             return getStaffRateLimit(redis)(ctx, next);
         }

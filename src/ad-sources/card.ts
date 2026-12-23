@@ -4,7 +4,8 @@ import type { AdCard, AdDecision } from "./contract.js";
 
 /** Как выглядят карточка и напоминание HR. HTML: имена и площадки экранируются здесь. */
 
-const ENQUIRIES_URL = "https://webapp.playphoto.com.ua/owner/recruiting/ad-sources/enquiries";
+const SOURCES_URL = "https://webapp.playphoto.com.ua/owner/recruiting/ad-sources";
+const ENQUIRIES_URL = `${SOURCES_URL}/enquiries`;
 /** Имя в Telegram — до 129 знаков, название площадки не ограничено. */
 const MAX_NAME = 64;
 const MAX_PLATFORM = 48;
@@ -45,16 +46,33 @@ export function renderAdCard(card: AdCard, telegramId?: string): { text: string;
     const rows: InlineKeyboardButton[][] = [];
     if (card.platformName === null && card.decision !== "NOT_CANDIDATE") {
         const choices = card.platformChoices.map(({ code, name }): InlineKeyboardButton => ({
-            text: clip(name, MAX_BUTTON), callback_data: platformData(code, card.publicId),
+            text: platformLabel(name), callback_data: platformData(code, card.publicId),
         }));
         for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
         rows.push([{ text: ADMIN_TEXTS["ad-card-btn-other"], url: `${ENQUIRIES_URL}?filter=UNKNOWN` }]);
     }
-    rows.push(DECISIONS.map(({ code, decision, label }) => ({
-        text: card.decision === decision ? `✓ ${label}` : label, callback_data: decisionData(code, card.publicId),
-    })));
+    rows.push(...decisionRows(card.publicId, card.decision));
     return { text: lines.join("\n"), keyboard: { inline_keyboard: rows } };
 }
+
+/** «Не кандидат» из вебаппа: самого обращения он уже не отдаёт, поэтому источника здесь нет. */
+export function renderErasedCard(publicId: string, day: string): { text: string; keyboard: InlineKeyboardMarkup } {
+    return {
+        text: `${ADMIN_TEXTS["ad-card-title"]}${ADMIN_TEXTS["ad-card-name-erased"]}\n${dayMonth(day)}`,
+        keyboard: { inline_keyboard: decisionRows(publicId, "NOT_CANDIDATE") },
+    };
+}
+
+/** «Not a candidate» отдельной строкой: втроём с отметкой на телефоне не помещается. */
+function decisionRows(publicId: string, chosen: AdDecision | null): InlineKeyboardButton[][] {
+    const buttons = DECISIONS.map(({ code, decision, label }) => ({
+        text: chosen === decision ? `✓ ${label}` : label, callback_data: decisionData(code, publicId),
+    }));
+    return [buttons.slice(0, 2), buttons.slice(2)];
+}
+
+/** Как площадка подписана на кнопке. */
+export const platformLabel = (name: string): string => clip(name, MAX_BUTTON);
 
 /** `heading` одинаков до и после появления списка. `telegramIds` — по publicId обращения. */
 export function renderReminder(
@@ -70,6 +88,10 @@ export function renderReminder(
 
 export const openEnquiries = (filter?: "NO_DECISION"): InlineKeyboardMarkup => ({
     inline_keyboard: [[{ text: ADMIN_TEXTS["ad-card-btn-open"], url: filter ? `${ENQUIRIES_URL}?filter=${filter}` : ENQUIRIES_URL }]],
+});
+
+export const openAdSources = (): InlineKeyboardMarkup => ({
+    inline_keyboard: [[{ text: ADMIN_TEXTS["ad-card-btn-open-sources"], url: SOURCES_URL }]],
 });
 
 function person({ name, username, decision }: AdCard, telegramId: string | undefined): string {

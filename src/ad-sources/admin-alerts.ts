@@ -1,3 +1,4 @@
+import type { InlineKeyboardMarkup } from "grammy/types";
 import { ADMIN_IDS } from "../config.js";
 import { ADMIN_TEXTS } from "../constants/admin-texts.js";
 import logger from "../core/logger.js";
@@ -5,91 +6,45 @@ import { systemStateRepository } from "../repositories/system-state-repository.j
 import { inTurn } from "../utils/in-turn.js";
 import { kyivClock } from "../utils/kyiv-clock.js";
 import { openEnquiries } from "./card.js";
-import type { AdConnection } from "./contract.js";
-import { deadline, isRefused, isUnreachable, sendPrivate, type PrivateApi } from "./hr-chat.js";
+import { deadline, isDefiniteFailure, isRefused, isUnreachable, sendPrivate, type PrivateApi } from "./hr-chat.js";
 import { describeError } from "./outbox.js";
 
-/** Два сообщения админам: HR не получает карточки (раз в сутки) и HR отключил бота (раз на отключение). */
+/** Сообщения админам: каждому одно, что бы ни случилось с ботом или сетью. */
 
-const SEND_TIMEOUT_MS = 5_000;
+/** Зовётся из доставки карточки, у неё на всё 10 с. */
+const UNREACHABLE_TIMEOUT_MS = 5_000;
 const UNREACHABLE_KEY = "ad_hr_unreachable";
-const DISCONNECT_KEY = "ad_hr_disconnect_alert";
 
-type Told = { told: number[] };
-type Unreachable = Told & { day: string };
-/** `enabled` — что мы знаем о подключении; `done` — об отключении сказано всем. */
-type Disconnect = Told & { telegramId: string; enabled: boolean; done: boolean };
+export type Told = { told: number[] };
 
-/** Не бросает. */
+/** HR не получает карточки: не чаще раза в сутки. Не бросает. */
 export function tellHrUnreachable(api: PrivateApi, now = new Date()): Promise<void> {
-    return guarded(async () => {
+    return guarded(UNREACHABLE_KEY, async () => {
         const { day } = kyivClock(now);
-        const stored = await systemStateRepository.getJson<Unreachable>(UNREACHABLE_KEY);
-        const state: Unreachable = stored?.day === day ? stored : { day, told: [] };
-        await tellAdmins(api, ADMIN_TEXTS["ad-alert-hr-unreachable"], UNREACHABLE_KEY, state);
-    });
-}
-
-/** Ещё не записанные изменения подключения: сбой базы их не теряет, запись повторит `finishDisconnectAlert`. */
-const changes: { connection: AdConnection; wasEnabled: boolean }[] = [];
-let alertApi: PrivateApi | null = null;
-
-/** До вызова изменения только записываются. */
-export function setAlertApi(api: PrivateApi): void {
-    alertApi = api;
-}
-
-/** Синхронно и без ошибок: зовётся из приёма подключения. */
-export function noticeConnection(connection: AdConnection, previous: AdConnection | null): void {
-    changes.push({ connection, wasEnabled: previous?.enabled === true });
-    void finishDisconnectAlert();
-}
-
-/** Записывает накопленное и досылает то, что не дошло. Не бросает. */
-export function finishDisconnectAlert(): Promise<void> {
-    return guarded(async () => {
-        for (let change = changes[0]; change !== undefined; change = changes[0]) {
-            const stored = await systemStateRepository.getJson<Disconnect>(DISCONNECT_KEY);
-            const next = nextDisconnect(stored, change);
-            if (next !== stored) await systemStateRepository.setJson(DISCONNECT_KEY, next);
-            changes.shift();
-        }
-        if (alertApi === null) return;
-        const state = await systemStateRepository.getJson<Disconnect>(DISCONNECT_KEY);
-        if (state === null || state.enabled || state.done) return;
-        if (await tellAdmins(alertApi, ADMIN_TEXTS["ad-alert-disconnected"], DISCONNECT_KEY, state)) {
-            await systemStateRepository.setJson(DISCONNECT_KEY, { ...state, done: true });
-        }
+        const stored = await systemStateRepository.getJson<Told & { day: string }>(UNREACHABLE_KEY);
+        const state = stored?.day === day ? stored : { day, told: [] };
+        await tellAdmins(api, ADMIN_TEXTS["ad-alert-hr-unreachable"], openEnquiries(), UNREACHABLE_KEY, state, UNREACHABLE_TIMEOUT_MS);
     });
 }
 
 /**
- * Та же разница после падения приходит снова, поэтому главное — своя запись, а не `wasEnabled`:
- * «выключено» после «включено» — новое отключение, после «выключено» — уже известное.
+ * Отметка ставится до отправки и снимается, только если Telegram ответил отказом. Тайм-аут, обрыв
+ * сети и падение бота её оставляют: сообщение могло дойти, а второго быть не должно. Цена — если
+ * оно не дошло, этот админ его не получит. `false` — кому-то надо попробовать ещё.
  */
-function nextDisconnect(stored: Disconnect | null, { connection, wasEnabled }: (typeof changes)[number]): Disconnect | null {
-    const { telegramId, enabled } = connection;
-    // Аккаунт HR в настройках мог смениться.
-    const known = stored?.telegramId === telegramId ? stored : null;
-    if (enabled) return known?.enabled ? known : { telegramId, enabled, told: [], done: false };
-    return (known ? known.enabled : wasEnabled) ? { telegramId, enabled, told: [], done: false } : stored;
-}
-
-/**
- * Отметка ставится до отправки и снимается, если Telegram точно не принял: упавший посередине
- * бот не напишет второй раз. `false` — кому-то надо попробовать ещё.
- */
-async function tellAdmins(api: PrivateApi, text: string, key: string, state: Told): Promise<boolean> {
+export async function tellAdmins(
+    api: PrivateApi, text: string, keyboard: InlineKeyboardMarkup, key: string, state: Told, timeoutMs: number,
+): Promise<boolean> {
     let complete = true;
     for (const adminId of ADMIN_IDS) {
         if (state.told.includes(adminId)) continue;
         state.told.push(adminId);
         await systemStateRepository.setJson(key, state);
         try {
-            await sendPrivate(api, adminId, text, openEnquiries(), deadline(SEND_TIMEOUT_MS));
+            await sendPrivate(api, adminId, text, keyboard, deadline(timeoutMs));
         } catch (error) {
-            logger.warn({ event: "ad_alert.not_sent", key, adminId, reason: describeError(error) }, "Admin alert not sent");
-            if (isUnreachable(error) || isRefused(error)) continue;
+            logger.warn({ event: "ad_alert.not_sent", key, adminId, reason: describeError(error) }, "Admin alert not confirmed");
+            if (!isDefiniteFailure(error) || isUnreachable(error) || isRefused(error)) continue;
             complete = false;
             state.told = state.told.filter((id) => id !== adminId);
             await systemStateRepository.setJson(key, state);
@@ -98,7 +53,8 @@ async function tellAdmins(api: PrivateApi, text: string, key: string, state: Tol
     return complete;
 }
 
-function guarded(work: () => Promise<void>): Promise<void> {
-    return inTurn("ad-admin-alerts", work).catch((error: unknown) =>
-        logger.error({ event: "ad_alert.failed", reason: describeError(error) }, "Admin alert failed"));
+/** Одна работа с одним ключом за раз. Не бросает. */
+export function guarded(key: string, work: () => Promise<void>): Promise<void> {
+    return inTurn(`ad-alert:${key}`, work).catch((error: unknown) =>
+        logger.error({ event: "ad_alert.failed", key, reason: describeError(error) }, "Admin alert failed"));
 }

@@ -25,7 +25,7 @@ const touch = (over: object = {}): any => ({
     key: "hr:111:71", telegramId: String(PERSON_ID), username: "olya", name: "Оля", channel: "HR", at: START, ...over,
 });
 const unknown = makeCard({ platformName: null, variantLetter: null, platformChoices: CHOICES });
-const DECISIONS = ["Suitable", "Not suitable", "Not a candidate"];
+const DECISIONS = [["Suitable", "Not suitable"], ["Not a candidate"]];
 
 describe.skipIf(!isTestDb)("карточка HR", () => {
     let db: Awaited<ReturnType<typeof createScratchDb>>;
@@ -61,6 +61,11 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
     });
 
     const deliver = (over: object = {}) => delivery.createCardDelivery(telegram.api, webapp as any)(touch(over), webapp.result());
+    /** Сдвигает занятое место в прошлое: как будто прошло время. */
+    const pass = async (ms: number) => {
+        const { cardReservedAt } = await prisma.hrDialog.findUniqueOrThrow({ where: { telegramId } });
+        if (cardReservedAt) await prisma.hrDialog.update({ where: { telegramId }, data: { cardReservedAt: new Date(cardReservedAt.getTime() - ms) } });
+    };
     const dialog = () => prisma.hrDialog.findUniqueOrThrow({ where: { telegramId } });
     const card = () => { const chat = telegram.chat(HR_ID); expect(chat).toHaveLength(1); return chat[0]!; };
     const press = async (data: string, { from = HR_ID, message = {} as object } = {}) => {
@@ -81,7 +86,7 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
         it("новый человек: одна карточка в чате HR с ботом, номер записан", async () => {
             await deliver();
             expect(card()).toMatchObject({ text: "New enquiry: Оля, @olya\nБорщагівка · variant A · 23.12" });
-            expect(labels(card().keyboard)).toEqual([DECISIONS]);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
             expect(await dialog()).toMatchObject({ enquiryPublicId: ENQUIRY, cardMessageId: 101, cardReservedAt: null, cardTouchKey: "hr:111:71" });
         });
 
@@ -103,11 +108,11 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
         it("второе сообщение назвало площадку: меняется та же карточка", async () => {
             webapp.state.card = unknown;
             await deliver();
-            expect(labels(card().keyboard)).toEqual([["Борщагівка", "Позняки"], ["OLX"], ["Other"], DECISIONS]);
+            expect(labels(card().keyboard)).toEqual([["Борщагівка", "Позняки"], ["OLX"], ["Other"], ...DECISIONS]);
             webapp.state.card = makeCard();
             await deliver({ key: "hr:111:72" });
             expect(card().text).toContain("Борщагівка · variant A");
-            expect(labels(card().keyboard)).toEqual([DECISIONS]);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
         });
 
         it("упал между занятием места и отправкой: минуту место занято, потом карточка приходит", async () => {
@@ -116,12 +121,13 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             expect(telegram.calls).toEqual([]);
             await prisma.hrDialog.update({ where: { telegramId }, data: { cardReservedAt: new Date(Date.now() - 61_000) } });
             await deliver();
-            expect(labels(card().keyboard)).toEqual([DECISIONS]);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
         });
 
         it("упал между отправкой и записью номера: лишний текст без кнопок, карточка с кнопками одна", async () => {
             telegram.fail("sendMessage", "lost");
             await expect(deliver()).rejects.toThrow();
+            await pass(61_000);
             await deliver();
             expect(telegram.chat(HR_ID)).toHaveLength(2);
             expect(telegram.chat(HR_ID).filter(({ keyboard }) => keyboard.length > 0)).toHaveLength(1);
@@ -132,7 +138,7 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             await expect(deliver()).rejects.toThrow();
             expect(card().keyboard).toEqual([]);
             await deliver();
-            expect(labels(card().keyboard)).toEqual([DECISIONS]);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
         });
 
         it("Telegram не принял: место свободно сразу, очередь касаний присылает карточку повтором", async () => {
@@ -153,8 +159,76 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             const started = Date.now();
             await expect(deliver()).rejects.toThrow();
             expect(Date.now() - started).toBeLessThan(9_000);
-            expect((await dialog()).cardReservedAt).toBeNull();
         }, 15_000);
+
+        it("Telegram принимает, но отвечает поздно: повторы всё реже, всего не больше четырёх текстов", async () => {
+            telegram.fail("sendMessage", "lost", "lost", "lost", "lost", "lost", "lost");
+            const sent = () => telegram.of("sendMessage").length;
+            // Сразу после неизвестного исхода не шлём; следующая попытка — через 1, 10 и 60 минут.
+            for (const [i, minutes] of [1, 10, 60].entries()) {
+                await expect(deliver()).rejects.toThrow("connection reset");
+                expect(sent()).toBe(i + 1);
+                await pass((minutes - 0.5) * 60_000);
+                await expect(deliver()).rejects.toMatchObject({ name: "CardBusyError" });
+                expect(sent()).toBe(i + 1);
+                await pass(40_000);
+            }
+            await expect(deliver()).rejects.toThrow("connection reset");
+            await pass(86_400_000);
+            await deliver();
+            expect(sent()).toBe(4);
+            expect(telegram.chat(HR_ID).every(({ keyboard }) => keyboard.length === 0)).toBe(true);
+            expect(JSON.stringify(log.mock.calls)).toContain("ad_card.gave_up");
+        });
+
+        it("отказ Telegram попыткой не считается: после него карточка приходит", async () => {
+            const refused = { error_code: 500, description: "Internal" };
+            telegram.fail("sendMessage", refused, refused, refused, refused, refused);
+            for (let i = 0; i < 5; i++) await expect(deliver()).rejects.toThrow();
+            await deliver();
+            card();
+        });
+
+        it("место потеряно, пока шла отправка: кнопок не добавляем, номер чужой карточки не трогаем", async () => {
+            telegram.state.before = async ({ method }) => {
+                if (method === "sendMessage") await prisma.hrDialog.update({ where: { telegramId }, data: { cardMessageId: 55, cardReservedAt: null } });
+            };
+            await expect(deliver()).rejects.toMatchObject({ name: "CardBusyError" });
+            expect(telegram.of("editMessageReplyMarkup")).toEqual([]);
+            expect((await dialog()).cardMessageId).toBe(55);
+        });
+
+        const skipped = { enquiry: null, created: false, skipped: "NOT_CANDIDATE" };
+        const ERASED = { text: "New enquiry: Name erased\n23.12", labels: [["Suitable", "Not suitable"], ["✓ Not a candidate"]] };
+        const expectErased = () => {
+            expect(card().text).toBe(ERASED.text);
+            expect(labels(card().keyboard)).toEqual(ERASED.labels);
+            expect(card().keyboard[1]![0].callback_data).toBe(`ad:d:x:${ENQUIRY}`);
+        };
+
+        it("«не кандидат» поставили в вебаппе: следующее касание убирает имя с карточки", async () => {
+            await deliver();
+            await delivery.createCardDelivery(telegram.api, webapp as any)(touch({ key: "hr:111:72" }), skipped);
+            expectErased();
+        });
+
+        it("«не кандидат» поставили между касанием и правкой: повтор вернул пустое обращение, имени нет", async () => {
+            await deliver();
+            const stale = webapp.result();
+            webapp.result = () => skipped;
+            await delivery.createCardDelivery(telegram.api, webapp as any)(touch({ key: "hr:111:72" }), stale);
+            expectErased();
+        });
+
+        it("касание пропущено, а карточки нет или причина другая: ничего не шлём", async () => {
+            const onDelivered = delivery.createCardDelivery(telegram.api, webapp as any);
+            await onDelivered(touch(), skipped);
+            expect(telegram.calls).toEqual([]);
+            await deliver();
+            const before = telegram.calls.length;
+            await onDelivered(touch({ key: "hr:111:72" }), { ...skipped, skipped: "EMPLOYEE" });
+            expect(telegram.calls).toHaveLength(before);
+        });
 
         it("HR нажал решение, пока шло второе касание: старый ответ его не стирает", async () => {
             await deliver();
@@ -217,9 +291,9 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
 
         it("решение: отметка стоит, остальные кнопки остаются, решение можно изменить", async () => {
             expect(await press(`ad:d:s:${ENQUIRY}`)).toMatchObject({ text: "Saved" });
-            expect(labels(card().keyboard)).toEqual([["✓ Suitable", "Not suitable", "Not a candidate"]]);
+            expect(labels(card().keyboard)).toEqual([["✓ Suitable", "Not suitable"], ["Not a candidate"]]);
             await press(`ad:d:n:${ENQUIRY}`);
-            expect(labels(card().keyboard)).toEqual([["Suitable", "✓ Not suitable", "Not a candidate"]]);
+            expect(labels(card().keyboard)).toEqual([["Suitable", "✓ Not suitable"], ["Not a candidate"]]);
             await press(`ad:d:x:${ENQUIRY}`);
             expect(card().text).toContain("New enquiry: Name erased");
         });
@@ -234,11 +308,10 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             await deliver({ key: "hr:111:72" });
             await press(`ad:p:p2:${ENQUIRY}`);
             expect(card().text).toContain("Позняки · 23.12");
-            expect(labels(card().keyboard)).toEqual([DECISIONS]);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
         });
 
         it.each([
-            ["вебапп лежит", new TypeError("fetch failed")],
             ["500", refusal(500)],
             ["404 без кода обращения: маршрута нет", refusal(404, "NOT_FOUND")],
         ])("%s: «Not saved. Try again.», карточка прежняя", async (_name, failure) => {
@@ -246,6 +319,78 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             webapp.state.failure = failure;
             expect(await press(`ad:d:s:${ENQUIRY}`)).toMatchObject({ text: "Not saved. Try again.", show_alert: true });
             expect(card()).toEqual(before);
+        });
+
+        const timeout = () => new DOMException("Timed out", "TimeoutError");
+        /** Вебапп сохранил, а ответ не дошёл. */
+        const saveThenFail = (failure: unknown) => {
+            const { setAdDecision, setAdPlatform } = webapp;
+            webapp.setAdDecision = async (id, decision) => { await setAdDecision.call(webapp, id, decision); throw failure; };
+            webapp.setAdPlatform = async (id, code) => { await setAdPlatform.call(webapp, id, code); throw failure; };
+        };
+
+        it.each([["тайм-аут", timeout()], ["нечитаемый ответ", new SyntaxError("json")], ["504 от прокси", refusal(504)]])(
+            "сохранилось, но %s: карточка перечитана, «Saved»", async (_name, failure) => {
+                saveThenFail(failure);
+                expect(await press(`ad:d:s:${ENQUIRY}`)).toMatchObject({ text: "Saved", show_alert: false });
+                expect(labels(card().keyboard)[0]![0]).toBe("✓ Suitable");
+                expect(webapp.reads).toHaveLength(1);
+            });
+
+        it("«не кандидат» сохранилось без ответа: «Saved», имени на карточке нет", async () => {
+            saveThenFail(timeout());
+            webapp.result = () => ({ enquiry: null, created: false, skipped: "NOT_CANDIDATE" });
+            expect(await press(`ad:d:x:${ENQUIRY}`)).toMatchObject({ text: "Saved" });
+            expect(card().text).toBe("New enquiry: Name erased\n23.12");
+        });
+
+        it("площадка сохранилась без ответа: «Saved»; встала другая — «Not saved»", async () => {
+            for (const [saved, text] of [["p2", "Saved"], ["p1", "Not saved. Try again."]] as const) {
+                webapp.state.card = unknown;
+                await deliver({ key: "hr:111:72" });
+                webapp.setAdPlatform = async () => {
+                    webapp.state.card = makeCard({ platformName: CHOICES.find(({ code }) => code === saved)!.name });
+                    throw timeout();
+                };
+                const { keyboard } = card();
+                expect(await press(`ad:p:p2:${ENQUIRY}`, { message: { reply_markup: { inline_keyboard: keyboard } } })).toMatchObject({ text });
+            }
+        });
+
+        it("не сохранилось и это видно при чтении: «Not saved. Try again.», карточка перерисована", async () => {
+            webapp.setAdDecision = async () => { throw timeout(); };
+            webapp.state.card = makeCard({ decision: "NOT_SUITABLE" });
+            expect(await press(`ad:d:s:${ENQUIRY}`)).toMatchObject({ text: "Not saved. Try again.", show_alert: true });
+            expect(labels(card().keyboard)[0]![1]).toBe("✓ Not suitable");
+        });
+
+        it("вебапп молчит и при чтении: «Could not confirm. Try again.», карточка прежняя", async () => {
+            const before = structuredClone(card());
+            webapp.state.failure = new TypeError("fetch failed");
+            expect(await press(`ad:d:s:${ENQUIRY}`)).toMatchObject({ text: "Could not confirm. Try again.", show_alert: true });
+            expect(card()).toEqual(before);
+        });
+
+        it("после слияния нажата старая кнопка, а карточку как раз обновило касание: кнопки целы", async () => {
+            const survivor = ENQUIRY.replace("0b", "ff");
+            webapp.setAdDecision = async () => { throw refusal(404, "AD_ENQUIRY_NOT_FOUND"); };
+            webapp.state.card = makeCard({ publicId: survivor, platformName: "Позняки" });
+            // Касание занимает очередь первым и держит её, нажатие приходит следом.
+            let release = () => {};
+            const held = new Promise<void>((resolve) => { release = resolve; });
+            webapp.state.delay = () => held;
+            const refreshed = deliver({ key: "hr:111:72" });
+            await vi.waitFor(() => expect(webapp.reads).toHaveLength(1));
+            const pressed = press(`ad:d:s:${ENQUIRY}`);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            release();
+            await refreshed;
+            expect(await pressed).toMatchObject({ text: "This enquiry was merged or deleted." });
+            expect(card().text).toContain("Позняки");
+            expect(card().keyboard[0]![0].callback_data).toBe(`ad:d:s:${survivor}`);
+            // И позже, когда в базе уже другое обращение.
+            await press(`ad:d:s:${ENQUIRY}`);
+            expect(labels(card().keyboard)).toEqual(DECISIONS);
         });
 
         it("обращение слили или удалили: кнопок нет, строка пояснения, имя с разметкой не ломается", async () => {

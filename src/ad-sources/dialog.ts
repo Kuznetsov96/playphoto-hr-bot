@@ -42,7 +42,7 @@ export function nextDialog(
         row === null || over
             ? {
                   startedAt: at, startedBy: direction, incomingCount: 0, lastAt: at,
-                  resolvedAt: null, enquiryPublicId: null, cardMessageId: null, cardReservedAt: null, cardTouchKey: null,
+                  resolvedAt: null, enquiryPublicId: null, cardMessageId: null, cardReservedAt: null, cardAttempts: 0, cardTouchKey: null,
               }
             : { ...withoutId(row), lastAt: at > row.lastAt ? at : row.lastAt };
 
