@@ -145,7 +145,8 @@ async function ask(id: string, api: ConnectionApi): Promise<boolean> {
         if (decided !== undefined) return decided;
         if (GONE.includes((failure as { error_code?: number } | null)?.error_code ?? 0)) {
             logger.warn({ event: "hr_intake.connection_gone" }, "Telegram does not know this business connection");
-            if (current?.id === id && current.enabled) setCurrent({ ...current, enabled: false });
+            // И уже выключенное: до вебаппа оно могло не дойти, прежде чем бот перезапустился.
+            if (current?.id === id) setCurrent({ ...current, enabled: false });
             return remember(id, false, Date.now() + UNCONFIRMED_MS);
         }
         const reason = describeError(failure);
@@ -179,7 +180,7 @@ function accept({ id, user, is_enabled: enabled, rights }: BusinessConnection, s
     if (current !== null && current.id !== id) {
         // Выключили не то, которое действует.
         if (!enabled && current.enabled) return;
-        if (!fromUpdate && currentFromUpdate) return;
+        if (!fromUpdate && currentFromUpdate && current.enabled) return;
     }
     currentFromUpdate = fromUpdate;
     setCurrent({ id, telegramId: String(user.id), username: user.username ?? null, enabled, seenAt });

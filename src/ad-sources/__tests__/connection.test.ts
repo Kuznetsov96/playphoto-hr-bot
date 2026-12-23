@@ -167,6 +167,18 @@ describe("подключение", () => {
         expect(reported()).toEqual([false]);
     });
 
+    it("выключенное не дошло до вебаппа до перезапуска, а Telegram подключения уже не знает: вебапп узнаёт", async () => {
+        putAdConnection.mockRejectedValue(new Error("down"));
+        await module.takeConnectionUpdate(connection({ is_enabled: false }));
+        await tick();
+        await restart();
+        putAdConnection.mockResolvedValue(undefined);
+        const gone = Object.assign(new Error("Bad Request"), { error_code: 400 });
+        await module.confirmStoredConnection({ getBusinessConnection: async () => { throw gone; } });
+        await tick();
+        expect(reported()).toEqual([false]);
+    });
+
     describe("порядок событий", () => {
         const lookup = () => {
             let answer!: (value: any) => void;
@@ -204,6 +216,15 @@ describe("подключение", () => {
             expect(await module.isHrConnection("A", { getBusinessConnection: async () => connection({ id: "A", user: user("old") }) })).toBe(true);
             await tick();
             expect(putAdConnection.mock.calls.map(([sent]) => sent.username)).toEqual(["hr_nick"]);
+        });
+
+        it("A выключено обновлением, затем Telegram подтвердил B: вебапп и база знают о B", async () => {
+            store.set("hr_business_connection", { id: "A", telegramId: String(HR_ID), username: "hr_nick", enabled: true, seenAt: 0 });
+            await module.takeConnectionUpdate(connection({ id: "A", is_enabled: false }));
+            expect(await module.isHrConnection("B", { getBusinessConnection: async () => connection({ id: "B" }) })).toBe(true);
+            await tick();
+            expect(reported()).toEqual([false, true]);
+            expect(store.get("hr_business_connection")).toMatchObject({ id: "B", enabled: true });
         });
 
         it("после перезапуска «A выключено» не выключает сохранённое B", async () => {
