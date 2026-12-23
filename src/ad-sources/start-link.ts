@@ -1,5 +1,5 @@
 import type { MyContext } from "../types/context.js";
-import { ADMIN_IDS } from "../config.js";
+import { ADMIN_IDS, HR_BUSINESS_TELEGRAM_ID } from "../config.js";
 import { logBusinessEvent } from "../core/log-events.js";
 import type { AdTouchPayload } from "./contract.js";
 import { describeError, enqueueTouch } from "./outbox.js";
@@ -15,8 +15,8 @@ export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promi
     const placementCode = typeof payload === "string" ? PLACEMENT_PAYLOAD.exec(payload)?.[1] : undefined;
     const { from, message } = ctx;
     if (!placementCode || !from || !message) return;
-    // Администратор проверяет свою ссылку: в отчёте он выглядел бы кандидатом.
-    if (ADMIN_IDS.includes(from.id)) return;
+    // Администратор и HR проверяют свою ссылку: в отчёте они выглядели бы кандидатами.
+    if (ADMIN_IDS.includes(from.id) || from.id === HR_BUSINESS_TELEGRAM_ID) return;
 
     const log = (result: "success" | "retrying" | "failed", reasonCode?: string) =>
         logBusinessEvent({

@@ -6,11 +6,12 @@ type Row = {
     id: number; key: string; payload: any; attempts: number; nextAttemptAt: Date;
     sentAt: Date | null; stoppedAt: Date | null; lastError: string | null;
 };
-const { rows, createMany, updateMany, deleteMany, log } = vi.hoisted(() => ({
-    rows: [] as any[], createMany: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn(), log: vi.fn(),
+const { rows, createMany, updateMany, deleteMany, deleteDialogs, log } = vi.hoisted(() => ({
+    rows: [] as any[], createMany: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn(), deleteDialogs: vi.fn(), log: vi.fn(),
 }));
 vi.mock("../../db/core.js", () => ({
     default: {
+        hrDialog: { deleteMany: deleteDialogs },
         adTouchOutbox: {
             createMany,
             updateMany,
@@ -325,6 +326,7 @@ describe("startAdTouchDispatcher", () => {
         const days = (date: Date) => Math.round((+NOW - +date) / 86_400_000);
         expect(days(OR[0].sentAt.lt)).toBe(30);
         expect(days(OR[1].stoppedAt.lt)).toBe(180);
+        expect(days(deleteDialogs.mock.calls[0]![0].where.startedAt.lt)).toBe(91);
         await vi.advanceTimersByTimeAsync(3_600_000);
         expect(deleteMany).toHaveBeenCalledTimes(2);
         clearInterval(timer);

@@ -9,6 +9,7 @@ const { createMany, startScreening, logBusinessEvent, loggerCalls } = vi.hoisted
 vi.mock("../../config.js", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../config.js")>()),
     ADMIN_IDS: [777],
+    HR_BUSINESS_TELEGRAM_ID: 900,
 }));
 vi.mock("../../repositories/user-repository.js", () => ({
     userRepository: { findWithProfilesByTelegramId: vi.fn().mockResolvedValue(null) },
@@ -124,8 +125,8 @@ describe("/start p_<код>", () => {
         expect(logBusinessEvent).toHaveBeenLastCalledWith(expect.objectContaining({ result: "failed", level: "error", reasonCode: "Error" }));
     });
 
-    it("does not count an administrator checking the link; the menu opens as usual", async () => {
-        await start("p_a1b2c3d4", 777);
+    it.each([["an administrator", 777], ["HR", 900]])("does not count %s checking the link; the menu opens as usual", async (_who, id) => {
+        await start("p_a1b2c3d4", id);
         expect(createMany).not.toHaveBeenCalled();
         expect(startScreening).toHaveBeenCalledTimes(1);
     });

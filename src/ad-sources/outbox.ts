@@ -1,9 +1,10 @@
-import type { AdTouchOutbox } from "@prisma/client";
+import type { AdTouchOutbox, Prisma } from "@prisma/client";
 import { z } from "zod";
 import logger from "../core/logger.js";
 import prisma from "../db/core.js";
 import { AwsBusinessApiError, type AwsBusinessClient } from "../services/aws-business-client.js";
 import { startPolling } from "../utils/polling.js";
+import { finishedDialogs } from "./dialog.js";
 import { adTouchSchema, MAX_VARIANT_CODES, type AdTouchPayload, type AdTouchResult } from "./contract.js";
 
 /**
@@ -33,15 +34,18 @@ type TouchClient = Pick<AwsBusinessClient, "pushAdTouch">;
  */
 export type AdTouchDelivered = (touch: AdTouchPayload, result: AdTouchResult) => Promise<void>;
 
-/** Повтор с тем же ключом ничего не меняет. Ошибка базы доходит до вызывающего. */
-export async function enqueueTouch(touch: AdTouchPayload): Promise<void> {
+/** Повтор с тем же ключом ничего не меняет. Ошибка базы доходит до вызывающего. `db` — его транзакция. */
+export async function enqueueTouch(
+    touch: AdTouchPayload,
+    db: Pick<Prisma.TransactionClient, "adTouchOutbox"> = prisma,
+): Promise<void> {
     const total = touch.variantCodes?.length ?? 0;
     if (total > MAX_VARIANT_CODES) {
         logger.warn({ key: touch.key, total, kept: MAX_VARIANT_CODES }, "Ad touch variant codes trimmed");
     }
     // Словарь идёт от старых вариантов к новым: лишними считаем самые старые.
     const payload = adTouchSchema.parse({ ...touch, variantCodes: touch.variantCodes?.slice(-MAX_VARIANT_CODES) });
-    await prisma.adTouchOutbox.createMany({ data: { key: payload.key, payload }, skipDuplicates: true });
+    await db.adTouchOutbox.createMany({ data: { key: payload.key, payload }, skipDuplicates: true });
 }
 
 /** Один проход. Вебапп недоступен — проход закончен; отказ по одной строке остальных не держит. */
@@ -199,6 +203,8 @@ async function prune(): Promise<void> {
             ],
         },
     });
+    // Здесь, а не в приёме: закончившиеся разговоры убираются и после его выключения.
+    await prisma.hrDialog.deleteMany({ where: finishedDialogs(new Date()) });
 }
 
 /** Только статус и код или имя ошибки: её текст может повторять имя и ник из запроса. */

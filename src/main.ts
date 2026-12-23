@@ -30,9 +30,12 @@ import { queues } from "./core/queue.js";
 import { configureContainer } from "./core/container.js";
 import { webhookService } from "./services/webhook-service.js";
 import { run, type RunnerHandle } from "@grammyjs/runner";
-import { ADMIN_IDS, BUSINESS_DATA_SOURCE, SUPPORT_THREADS_ENABLED } from "./config.js";
+import { ADMIN_IDS, BUSINESS_DATA_SOURCE, HR_INTAKE_ENABLED, SUPPORT_THREADS_ENABLED } from "./config.js";
+import { allowedUpdates } from "./core/allowed-updates.js";
 import { awsBusinessSyncService } from "./services/aws-business-sync.js";
 import { telegramBlocklist } from "./services/telegram-blocklist.js";
+import { finishHrIntake } from "./ad-sources/intake.js";
+import { startMarkerRefresh } from "./ad-sources/marker-cache.js";
 import { startAdTouchDispatcher } from "./ad-sources/outbox.js";
 import { awsBusinessClient } from "./services/aws-business-client.js";
 import { reconcileKnownChats } from "./services/known-chat-reconciler.js";
@@ -56,6 +59,7 @@ let supportThreadJobsTimer: NodeJS.Timeout | undefined;
 let scheduleMirrorTimer: NodeJS.Timeout | undefined;
 let unresolvedCityTimer: NodeJS.Timeout | undefined;
 let adTouchDispatcher: ReturnType<typeof startAdTouchDispatcher> | undefined;
+let adMarkerRefresh: ReturnType<typeof startMarkerRefresh> | undefined;
 
 async function bootstrap() {
     configureContainer();
@@ -180,6 +184,9 @@ async function bootstrap() {
         supportThreadJobsTimer = startSupportThreadJobs(bot.api);
         // Без адреса вебаппа отправлять некуда: строки ждут в очереди.
         if (BUSINESS_DATA_SOURCE === "aws") adTouchDispatcher = startAdTouchDispatcher(awsBusinessClient);
+        // До приёма обновлений: накопленные за простой сообщения HR уже найдут метки.
+        if (HR_INTAKE_ENABLED) adMarkerRefresh = startMarkerRefresh(awsBusinessClient);
+        logger.info({ event: "hr_intake.status", enabled: HR_INTAKE_ENABLED }, "HR chat intake");
         startBirthdayLoop(bot);
         shiftReminderTimer = startShiftReminderLoop(bot);
         // Nothing else notices when the schedule sync dies: the loop swallows its
@@ -241,12 +248,10 @@ async function bootstrap() {
         runner = run(bot, {
             runner: {
                 fetch: {
-                    // Правки й реакції потрібні лише постійним темам підтримки: без
-                    // прапорця їх не просимо, щоб старий маршрут їх не бачив зовсім.
-                    allowed_updates: [
-                        "message", "callback_query", "my_chat_member", "chat_member", "chat_join_request",
-                        ...(SUPPORT_THREADS_ENABLED ? (["edited_message", "message_reaction"] as const) : []),
-                    ]
+                    allowed_updates: allowedUpdates({
+                        supportThreads: SUPPORT_THREADS_ENABLED,
+                        hrIntake: HR_INTAKE_ENABLED,
+                    }),
                 }
             }
         });
@@ -282,6 +287,7 @@ async function bootstrap() {
 
 const SHOOT_TASK_STOP_TIMEOUT_MS = 10_000;
 const AD_TOUCH_STOP_TIMEOUT_MS = 10_000;
+const HR_INTAKE_STOP_TIMEOUT_MS = 5_000;
 
 async function shutdown(signal: string) {
     if (shuttingDown) return;
@@ -303,6 +309,7 @@ async function shutdown(signal: string) {
         if (scheduleMirrorTimer) clearInterval(scheduleMirrorTimer);
         if (unresolvedCityTimer) clearInterval(unresolvedCityTimer);
         if (shiftReminderTimer) clearInterval(shiftReminderTimer);
+        if (adMarkerRefresh) clearInterval(adMarkerRefresh.timer);
         // Чекаємо разом зі зйомками, щоб зупинка не довшала. Не встигли — рядок піде знову після оренди.
         const adTouchesStopped = adTouchDispatcher?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
@@ -314,6 +321,10 @@ async function shutdown(signal: string) {
         }
         if (runner?.isRunning()) {
             await runner.stop();
+        }
+        const lostHrMessages = await finishHrIntake(HR_INTAKE_STOP_TIMEOUT_MS);
+        if (lostHrMessages > 0) {
+            logger.error({ event: "hr_intake.lost", count: lostHrMessages }, "HR messages not recorded before shutdown");
         }
 
         await webhookService.close();

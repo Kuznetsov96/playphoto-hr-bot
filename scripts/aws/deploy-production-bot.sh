@@ -18,6 +18,7 @@ AWS_PARCELS_CANONICAL_READ_ENABLED="${AWS_PARCELS_CANONICAL_READ_ENABLED:-false}
 AWS_ACCESS_REVOCATIONS_ENABLED="${AWS_ACCESS_REVOCATIONS_ENABLED:-false}"
 AWS_DDS_API_WRITE_ENABLED="${AWS_DDS_API_WRITE_ENABLED:-false}"
 AWS_SEEKER_ENABLED="${AWS_SEEKER_ENABLED:-false}"
+AWS_HR_INTAKE_ENABLED="${AWS_HR_INTAKE_ENABLED:-false}"
 AWS_RECRUITING_MIRROR_ENABLED="${AWS_RECRUITING_MIRROR_ENABLED:-false}"
 AWS_RECRUITING_SLOTS_ENABLED="${AWS_RECRUITING_SLOTS_ENABLED:-false}"
 AWS_RECRUITING_COMMANDS_ENABLED="${AWS_RECRUITING_COMMANDS_ENABLED:-false}"
@@ -91,6 +92,10 @@ if [[ "$AWS_ACCESS_REVOCATIONS_ENABLED" != "true" && "$AWS_ACCESS_REVOCATIONS_EN
 fi
 if [[ "$AWS_SEEKER_ENABLED" != "true" && "$AWS_SEEKER_ENABLED" != "false" ]]; then
   echo "AWS_SEEKER_ENABLED must be true or false." >&2
+  exit 1
+fi
+if [[ "$AWS_HR_INTAKE_ENABLED" != "true" && "$AWS_HR_INTAKE_ENABLED" != "false" ]]; then
+  echo "AWS_HR_INTAKE_ENABLED must be true or false." >&2
   exit 1
 fi
 if [[ "$AWS_DDS_API_WRITE_ENABLED" != "true" && "$AWS_DDS_API_WRITE_ENABLED" != "false" ]]; then
@@ -335,6 +340,14 @@ set_env AWS_PARCELS_CANONICAL_READ_ENABLED "$AWS_PARCELS_CANONICAL_READ_ENABLED"
 set_env AWS_ACCESS_REVOCATIONS_ENABLED "$AWS_ACCESS_REVOCATIONS_ENABLED"
 set_env AWS_DDS_API_WRITE_ENABLED "$AWS_DDS_API_WRITE_ENABLED"
 set_env AWS_SEEKER_ENABLED "$AWS_SEEKER_ENABLED"
+set_env AWS_HR_INTAKE_ENABLED "$AWS_HR_INTAKE_ENABLED"
+# Приём из чатов HR выключается и флагом, и отсутствием id: бот работает, но людей не считает.
+# Это не отказ выката, но и не молчание. Само значение не печатаем.
+if [[ "$AWS_HR_INTAKE_ENABLED" != "true" ]]; then
+  echo "WARNING: HR chat intake is off (AWS_HR_INTAKE_ENABLED=false): people who write to HR are not counted." >&2
+elif ! grep -Eq "^HR_BUSINESS_TELEGRAM_ID=[\"']?[1-9][0-9]{0,15}[\"']?[[:space:]]*$" "$environment_file"; then
+  echo "WARNING: HR chat intake is off: HR_BUSINESS_TELEGRAM_ID is missing in dockerEnv or is not a Telegram id; people who write to HR are not counted." >&2
+fi
 set_env AWS_RECRUITING_MIRROR_ENABLED "$AWS_RECRUITING_MIRROR_ENABLED"
 set_env AWS_RECRUITING_SLOTS_ENABLED "$AWS_RECRUITING_SLOTS_ENABLED"
 set_env AWS_RECRUITING_COMMANDS_ENABLED "$AWS_RECRUITING_COMMANDS_ENABLED"
