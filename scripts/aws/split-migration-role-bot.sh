@@ -114,7 +114,8 @@ NEW_RUNTIME_JSON="$(jq -c '. + {migrationDatabaseUrl: env.MIGRATION_URL}' <<<"$R
 unset MIGRATION_URL
 keys_before="$(jq -c 'del(.migrationDatabaseUrl) | keys' <<<"$RUNTIME_JSON")"
 keys_after="$(jq -c 'del(.migrationDatabaseUrl) | keys' <<<"$NEW_RUNTIME_JSON")"
-same_values="$(jq -n --argjson a "$RUNTIME_JSON" --argjson b "$NEW_RUNTIME_JSON" '($a | del(.migrationDatabaseUrl)) == ($b | del(.migrationDatabaseUrl))')"
+# Документы идут через stdin (printf — встроенная команда), а не аргументами jq: argv виден в ps.
+same_values="$(printf '%s\n%s\n' "$RUNTIME_JSON" "$NEW_RUNTIME_JSON" | jq -s '(.[0] | del(.migrationDatabaseUrl)) == (.[1] | del(.migrationDatabaseUrl))')"
 if [[ "$keys_before" != "$keys_after" || "$same_values" != true ]]; then
   echo "ОШИБКА: слияние секрета изменило бы другие ключи. Секрет не тронут." >&2
   echo "Роль уже разделена: повторите скрипт, он выдаст мигратору новый пароль." >&2
