@@ -146,6 +146,36 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
         expect(await prisma.hrDialog.count()).toBe(0);
     });
 
+    it("администратор бота и человек из блок-листа не считаются, текст не читается", async () => {
+        const { telegramBlocklist } = await import("../../services/telegram-blocklist.js");
+        await telegramBlocklist.replaceAll([444n]);
+        const read = vi.fn(() => FROM_AD);
+        for (const id of [12345678, 444]) {
+            await take(Object.defineProperty(incoming(71, "2026-12-23T10:00:00Z", {}, { id }), "text", { get: read }));
+            await take({ ...outgoing(72, "2026-12-23T10:01:00Z"), chat: { id, type: "private" } });
+        }
+        expect(read).not.toHaveBeenCalled();
+        expect(await prisma.hrDialog.count()).toBe(0);
+        expect(await touches()).toEqual([]);
+        await telegramBlocklist.replaceAll([]);
+        await take(incoming(73, "2026-12-23T10:02:00Z", { text: FROM_AD }, { id: 444 }));
+        expect(await touches()).toHaveLength(1);
+    });
+
+    it.each([
+        ["не загрузился", { isLoaded: () => false, ensureLoaded: async () => false, isBlocked: () => true }],
+        ["упал", { isLoaded: () => true, ensureLoaded: async () => true, isBlocked: () => { throw new TypeError(SECRET); } }],
+    ])("блок-лист %s: человека считаем, в журнале только имя ошибки", async (_name, broken) => {
+        const { telegramBlocklist } = await import("../../services/telegram-blocklist.js");
+        const original = { ...telegramBlocklist };
+        Object.assign(telegramBlocklist, broken);
+        await take(incoming(71, "2026-12-23T10:00:00Z", { text: FROM_AD }));
+        Object.assign(telegramBlocklist, original);
+        expect(await touches()).toHaveLength(1);
+        expect(JSON.stringify(log.mock.calls)).toMatch(/hr_intake\.blocklist_unknown.*(NotLoaded|TypeError)/u);
+        expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET);
+    });
+
     it("меток ещё нет: касание уходит без источника, следующее сообщение его находит", async () => {
         vi.resetModules();
         const [freshIntake, freshCache, freshDb] = [await import("../intake.js"), await import("../marker-cache.js"), await import("../../db/core.js")];
@@ -220,10 +250,21 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
         it("остановка бота: последняя попытка, и число потерянных видно", async () => {
             await breakDb();
             await take(incoming(71, "2026-12-23T10:00:00Z", { text: FROM_AD }));
-            expect(await intake.finishHrIntake(3_000)).toBe(1);
+            expect(await intake.saveLeftovers(3_000)).toBe(1);
             await repairDb();
-            expect(await intake.finishHrIntake(3_000)).toBe(0);
+            expect(await intake.saveLeftovers(3_000)).toBe(0);
             expect(await touches()).toHaveLength(1);
         });
+
+        it("долгий сбой: ждёт не больше 1000 сообщений, лишнее отброшено с записью в журнал", async () => {
+            await breakDb();
+            for (let done = 0; done < 1_010; done += 10) {
+                await Promise.all(Array.from({ length: 10 }, (_, i) => take(incoming(71, "2026-12-23T10:00:00Z", {}, { id: 10_000 + done + i }))));
+            }
+            expect(JSON.stringify(log.mock.calls).match(/hr_intake\.overflow/gu)).toHaveLength(10);
+            await repairDb();
+            expect(await intake.saveLeftovers(20_000)).toBe(0);
+            expect(await touches()).toHaveLength(1_000);
+        }, 60_000);
     });
 });

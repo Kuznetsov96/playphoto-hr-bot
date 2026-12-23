@@ -1,7 +1,8 @@
 import type { Message } from "grammy/types";
-import { HR_BUSINESS_TELEGRAM_ID } from "../config.js";
+import { ADMIN_IDS, HR_BUSINESS_TELEGRAM_ID } from "../config.js";
 import logger from "../core/logger.js";
 import prisma from "../db/core.js";
+import { telegramBlocklist } from "../services/telegram-blocklist.js";
 import { within } from "../utils/within.js";
 import { noticeHrUsername } from "./connection.js";
 import { nextDialog, type HrMessageFact } from "./dialog.js";
@@ -16,6 +17,8 @@ import { describeError, enqueueTouch } from "./outbox.js";
 
 const SAVE_RETRY_MS = [5_000, 30_000, 120_000];
 const SAVE_RETRY_LATER_MS = 600_000;
+/** Предел памяти на долгий сбой базы: это намного больше дневной переписки HR. */
+const MAX_UNSAVED = 1_000;
 /** Служебный аккаунт Telegram: присылает коды входа, людьми не является. */
 const TELEGRAM_SERVICE_ID = 777000;
 
@@ -31,37 +34,27 @@ type Fact = HrMessageFact & {
     source: Source;
 };
 
-const running = new Set<Promise<void>>();
 /** Не записанные из-за сбоя базы, ждут повтора. */
 const unsaved = new Set<Fact>();
 
-/** Подключение уже проверено: оно HR. Сбой базы не бросает, а повторяет в фоне. */
-export function takeHrMessage(message: Message): Promise<void> {
-    const work = take(message);
-    running.add(work);
-    const done = () => { running.delete(work); };
-    work.then(done, done);
-    return work;
-}
-
-/** Перед выходом: ждёт начатое, пробует несохранённое последний раз. Возвращает, сколько сообщений потеряно. */
-export async function finishHrIntake(timeoutMs: number): Promise<number> {
-    await within(
-        Promise.allSettled(running).then(() => Promise.all([...unsaved].map(trySave))),
-        timeoutMs,
-    );
+/** Перед выходом: пробует несохранённое последний раз. Возвращает, сколько сообщений потеряно. */
+export async function saveLeftovers(timeoutMs: number): Promise<number> {
+    await within(Promise.all([...unsaved].map(trySave)), timeoutMs);
     return unsaved.size;
 }
 
-async function take(message: Message): Promise<void> {
+/** Подключение уже проверено: оно HR. Сбой базы не бросает, а повторяет в фоне. */
+export async function takeHrMessage(message: Message): Promise<void> {
     const { chat, from } = message;
     if (!from || chat.type !== "private" || chat.id === HR_BUSINESS_TELEGRAM_ID || chat.id === TELEGRAM_SERVICE_ID) return;
 
-    const outgoing = from.id === HR_BUSINESS_TELEGRAM_ID;
-    if (outgoing) noticeHrUsername(from);
-    else if (from.is_bot || from.id !== chat.id) return;
-
     const at = new Date(message.date * 1000);
+    const outgoing = from.id === HR_BUSINESS_TELEGRAM_ID;
+    if (outgoing) noticeHrUsername(from, at);
+    else if (from.is_bot || from.id !== chat.id) return;
+    // Свои и те, кого бот не обслуживает, кандидатами не считаются — как и в `/start p_…`.
+    if (ADMIN_IDS.includes(chat.id) || (await isBlocklisted(chat.id))) return;
+
     const fact: Fact = {
         direction: outgoing ? "OUT" : "IN",
         at,
@@ -72,6 +65,18 @@ async function take(message: Message): Promise<void> {
         source: outgoing ? UNKNOWN : await readSource(message, at),
     };
     await saveOrRetry(fact, 0);
+}
+
+/** Блок-лист не прочитался — человека считаем: лишняя карточка лучше потерянного кандидата. */
+async function isBlocklisted(id: number): Promise<boolean> {
+    let reason = "NotLoaded";
+    try {
+        if (telegramBlocklist.isLoaded() || (await telegramBlocklist.ensureLoaded())) return telegramBlocklist.isBlocked(id);
+    } catch (error) {
+        reason = describeError(error);
+    }
+    logger.warn({ event: "hr_intake.blocklist_unknown", reason }, "Blocklist unavailable, HR message counted");
+    return false;
 }
 
 /** Единственное место, где читается текст, и только у сообщений, которые надо проверить. */
@@ -88,9 +93,13 @@ async function readSource(message: Message, at: Date): Promise<Source> {
 }
 
 async function saveOrRetry(fact: Fact, attempt: number): Promise<void> {
-    unsaved.add(fact);
     const failure = await trySave(fact);
     if (failure === null) return;
+    if (!unsaved.has(fact) && unsaved.size >= MAX_UNSAVED) {
+        logger.error({ event: "hr_intake.overflow", reason: failure }, "HR message dropped: too many are waiting for the database");
+        return;
+    }
+    unsaved.add(fact);
     const delayMs = SAVE_RETRY_MS[attempt] ?? SAVE_RETRY_LATER_MS;
     logger.error({ reason: failure, attempt: attempt + 1, delayMs }, "HR message not recorded, will retry");
     setTimeout(() => void saveOrRetry(fact, attempt + 1), delayMs);

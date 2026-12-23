@@ -23,6 +23,7 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
     let db: Awaited<ReturnType<typeof createScratchDb>>;
     let prisma: typeof import("../../db/core.js").default;
     let bot: Bot<Context>;
+    let gate: typeof import("../hr-business-gate.js");
     let calls: string[];
     let getConnection: ReturnType<typeof vi.fn<(payload: unknown) => Promise<unknown>>>;
     const downstream = vi.fn();
@@ -37,8 +38,10 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
         await start();
         await prisma.adTouchOutbox.deleteMany();
         await prisma.hrDialog.deleteMany();
+        await prisma.systemState.deleteMany();
     });
     afterEach(async () => {
+        vi.useRealTimers();
         vi.restoreAllMocks();
         await prisma.$disconnect();
     });
@@ -46,7 +49,7 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
     /** Свежие модули: как после перезапуска бота. */
     async function start() {
         vi.resetModules();
-        const { hrBusinessGate } = await import("../hr-business-gate.js");
+        gate = await import("../hr-business-gate.js");
         const cache = await import("../../ad-sources/marker-cache.js");
         prisma = (await import("../../db/core.js")).default;
         await cache.refreshMarkers({ getAdMarkers: async () => MARKERS });
@@ -57,10 +60,17 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
             calls.push(method);
             return { ok: true, result: await getConnection(payload) } as any;
         });
-        bot.use(hrBusinessGate);
+        bot.use(gate.hrBusinessGate);
         bot.use(downstream);
         bot.catch(caught);
     }
+    /** Паузы между попытками не ждём: сколько они длятся, проверяет connection.test.ts. */
+    const fastPauses = () => {
+        const real = globalThis.setTimeout;
+        vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...rest: []) =>
+            real(run, [2_000, 5_000, 15_000].includes(ms ?? 0) ? 1 : ms, ...rest)) as typeof setTimeout);
+    };
+    const outgoing2 = (id: number) => ({ business_message: outgoing(id, "2026-12-23T10:05:00Z") });
     let updateId = 0;
     /** Ошибка, вышедшая из гейта, уронит тест здесь: в проде её получил бы bot.catch. */
     const send = (update: object) => bot.handleUpdate({ update_id: ++updateId, ...update } as any);
@@ -112,6 +122,7 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
 
     it("ошибка внутри: ни одной отправки, наружу не выходит, в журнале только её имя", async () => {
         getConnection.mockRejectedValue(new Error(`${SECRET} @olia_k`));
+        fastPauses();
         await send({ business_message: incoming(71, "2026-12-23T10:00:00Z", { text: SECRET }) });
         await send({ business_message: { business_connection_id: "conn-hr", text: SECRET } });
         expect(caught).not.toHaveBeenCalled();
@@ -147,8 +158,67 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
 
     it("HR сменил ник: вебапп узнаёт из исходящего", async () => {
         await send({ business_connection: connection() });
-        await send({ business_message: outgoing(71, "2026-12-23T10:00:00Z", { from: { id: HR_ID, is_bot: false, first_name: "HR", username: "hr_new" } }) });
+        await send({ business_message: outgoing(71, new Date(Date.now() + 60_000).toISOString(), { from: { id: HR_ID, is_bot: false, first_name: "HR", username: "hr_new" } }) });
         await vi.waitFor(() => expect(putAdConnection).toHaveBeenLastCalledWith(expect.objectContaining({ username: "hr_new", enabled: true })));
+    });
+
+    describe("Telegram не отвечает на вопрос о подключении", () => {
+        const waitingText = (id: number, person: number) =>
+            ({ business_message: incoming(id, "2026-12-23T10:00:00Z", { text: `${FROM_AD} ${SECRET}` }, { id: person }) });
+
+        it("сбой при старте: накопленные сообщения разных людей дождались и посчитаны", async () => {
+            getConnection.mockRejectedValueOnce(new Error("502"));
+            fastPauses();
+            await Promise.all([111, 222, 333].map((person) => send(waitingText(71, person))));
+            expect(await prisma.adTouchOutbox.count()).toBe(3);
+        });
+
+        it("перезапуск во время сбоя: работает сохранённое подключение", async () => {
+            await send({ business_connection: connection() });
+            await gate.finishHrUpdates(3_000);
+            await prisma.$disconnect();
+            await start();
+            getConnection.mockRejectedValue(new Error("502"));
+            await send(waitingText(71, 111));
+            await send(outgoing2(72));
+            expect(await prisma.adTouchOutbox.count()).toBe(1);
+            expect(await prisma.hrDialog.findMany()).toMatchObject([{ startedBy: "IN" }]);
+        });
+
+        it("ждёт не больше 300 сообщений: лишние отброшены сразу, другим людям бот отвечает", async () => {
+            getConnection.mockReturnValue(new Promise(() => {}));
+            const waiting = Array.from({ length: 300 }, (_, i) => send(waitingText(71, 1_000 + i)));
+            await send(waitingText(71, 5_000));
+            expect(JSON.stringify(log.mock.calls)).toContain("hr_intake.overflow");
+            await send({ message: { ...incoming(72, "2026-12-23T10:00:00Z", { text: "Привіт" }), business_connection_id: undefined } });
+            expect(downstream).toHaveBeenCalledTimes(1);
+            expect(await gate.finishHrUpdates(50)).toBe(300);
+            expect(JSON.stringify(log.mock.calls)).not.toContain(SECRET);
+            void waiting;
+        });
+
+        it("очередь одного чата: минута на сообщение считается от его прихода, а не от начала обработки", async () => {
+            getConnection.mockReturnValue(new Promise(() => {}));
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+            const done = vi.fn();
+            for (const id of [71, 72, 73, 74, 75]) void send(waitingText(id, 111)).then(done);
+            await vi.waitFor(() => expect(calls).toHaveLength(1), { interval: 1 });
+            await vi.advanceTimersByTimeAsync(60_100);
+            expect(done).toHaveBeenCalledTimes(5);
+        });
+    });
+
+    it("остановка ждёт и тех, кто ещё ждёт подключение или стоит за другим сообщением чата", async () => {
+        let answer!: (value: unknown) => void;
+        getConnection.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+        void send({ business_message: incoming(71, "2026-12-23T10:00:00Z", { text: "Привіт" }) });
+        void send({ business_message: incoming(72, "2026-12-23T10:00:01Z", { text: FROM_AD }) });
+        expect(await gate.finishHrUpdates(50)).toBe(2);
+        const finished = gate.finishHrUpdates(5_000);
+        await vi.waitFor(() => expect(calls).toHaveLength(1));
+        answer(connection());
+        expect(await finished).toBe(0);
+        expect(await prisma.adTouchOutbox.count()).toBe(2);
     });
 
     it.each([
