@@ -2197,19 +2197,21 @@ export class AwsBusinessClient {
     }
 
     /** 409 AD_ENQUIRY_NOT_CANDIDATE — человека уже взяли, «не кандидат» невозможно. */
-    async setAdDecision(enquiryPublicId: string, decision: AdDecision): Promise<AdCard> {
+    async setAdDecision(enquiryPublicId: string, decision: AdDecision, timeoutMs?: number): Promise<AdCard> {
         const body = await this.request(
             `/recruiting/ad-enquiries/${encodeURIComponent(enquiryPublicId)}/decision`,
             { method: "POST", body: JSON.stringify({ decision }) },
+            timeoutMs,
         );
         return adCardSchema.parse(body);
     }
 
     /** 409 AD_ENQUIRY_SOURCE_KNOWN — источник уже известен по ссылке. */
-    async setAdPlatform(enquiryPublicId: string, platformCode: string): Promise<AdCard> {
+    async setAdPlatform(enquiryPublicId: string, platformCode: string, timeoutMs?: number): Promise<AdCard> {
         const body = await this.request(
             `/recruiting/ad-enquiries/${encodeURIComponent(enquiryPublicId)}/platform`,
             { method: "POST", body: JSON.stringify({ platformCode }) },
+            timeoutMs,
         );
         return adCardSchema.parse(body);
     }

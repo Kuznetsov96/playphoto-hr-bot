@@ -5,7 +5,7 @@ import prisma from "../db/core.js";
 import { telegramBlocklist } from "../services/telegram-blocklist.js";
 import { within } from "../utils/within.js";
 import { noticeHrUsername } from "./connection.js";
-import { nextDialog, type HrMessageFact } from "./dialog.js";
+import { lockDialog, nextDialog, type HrMessageFact } from "./dialog.js";
 import { currentMarkers } from "./marker-cache.js";
 import { matchMarkers } from "./markers.js";
 import { describeError, enqueueTouch } from "./outbox.js";
@@ -121,7 +121,7 @@ async function save({ telegramId, messageId, username, name, source, ...message 
     const key = `${keyPrefix}${messageId}`;
     await prisma.$transaction(async (tx) => {
         // Повтор из фона может совпасть со следующим сообщением того же человека.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`hr-dialog:${telegramId}`}, 0))`;
+        await lockDialog(tx, telegramId);
         const row = await tx.hrDialog.findUnique({ where: { telegramId } });
         const { state, check, hrWasFirst } = nextDialog(row, message);
         if (check) {

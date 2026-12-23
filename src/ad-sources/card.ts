@@ -1,0 +1,93 @@
+import type { InlineKeyboardButton, InlineKeyboardMarkup } from "grammy/types";
+import { ADMIN_TEXTS } from "../constants/admin-texts.js";
+import type { AdCard, AdDecision } from "./contract.js";
+
+/** Как выглядят карточка и напоминание HR. HTML: имена и площадки экранируются здесь. */
+
+const ENQUIRIES_URL = "https://webapp.playphoto.com.ua/owner/recruiting/ad-sources/enquiries";
+/** Имя в Telegram — до 129 знаков, название площадки не ограничено. */
+const MAX_NAME = 64;
+const MAX_PLATFORM = 48;
+const MAX_BUTTON = 28;
+
+const DECISIONS: { code: string; decision: AdDecision; label: string }[] = [
+    { code: "s", decision: "SUITABLE", label: ADMIN_TEXTS["ad-card-btn-suitable"] },
+    { code: "n", decision: "NOT_SUITABLE", label: ADMIN_TEXTS["ad-card-btn-not-suitable"] },
+    { code: "x", decision: "NOT_CANDIDATE", label: ADMIN_TEXTS["ad-card-btn-not-candidate"] },
+];
+
+export type AdPress = { publicId: string } & ({ decision: AdDecision } | { platformCode: string });
+
+export const decisionData = (code: string, publicId: string): string => `ad:d:${code}:${publicId}`;
+export const platformData = (code: string, publicId: string): string => `ad:p:${code}:${publicId}`;
+
+export function parsePress(data: string): AdPress | null {
+    const [, kind, code, publicId] = /^ad:([dp]):([^:]{1,16}):([0-9a-f-]{36})$/u.exec(data) ?? [];
+    if (!code || !publicId) return null;
+    if (kind === "p") return { publicId, platformCode: code };
+    const decision = DECISIONS.find((item) => item.code === code)?.decision;
+    return decision ? { publicId, decision } : null;
+}
+
+/**
+ * `telegramId` — для человека без ника: имя становится ссылкой на его чат. Telegram открывает такую
+ * ссылку не у всех, поэтому рядом подсказка искать чат по имени.
+ */
+export function renderAdCard(card: AdCard, telegramId?: string): { text: string; keyboard: InlineKeyboardMarkup } {
+    const source = [
+        card.platformName === null ? ADMIN_TEXTS["ad-card-unknown-source"] : escaped(card.platformName, MAX_PLATFORM),
+        card.variantLetter === null ? null : ADMIN_TEXTS["ad-card-variant"]({ letter: escaped(card.variantLetter, 8) }),
+        dayMonth(card.date),
+    ].filter(Boolean).join(" · ");
+    const lines = [`${ADMIN_TEXTS["ad-card-title"]}${person(card, telegramId)}`, source];
+    if (card.name && !card.username) lines.push(ADMIN_TEXTS["ad-card-no-username"]);
+
+    const rows: InlineKeyboardButton[][] = [];
+    if (card.platformName === null && card.decision !== "NOT_CANDIDATE") {
+        const choices = card.platformChoices.map(({ code, name }): InlineKeyboardButton => ({
+            text: clip(name, MAX_BUTTON), callback_data: platformData(code, card.publicId),
+        }));
+        for (let i = 0; i < choices.length; i += 2) rows.push(choices.slice(i, i + 2));
+        rows.push([{ text: ADMIN_TEXTS["ad-card-btn-other"], url: `${ENQUIRIES_URL}?filter=UNKNOWN` }]);
+    }
+    rows.push(DECISIONS.map(({ code, decision, label }) => ({
+        text: card.decision === decision ? `✓ ${label}` : label, callback_data: decisionData(code, card.publicId),
+    })));
+    return { text: lines.join("\n"), keyboard: { inline_keyboard: rows } };
+}
+
+/** `heading` одинаков до и после появления списка. `telegramIds` — по publicId обращения. */
+export function renderReminder(
+    people: AdCard[], more: boolean, telegramIds: Map<string, string>,
+): { heading: string; text: string } {
+    const heading = `${ADMIN_TEXTS["ad-reminder-title"]}${ADMIN_TEXTS["ad-reminder-people"]({ count: people.length })}`;
+    const list = people.map((card, i) => {
+        const source = card.platformName === null ? ADMIN_TEXTS["ad-card-unknown-source"] : escaped(card.platformName, MAX_PLATFORM);
+        return `${i + 1}. ${person(card, telegramIds.get(card.publicId))} · ${source} · ${dayMonth(card.date)}`;
+    }).join("\n");
+    return { heading, text: [heading, list, ...(more ? [ADMIN_TEXTS["ad-reminder-more"]] : [])].join("\n\n") };
+}
+
+export const openEnquiries = (filter?: "NO_DECISION"): InlineKeyboardMarkup => ({
+    inline_keyboard: [[{ text: ADMIN_TEXTS["ad-card-btn-open"], url: filter ? `${ENQUIRIES_URL}?filter=${filter}` : ENQUIRIES_URL }]],
+});
+
+function person({ name, username, decision }: AdCard, telegramId: string | undefined): string {
+    const nick = username ? `@${escaped(username, MAX_NAME)}` : null;
+    if (!name) return nick ?? ADMIN_TEXTS[decision === "NOT_CANDIDATE" ? "ad-card-name-erased" : "ad-card-no-name"];
+    const shown = escaped(name, MAX_NAME);
+    if (nick) return `${shown}, ${nick}`;
+    return telegramId ? `<a href="tg://user?id=${telegramId}">${shown}</a>` : shown;
+}
+
+const dayMonth = (date: string): string => date.split("-").slice(1).reverse().join(".");
+
+/** Сначала обрезать, потом экранировать: иначе ножницы разрежут `&amp;`. */
+const escaped = (value: string, max: number): string =>
+    clip(value, max).replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+
+/** В одну строку и без знаков, меняющих направление письма: чужое имя не ломает карточку. */
+function clip(value: string, max: number): string {
+    const chars = Array.from(value.replace(/[\u202A-\u202E\u2066-\u2069]/gu, "").replace(/\s+/gu, " ").trim());
+    return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
+}

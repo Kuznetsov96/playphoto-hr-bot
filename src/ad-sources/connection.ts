@@ -6,6 +6,7 @@ import { systemStateRepository } from "../repositories/system-state-repository.j
 import { awsBusinessClient } from "../services/aws-business-client.js";
 import { within } from "../utils/within.js";
 import type { AdConnection } from "./contract.js";
+import { noticeConnection } from "./admin-alerts.js";
 import { describeError } from "./outbox.js";
 
 /**
@@ -98,8 +99,9 @@ export function noticeHrUsername(user: User, at: Date): void {
  * `previous` — прежнее состояние, в том числе до перезапуска; `null` — подключения ещё не было.
  * Не бросает и не ждёт вебапп.
  */
-export function onConnectionChanged(connection: AdConnection, _previous: AdConnection | null): void {
+export function onConnectionChanged(connection: AdConnection, previous: AdConnection | null): void {
     deliver(connection);
+    noticeConnection(connection, previous);
 }
 
 /** Дождаться записи в базу. Не бросает. */

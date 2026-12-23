@@ -30,10 +30,11 @@ import { queues } from "./core/queue.js";
 import { configureContainer } from "./core/container.js";
 import { webhookService } from "./services/webhook-service.js";
 import { startReceiving } from "./core/receiving.js";
-import { ADMIN_IDS, BUSINESS_DATA_SOURCE } from "./config.js";
+import { ADMIN_IDS, BUSINESS_DATA_SOURCE, HR_INTAKE_ENABLED } from "./config.js";
 import { awsBusinessSyncService } from "./services/aws-business-sync.js";
 import { telegramBlocklist } from "./services/telegram-blocklist.js";
 import { startAdTouchDispatcher } from "./ad-sources/outbox.js";
+import { startHrDesk } from "./ad-sources/hr-desk.js";
 import { awsBusinessClient } from "./services/aws-business-client.js";
 import { reconcileKnownChats } from "./services/known-chat-reconciler.js";
 
@@ -55,6 +56,7 @@ let staffActivationSweepTimer: NodeJS.Timeout | undefined;
 let supportThreadJobsTimer: NodeJS.Timeout | undefined;
 let scheduleMirrorTimer: NodeJS.Timeout | undefined;
 let unresolvedCityTimer: NodeJS.Timeout | undefined;
+let hrDesk: ReturnType<typeof startHrDesk> | undefined;
 let adTouchDispatcher: ReturnType<typeof startAdTouchDispatcher> | undefined;
 
 async function bootstrap() {
@@ -179,7 +181,8 @@ async function bootstrap() {
         staffActivationSweepTimer = startStaffActivationSweep(bot.api);
         supportThreadJobsTimer = startSupportThreadJobs(bot.api);
         // Без адреса вебаппа отправлять некуда: строки ждут в очереди.
-        if (BUSINESS_DATA_SOURCE === "aws") adTouchDispatcher = startAdTouchDispatcher(awsBusinessClient);
+        if (HR_INTAKE_ENABLED) hrDesk = startHrDesk(bot.api, awsBusinessClient);
+        if (BUSINESS_DATA_SOURCE === "aws") adTouchDispatcher = startAdTouchDispatcher(awsBusinessClient, hrDesk?.onDelivered);
         startBirthdayLoop(bot);
         shiftReminderTimer = startShiftReminderLoop(bot);
         // Nothing else notices when the schedule sync dies: the loop swallows its
@@ -294,12 +297,17 @@ async function shutdown(signal: string) {
         if (shiftReminderTimer) clearInterval(shiftReminderTimer);
         // Чекаємо разом зі зйомками, щоб зупинка не довшала. Не встигли — рядок піде знову після оренди.
         const adTouchesStopped = adTouchDispatcher?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
+        // Нагадування HR дописує, що саме надіслано: інакше після перезапуску воно пішло б удруге.
+        const hrDeskStopped = hrDesk?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
         if (shootTaskPoller && !(await shootTaskPoller.stop(SHOOT_TASK_STOP_TIMEOUT_MS))) {
             logger.warn("Shoot task poll still in flight after shutdown timeout");
         }
         if ((await adTouchesStopped) === false) {
             logger.warn("Ad touch delivery still in flight after shutdown timeout");
+        }
+        if ((await hrDeskStopped) === false) {
+            logger.warn("HR reminder still in flight after shutdown timeout");
         }
         await receiving?.stop();
 

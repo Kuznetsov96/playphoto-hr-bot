@@ -97,3 +97,11 @@ it("main.ts получает обновления только через startR
     expect(stop).toBeLessThan(redis!);
     expect(redis).toBeLessThan(db!);
 });
+
+it("main.ts включает карточки и напоминания HR только при включённом приёме", () => {
+    const source = readFileSync(fileURLToPath(new URL("../../main.ts", import.meta.url)), "utf8");
+    expect(source.match(/startHrDesk\(/gu)).toHaveLength(1);
+    expect(source).toContain("if (HR_INTAKE_ENABLED) hrDesk = startHrDesk(bot.api, awsBusinessClient);");
+    expect(source).toContain("startAdTouchDispatcher(awsBusinessClient, hrDesk?.onDelivered)");
+    expect(source.indexOf("hrDesk?.stop(")).toBeLessThan(source.indexOf("receiving?.stop()"));
+});

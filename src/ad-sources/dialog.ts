@@ -2,6 +2,11 @@ import type { HrDialog, Prisma } from "@prisma/client";
 
 /** Правила одного разговора человека с HR: кто начал, что проверять и когда разговор закончен. */
 
+/** Строку пишут приём сообщений и карточка HR: без общей блокировки один затёр бы другого. */
+export async function lockDialog(tx: Prisma.TransactionClient, telegramId: bigint | number): Promise<void> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`hr-dialog:${telegramId}`}, 0))`;
+}
+
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const CHECKED_MESSAGES = 3;
@@ -37,7 +42,7 @@ export function nextDialog(
         row === null || over
             ? {
                   startedAt: at, startedBy: direction, incomingCount: 0, lastAt: at,
-                  resolvedAt: null, enquiryPublicId: null, cardMessageId: null,
+                  resolvedAt: null, enquiryPublicId: null, cardMessageId: null, cardReservedAt: null, cardTouchKey: null,
               }
             : { ...withoutId(row), lastAt: at > row.lastAt ? at : row.lastAt };
 

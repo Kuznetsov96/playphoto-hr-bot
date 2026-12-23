@@ -457,5 +457,35 @@ Deadline ${p.deadline}`,
   "training-feedback-sent": `Sent to the candidate.`,
   "training-decision-failed": `Could not save the decision. Try again.`,
   "training-retry-pick": `Mark what she missed, then send.`,
+  // Ad sources: картка HR про нову людину, нагадування і сповіщення адмінам (spec 2026-12-23).
+  "ad-card-title": `New enquiry: `,
+  "ad-card-unknown-source": `Unknown source`,
+  "ad-card-variant": (p: { letter: string }) => `variant ${p.letter}`,
+  "ad-card-no-name": `No name`,
+  "ad-card-name-erased": `Name erased`,
+  "ad-card-no-username": `No username. Find the chat by name.`,
+  "ad-card-gone": `This enquiry was merged or deleted.`,
+  "ad-card-btn-suitable": `Suitable`,
+  "ad-card-btn-not-suitable": `Not suitable`,
+  "ad-card-btn-not-candidate": `Not a candidate`,
+  "ad-card-btn-other": `Other`,
+  "ad-card-btn-open": `Open Enquiries`,
+  "ad-card-ans-saved": `Saved`,
+  "ad-card-ans-failed": `Not saved. Try again.`,
+  "ad-card-ans-forbidden": `Only HR can use this card.`,
+  "ad-card-ans-hired": `Not saved. This person is already hired and cannot be marked as not a candidate.`,
+  "ad-card-ans-source-known": `Not saved. The source is already known from the link.`,
+  "ad-card-ans-platform-gone": `Not saved. This platform no longer exists.`,
+  "ad-reminder-title": `No decision for 3 days: `,
+  "ad-reminder-people": (p: { count: number }) => p.count === 1 ? `1 person` : `${p.count} people`,
+  "ad-reminder-more": `The rest will come tomorrow.`,
+  "ad-alert-hr-unreachable": `<b>HR does not get enquiry cards</b>
+
+The bot cannot write to HR. Ask HR to open this bot and press Start.
+New enquiries are saved in the web app.`,
+  "ad-alert-disconnected": `<b>HR account is disconnected from the bot</b>
+
+New people who write to HR are not counted.
+Ask HR to connect the bot again: Telegram Settings → Chat Automation. Add the people you missed in Enquiries.`,
   "hr-error-overlap": `✨ This time slot is already occupied. Please choose another window. 📅`
 };

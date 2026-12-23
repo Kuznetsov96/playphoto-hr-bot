@@ -19,6 +19,7 @@ import { staffLogisticsHandlers } from "../modules/staff/handlers/logistics.js";
 import { preferencesHandlers } from "./preferences-flow.js";
 import { shootTaskHandlers } from "./shoot-tasks.js";
 import { seekerHandlers } from "./seeker.js";
+import { adSourceHandlers } from "./ad-sources.js";
 import { registerTrainingReviewHandlers } from "./training-review.js";
 import { bot } from "../core/bot.js";
 import { shouldRouteMessageToPrivateRoleFlows } from "../utils/message-routing.js";
@@ -79,6 +80,9 @@ handlers.use(shootTaskHandlers);
 
 // Кнопки сповіщень «Пошук людей» у групі рекрутерів (sk:c/r/u/t); лише з SEEKER_CHAT_ID.
 handlers.use(seekerHandlers);
+
+// Кнопки картки HR про нову людину (ad:d, ad:p): лише HR та адміни.
+handlers.use(adSourceHandlers);
 
 // 0. Menus should be handled at root level now
 
