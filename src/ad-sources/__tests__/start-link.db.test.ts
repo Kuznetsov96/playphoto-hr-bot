@@ -56,6 +56,17 @@ describe.skipIf(!isTestDb)("/start p_<код> и очередь", () => {
         expect(await keys()).toHaveLength(1);
     });
 
+    it("повторное нажатие в тот же день не выглядит в журнале новым успехом", async () => {
+        const tracked = () => log.mock.calls.filter(([entry]) => entry.event === "candidate.ad_link.tracked").length;
+        await start(1);
+        expect(tracked()).toBe(1);
+        await start(1);
+        await start(1);
+        expect(tracked()).toBe(1);
+        await start(2);
+        expect(tracked()).toBe(2);
+    });
+
     it("другое объявление, другой день по Киеву и другой человек записываются", async () => {
         await start(1, { at: Date.parse("2026-12-23T21:59:00Z") });
         await start(1, { at: Date.parse("2026-12-23T22:00:00Z") });

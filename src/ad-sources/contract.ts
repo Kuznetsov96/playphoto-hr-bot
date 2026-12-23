@@ -39,9 +39,13 @@ export function readMarkers(body: unknown): AdMarkers {
     return { platforms: keepValid("platform markers", markerSchema, platforms), variants: keepValid("variant markers", markerSchema, variants) };
 }
 
+class NoValidItemsError extends Error {
+    override name = "NoValidItemsError";
+}
+
 const lastDropped = new Map<string, number>();
 
-/** В журнал — только когда число плохих изменилось: метки читаются каждую минуту. */
+/** Плохо всё — это сбой, а не пустой список: ошибка. В журнал — только когда число плохих изменилось: метки читаются каждую минуту. */
 function keepValid<T>(kind: string, schema: z.ZodType<T>, items: unknown[]): T[] {
     const valid = items.flatMap((item) => {
         const parsed = schema.safeParse(item);
@@ -52,6 +56,7 @@ function keepValid<T>(kind: string, schema: z.ZodType<T>, items: unknown[]): T[]
         logger.error({ event: "ad_contract.items_dropped", kind, dropped }, "The web app sent items the bot cannot use");
     }
     lastDropped.set(kind, dropped);
+    if (items.length > 0 && valid.length === 0) throw new NoValidItemsError();
     return valid;
 }
 
@@ -78,6 +83,15 @@ export type AdCard = z.infer<typeof adCardSchema>;
 /** Плохая карточка не лишает HR напоминания об остальных. */
 export const readCards = (body: unknown): { items: AdCard[] } =>
     ({ items: keepValid("overdue cards", adCardSchema, z.object({ items: z.array(z.unknown()) }).parse(body).items) });
+
+const changedCardSchema = z.object({ publicId: z.string(), card: adCardSchema });
+const changedCardsSchema = z.object({ cards: z.array(z.unknown()), cursor: z.string().min(1).max(100), more: z.boolean() });
+export type ChangedCards = { cards: z.infer<typeof changedCardSchema>[]; cursor: string; more: boolean };
+
+export function readChangedCards(body: unknown): ChangedCards {
+    const { cards, cursor, more } = changedCardsSchema.parse(body);
+    return { cards: keepValid("changed cards", changedCardSchema, cards), cursor, more };
+}
 
 /** Касание вебапп принял, но показать карточку нельзя. Содержимого карточки в ошибке нет. */
 export class InvalidAdCardError extends Error {

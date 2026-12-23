@@ -66,8 +66,14 @@ function withoutId({ telegramId: _telegramId, ...state }: HrDialog): Omit<HrDial
     return state;
 }
 
-/** Строки, без которых следующее сообщение и так начнёт новый разговор. */
+/** Вебапп стирает имена через полгода без касаний: до тех пор карточку ещё надо будет исправить. */
+const CARD_MS = 365 * DAY_MS;
+
+/** Строки, без которых следующее сообщение и так начнёт новый разговор. С карточкой живут дольше. */
 export function finishedDialogs(now: Date): Prisma.HrDialogWhereInput {
     const before = (ms: number) => ({ lt: new Date(now.getTime() - ms - LATE_UPDATE_MS) });
-    return { startedAt: before(ENQUIRY_MS), lastAt: before(QUIET_MS) };
+    return {
+        startedAt: before(ENQUIRY_MS), lastAt: before(QUIET_MS),
+        OR: [{ cardMessageId: null }, { lastAt: before(CARD_MS) }],
+    };
 }

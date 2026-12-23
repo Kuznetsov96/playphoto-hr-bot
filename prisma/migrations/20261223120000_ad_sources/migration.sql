@@ -7,6 +7,7 @@ CREATE TABLE "AdTouchOutbox" (
     "key" TEXT NOT NULL,
     "payload" JSONB NOT NULL,
     "attempts" INTEGER NOT NULL DEFAULT 0,
+    "badCards" INTEGER NOT NULL DEFAULT 0,
     "nextAttemptAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "sentAt" TIMESTAMP(3),
     "stoppedAt" TIMESTAMP(3),

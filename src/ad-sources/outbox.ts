@@ -125,14 +125,15 @@ async function deliver(
         result = await client.pushAdTouch(parsed.data, REQUEST_TIMEOUT_MS);
     } catch (error) {
         const kind = failureKind(error);
-        if (kind === "REJECTED" || cardGivenUp(row, error)) await stop(row, lease, describeError(error));
+        if (error instanceof InvalidAdCardError) await cardUnreadable(row, lease, error);
+        else if (kind === "REJECTED") await stop(row, lease, describeError(error));
         else await retryLater(row, lease, describeError(error));
         return kind !== "UNAVAILABLE";
     }
     try {
         if (onDelivered) await withTimeout(onDelivered(parsed.data, result), HANDLER_TIMEOUT_MS);
     } catch (error) {
-        if (cardGivenUp(row, error)) await stop(row, lease, describeError(error));
+        if (error instanceof InvalidAdCardError) await cardUnreadable(row, lease, error);
         else await retryLater(row, lease, `onDelivered: ${describeError(error)}`);
         return true;
     }
@@ -161,9 +162,6 @@ function failureKind(error: unknown): "REJECTED" | "UNAVAILABLE" | "ROW" {
     return error instanceof InvalidAdCardError || error instanceof z.ZodError || error instanceof SyntaxError ? "ROW" : "UNAVAILABLE";
 }
 
-const cardGivenUp = (row: AdTouchOutbox, error: unknown): boolean =>
-    error instanceof InvalidAdCardError && row.attempts + 1 >= MAX_CARD_ATTEMPTS;
-
 async function withTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     const expired = new Promise<never>((_, reject) => {
@@ -184,21 +182,30 @@ const owned = (row: AdTouchOutbox, lease: Date) => ({
     stoppedAt: null,
 });
 
-async function stop(row: AdTouchOutbox, lease: Date, reason: string): Promise<void> {
+/** Считаем только такие ответы: перебои самого вебаппа попыток не тратят. */
+async function cardUnreadable(row: AdTouchOutbox, lease: Date, error: InvalidAdCardError): Promise<void> {
+    // Касание вебапп уже записал, разбирать в строке нечего: имя и ник не храним.
+    if (row.badCards + 1 >= MAX_CARD_ATTEMPTS) await stop(row, lease, describeError(error), { payload: {} });
+    else await retryLater(row, lease, describeError(error), { badCards: { increment: 1 } });
+}
+
+async function stop(row: AdTouchOutbox, lease: Date, reason: string, more: Prisma.AdTouchOutboxUpdateManyMutationInput = {}): Promise<void> {
     logger.error({ outboxId: row.id, reason }, "Ad touch rejected, delivery stopped");
     await prisma.adTouchOutbox.updateMany({
         where: owned(row, lease),
-        data: { stoppedAt: new Date(), lastError: reason },
+        data: { stoppedAt: new Date(), lastError: reason, ...more },
     });
 }
 
-async function retryLater(row: AdTouchOutbox, lease: Date, reason: string): Promise<void> {
+async function retryLater(
+    row: AdTouchOutbox, lease: Date, reason: string, more: Prisma.AdTouchOutboxUpdateManyMutationInput = {},
+): Promise<void> {
     // `row` прочитан до захвата, поэтому первая попытка — это attempts = 0.
     const delayMs = RETRY_MS[row.attempts] ?? RETRY_LATER_MS;
     logger.warn({ outboxId: row.id, attempt: row.attempts + 1, delayMs, reason }, "Ad touch not delivered, will retry");
     await prisma.adTouchOutbox.updateMany({
         where: owned(row, lease),
-        data: { nextAttemptAt: new Date(Date.now() + delayMs), lastError: reason },
+        data: { nextAttemptAt: new Date(Date.now() + delayMs), lastError: reason, ...more },
     });
 }
 

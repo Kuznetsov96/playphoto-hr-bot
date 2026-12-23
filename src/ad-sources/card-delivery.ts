@@ -122,7 +122,57 @@ async function refreshCard(
         await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: result.enquiry.publicId, cardTouchKey: key });
     }
     const shown = renderResult(result, dialog);
-    if (shown) await editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS));
+    if (shown) await redraw(messageId, () => editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS)));
+}
+
+/** Что карточка показывает после ленты изменений: та повторяется, а одинаковую правку слать незачем. */
+const shownByFeed = new Map<number, string>();
+/** Номер последней правки карточки не из ленты; по нему видно, что было раньше, а что позже чтения. */
+let redraws = 0;
+export const redrawsSoFar = (): number => redraws;
+const redrawnAt = new Map<number, number>();
+const MAX_REMEMBERED = 5_000;
+
+/** Любая правка карточки не из ленты: иначе лента сочла бы показанным то, чего уже нет. */
+export async function redraw(messageId: number, edit: () => Promise<void>): Promise<void> {
+    shownByFeed.delete(messageId);
+    remember(redrawnAt, messageId, ++redraws);
+    await edit();
+}
+
+function remember<T>(memory: Map<number, T>, messageId: number, value: T): void {
+    if (memory.size >= MAX_REMEMBERED) memory.clear();
+    memory.set(messageId, value);
+}
+
+class StaleCardError extends Error {
+    override name = "StaleCardError";
+}
+
+/**
+ * Показывает состояние из ленты, прочитанной, когда правок было `seen`. `false` — править было нечего.
+ * Если карточку успели изменить после чтения, бросает: ленту надо прочитать заново.
+ */
+export function showChange(api: PrivateApi, telegramId: bigint, publicIds: string[], card: AdCard, seen: number): Promise<boolean> {
+    return cardTurn(telegramId, async () => {
+        const dialog = await prisma.hrDialog.findUnique({ where: { telegramId } });
+        const messageId = dialog?.cardMessageId ?? null;
+        if (messageId === null || !publicIds.includes(dialog!.enquiryPublicId ?? "")) return false;
+        const { text, keyboard } = renderAdCard(card, String(telegramId));
+        const shown = JSON.stringify([text, keyboard]);
+        if (shownByFeed.get(messageId) === shown) return false;
+        if ((redrawnAt.get(messageId) ?? 0) > seen) throw new StaleCardError();
+        try {
+            await editPrivate(api, hrChat(), messageId, text, keyboard, deadline(TELEGRAM_MS));
+        } catch (error) {
+            // Остальное, даже блокировку бота, стоит повторить: имя должно уйти, когда это станет возможно.
+            if (!isRefused(error) || isUnreachable(error)) throw error;
+            logger.error({ event: "ad_card.refused", publicId: card.publicId, reason: describeError(error) }, "Telegram refused the card");
+        }
+        remember(shownByFeed, messageId, shown);
+        if (dialog!.enquiryPublicId !== card.publicId) await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: card.publicId });
+        return true;
+    });
 }
 
 /**

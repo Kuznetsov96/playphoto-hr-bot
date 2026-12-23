@@ -2,7 +2,7 @@ import type { HrDialog } from "@prisma/client";
 import { Composer } from "grammy";
 import { deadline, editPrivate, settled } from "../ad-sources/hr-chat.js";
 import { parsePress, platformLabel, type AdPress } from "../ad-sources/card.js";
-import { cardTurn, readCard, renderResult } from "../ad-sources/card-delivery.js";
+import { cardTurn, readCard, redraw, renderResult } from "../ad-sources/card-delivery.js";
 import type { AdTouchResult } from "../ad-sources/contract.js";
 import { describeError } from "../ad-sources/outbox.js";
 import { ADMIN_IDS, HR_BUSINESS_TELEGRAM_ID, HR_INTAKE_ENABLED } from "../config.js";
@@ -82,7 +82,7 @@ async function handle(ctx: MyContext, client: PressClient, press: AdPress): Prom
         if (code === "AD_ENQUIRY_NOT_FOUND") {
             await answer(ctx, ADMIN_TEXTS["ad-card-gone"]);
             const showsAnother = dialog?.cardMessageId === message.message_id && dialog.enquiryPublicId !== press.publicId;
-            if (!showsAnother) return quietly(press, () => closeCard(ctx));
+            if (!showsAnother) return quietly(press, () => redraw(message.message_id, () => closeCard(ctx)));
             result = await read();
         } else if (REFUSALS[code]) {
             await answer(ctx, REFUSALS[code], true);
@@ -98,7 +98,8 @@ async function handle(ctx: MyContext, client: PressClient, press: AdPress): Prom
         }
     }
     const shown = result && renderResult(result, dialog);
-    if (shown) await quietly(press, () => editPrivate(ctx.api, message.chat.id, message.message_id, shown.text, shown.keyboard, deadline(EDIT_MS)));
+    if (shown) await quietly(press, () => redraw(message.message_id, () =>
+        editPrivate(ctx.api, message.chat.id, message.message_id, shown.text, shown.keyboard, deadline(EDIT_MS))));
 }
 
 /** Стоит ли в вебаппе то, что нажали. Код площадки карточка не отдаёт, поэтому сверяем подпись кнопки. */

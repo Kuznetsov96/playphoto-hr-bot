@@ -1225,6 +1225,8 @@ model AdTouchOutbox {
   /// Після доставки очищується до {}: імʼя й нік у черзі більше не потрібні.
   payload       Json
   attempts      Int       @default(0)
+  /// Скільки разів вебапп прийняв дотик, але його картку не можна прочитати.
+  badCards      Int       @default(0)
   /// Коли рядок можна брати. На час відправки зсувається вперед — це оренда рядка процесом.
   nextAttemptAt DateTime  @default(now())
   sentAt        DateTime?

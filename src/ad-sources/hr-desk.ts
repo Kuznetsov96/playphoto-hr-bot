@@ -3,6 +3,7 @@ import logger from "../core/logger.js";
 import type { AwsBusinessClient } from "../services/aws-business-client.js";
 import { startPolling } from "../utils/polling.js";
 import { finishUnreachableAlert } from "./admin-alerts.js";
+import { createCardSync } from "./card-changes.js";
 import { createCardDelivery } from "./card-delivery.js";
 import { finishConnectionAlerts, setAlertApi } from "./connection-alerts.js";
 import { confirmHrUsername } from "./connection.js";
@@ -19,8 +20,10 @@ export function startHrDesk(
 ): { onDelivered: AdTouchDelivered; stop: ReturnType<typeof startPolling>["stop"] } {
     const api = onceApi(botApi.token);
     setAlertApi(api, () => confirmHrUsername(api));
+    const syncCards = createCardSync(api, client);
     const { stop } = startPolling(
         async () => {
+            await syncCards();
             await finishConnectionAlerts();
             await finishUnreachableAlert(api);
             await remindHr(api, client);

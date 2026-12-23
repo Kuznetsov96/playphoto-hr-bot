@@ -50,9 +50,9 @@ export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promi
         at: at.toISOString(),
         placementCode,
     };
-    const done = (counted: boolean) => {
-        if (counted) log("success");
-        else logger.warn({ event: "candidate.ad_link.capped", limit: MAX_LINKS_PER_DAY }, "Too many ad links from one person today, not counted");
+    const done = (outcome: StartOutcome) => {
+        if (outcome === "new") log("success");
+        if (outcome === "capped") logger.warn({ event: "candidate.ad_link.capped", limit: MAX_LINKS_PER_DAY }, "Too many ad links from one person today, not counted");
     };
     const saved = saveStart(touch, from.id).then(
         done,
@@ -73,17 +73,19 @@ export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promi
     clearTimeout(timer);
 }
 
-/** `false` — за этот день от человека уже слишком много разных ссылок. */
-function saveStart(touch: AdTouchPayload, telegramId: number): Promise<boolean> {
+/** `known` — эта ссылка сегодня уже записана, `capped` — за день слишком много разных. */
+type StartOutcome = "new" | "known" | "capped";
+
+function saveStart(touch: AdTouchPayload, telegramId: number): Promise<StartOutcome> {
     return prisma.$transaction(async (tx) => {
         // Иначе одновременные нажатия насчитали бы одно и то же и все прошли.
         await lockDialog(tx, telegramId);
-        if (await tx.adTouchOutbox.findUnique({ where: { key: touch.key }, select: { id: true } })) return true;
+        if (await tx.adTouchOutbox.findUnique({ where: { key: touch.key }, select: { id: true } })) return "known";
         const today = await tx.adTouchOutbox.count({
             where: { key: { startsWith: `bot:${telegramId}:`, endsWith: `:${kyivClock(new Date(touch.at)).day}` } },
         });
-        if (today >= MAX_LINKS_PER_DAY) return false;
+        if (today >= MAX_LINKS_PER_DAY) return "capped";
         await enqueueTouch(touch, tx);
-        return true;
+        return "new";
     });
 }

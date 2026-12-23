@@ -4,13 +4,12 @@ type Reply = { error_code: number; description: string } | Error | "hang" | "los
 type Call = { method: string; payload: any };
 
 /** Настоящий grammY поверх ненастоящего Telegram: помнит вызовы и то, что сейчас видно в чатах. */
-export function fakeTelegram() {
+export function fakeTelegram(lastId = 100) {
     const calls: Call[] = [];
     /** Ответы на следующие вызовы метода; кончились — успех. */
     const replies = new Map<string, Reply[]>();
     const messages = new Map<string, { text: string; keyboard: any[][] }>();
     const state = { before: async (_call: Call) => {} };
-    let lastId = 100;
     const transformer = async (_prev: unknown, method: string, payload: any, signal?: AbortSignal): Promise<any> => {
         calls.push({ method, payload: structuredClone(payload) });
         await state.before({ method, payload });

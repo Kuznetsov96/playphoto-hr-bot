@@ -75,6 +75,16 @@ describe("карточка HR", () => {
         expect(visible(renderAdCard(makeCard({ name: "О.К. Коваль" })).text)).toContain("New enquiry: О.К. Коваль, @olya");
     });
 
+    it("имени и ника нет, но Telegram ID известен: «No name» ведёт в чат; у «не кандидата» ссылки нет", () => {
+        const nameless = { name: null, username: null };
+        expect(renderAdCard(makeCard({ ...nameless, decision: "SUITABLE" }), "111").text).toBe(
+            "New enquiry: <a href=\"tg://user?id=111\">No name</a>\nБорщагівка · variant A · 23.12");
+        expect(renderReminder([makeCard({ ...nameless, publicId: "b" })], false, new Map([["b", "222"]])).text).toContain("1. <a href=\"tg://user?id=222\">No name</a> · ");
+        expect(renderAdCard(makeCard({ ...nameless, decision: "NOT_CANDIDATE" }), "111").text).not.toContain("tg:");
+        const withName = renderAdCard(makeCard({ decision: "NOT_CANDIDATE" }), "111").text;
+        expect(withName).toBe("New enquiry: Name erased\nБорщагівка · variant A · 23.12");
+    });
+
     it("дата экранируется, даже если пришла странной", () => {
         expect(renderAdCard(makeCard({ date: "2026-<b>-&" })).text).not.toContain("<b>");
     });

@@ -41,7 +41,7 @@ export function renderAdCard(card: AdCard, telegramId?: string): { text: string;
         dayMonth(card.date),
     ].filter(Boolean).join(" · ");
     const lines = [`${ADMIN_TEXTS["ad-card-title"]}${person(card, telegramId)}`, source];
-    if (card.name && !card.username) lines.push(ADMIN_TEXTS["ad-card-no-username"]);
+    if (card.name && !card.username && card.decision !== "NOT_CANDIDATE") lines.push(ADMIN_TEXTS["ad-card-no-username"]);
 
     const rows: InlineKeyboardButton[][] = [];
     if (card.platformName === null && card.decision !== "NOT_CANDIDATE") {
@@ -95,9 +95,10 @@ export const openAdSources = (): InlineKeyboardMarkup => ({
 });
 
 function person({ name, username, decision }: AdCard, telegramId: string | undefined): string {
+    if (decision === "NOT_CANDIDATE") return ADMIN_TEXTS["ad-card-name-erased"];
     const nick = username ? `@${escaped(username, MAX_NAME)}` : null;
-    if (!name) return nick ?? ADMIN_TEXTS[decision === "NOT_CANDIDATE" ? "ad-card-name-erased" : "ad-card-no-name"];
-    const shown = escaped(name, MAX_NAME, unlinked);
+    if (!name && nick) return nick;
+    const shown = name ? escaped(name, MAX_NAME, unlinked) : ADMIN_TEXTS["ad-card-no-name"];
     if (nick) return `${shown}, ${nick}`;
     return telegramId ? `<a href="tg://user?id=${telegramId}">${shown}</a>` : shown;
 }

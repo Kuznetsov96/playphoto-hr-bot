@@ -54,5 +54,9 @@ describe("nextDialog", () => {
 });
 
 it("чистка удаляет только закончившиеся разговоры, с запасом в сутки на поздние обновления", () => {
-    expect(finishedDialogs(at(100 * DAY))).toEqual({ startedAt: { lt: at(9 * DAY) }, lastAt: { lt: at(92 * DAY) } });
+    expect(finishedDialogs(at(100 * DAY))).toEqual({
+        startedAt: { lt: at(9 * DAY) }, lastAt: { lt: at(92 * DAY) },
+        // Карточку ещё понадобится исправить: вебапп стирает имена через полгода.
+        OR: [{ cardMessageId: null }, { lastAt: { lt: at(-266 * DAY) } }],
+    });
 });

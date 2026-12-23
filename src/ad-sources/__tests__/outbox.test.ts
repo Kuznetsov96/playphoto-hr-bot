@@ -51,7 +51,7 @@ beforeEach(() => {
             if (!skipDuplicates) throw new Error("unique");
             return { count: 0 };
         }
-        rows.push({ id: rows.length + 1, attempts: 0, nextAttemptAt: new Date(), sentAt: null, stoppedAt: null, lastError: null, ...data });
+        rows.push({ id: rows.length + 1, attempts: 0, badCards: 0, nextAttemptAt: new Date(), sentAt: null, stoppedAt: null, lastError: null, ...data });
         return { count: 1 };
     });
     updateMany.mockImplementation(async ({ where, data }: any) => {
@@ -60,8 +60,9 @@ beforeEach(() => {
             && (!("stoppedAt" in where) || r.stoppedAt === null)
             && (!where.nextAttemptAt || +r.nextAttemptAt === +where.nextAttemptAt));
         if (!row) return { count: 0 };
-        const { attempts, ...rest } = data;
+        const { attempts, badCards, ...rest } = data;
         Object.assign(row, rest);
+        if (badCards) row.badCards += badCards.increment;
         if (attempts) row.attempts += attempts.increment;
         return { count: 1 };
     });
@@ -200,8 +201,25 @@ describe("deliverDueTouches", () => {
             vi.setSystemTime(Date.now() + 600_000);
         }
         expect(pushAdTouch.mock.calls.filter(([sent]) => sent.key === touch.key)).toHaveLength(10);
-        expect(rows[0]).toMatchObject({ sentAt: null, stoppedAt: expect.any(Date), lastError: "InvalidAdCardError" });
+        expect(rows[0]).toMatchObject({ sentAt: null, stoppedAt: expect.any(Date), lastError: "InvalidAdCardError", payload: {} });
         expect(rows[1].sentAt).not.toBeNull();
+    });
+
+    it("довгий збій вебаппа до межі поганих карток не зараховується", async () => {
+        const pushAdTouch = vi.fn().mockRejectedValue(new AwsBusinessApiError(503, undefined, "x"));
+        await enqueueTouch(touch);
+        const pass = async (times: number) => {
+            for (let i = 0; i < times; i++) {
+                await deliverDueTouches({ pushAdTouch });
+                vi.setSystemTime(Date.now() + 600_000);
+            }
+        };
+        await pass(15);
+        pushAdTouch.mockRejectedValue(new InvalidAdCardError());
+        await pass(9);
+        expect(rows[0]).toMatchObject({ stoppedAt: null, payload: touch });
+        await pass(1);
+        expect(rows[0]).toMatchObject({ stoppedAt: expect.any(Date), payload: {} });
     });
 
     it("картка не читається вже в onDelivered: межа та сама", async () => {

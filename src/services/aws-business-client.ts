@@ -9,6 +9,7 @@ import {
     adCardSchema,
     adRemindedSchema,
     readCards,
+    readChangedCards,
     readMarkers,
     readTouchResult,
     type AdCard,
@@ -17,6 +18,7 @@ import {
     type AdMarkers,
     type AdTouchPayload,
     type AdTouchResult,
+    type ChangedCards,
 } from "../ad-sources/contract.js";
 
 const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
@@ -2220,6 +2222,12 @@ export class AwsBusinessClient {
     async overdueAdEnquiries(): Promise<{ items: AdCard[] }> {
         const body = await this.request("/recruiting/ad-enquiries/overdue", { method: "GET" });
         return readCards(body);
+    }
+
+    /** Карточки, изменённые после курсора. Без курсора — только нынешний курсор. 400 AD_CURSOR_INVALID — курсор не прочитан. */
+    async changedAdCards(after: string | null, limit: number): Promise<ChangedCards> {
+        const query = new URLSearchParams({ limit: String(limit), ...(after === null ? {} : { after }) });
+        return readChangedCards(await this.request(`/recruiting/cards/changed?${query}`, { method: "GET" }));
     }
 
     async markAdReminded(publicIds: string[]): Promise<{ updated: number }> {

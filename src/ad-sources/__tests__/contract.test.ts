@@ -50,6 +50,39 @@ describe("карточка от вебаппа", () => {
     });
 });
 
+describe("изменённые карточки", () => {
+    it("адрес и ответ — по договору", async () => {
+        reply({ cards: [{ publicId: makeCard().publicId, card: makeCard() }], cursor: "a/b+c=", more: true, addedLater: 1 });
+        expect(await client.changedAdCards("x/y+z=", 20)).toEqual({ cards: [{ publicId: makeCard().publicId, card: makeCard() }], cursor: "a/b+c=", more: true });
+        expect(vi.mocked(fetch).mock.calls[0]![0]).toBe("https://api.example.test/recruiting/cards/changed?limit=20&after=x%2Fy%2Bz%3D");
+        await client.changedAdCards(null, 20);
+        expect(vi.mocked(fetch).mock.calls[1]![0]).toBe("https://api.example.test/recruiting/cards/changed?limit=20");
+    });
+    it.each([["пустой", ""], ["длинный", "x".repeat(101)]])("курсор %s не принимается", async (_name, cursor) => {
+        reply({ cards: [], cursor, more: false });
+        await expect(client.changedAdCards(null, 20)).rejects.toThrow();
+    });
+    it("плохая карточка выпадает одна", async () => {
+        reply({ cards: [{ publicId: makeCard().publicId, card: makeCard({ date: "x" }) }, { publicId: makeCard().publicId, card: makeCard() }], cursor: "c", more: false });
+        expect((await client.changedAdCards("b", 20)).cards).toHaveLength(1);
+    });
+});
+
+describe("список, где плохо всё", () => {
+    it("метки: ошибка, а не пустой список", async () => {
+        reply({ platforms: [{ code: "x".repeat(17), marker: "a" }], variants: [] });
+        await expect(client.getAdMarkers()).rejects.toThrow();
+        reply({ platforms: [], variants: [] });
+        expect(await client.getAdMarkers()).toEqual({ platforms: [], variants: [] });
+    });
+    it("напоминание: ошибка, а не «напоминать не о ком»", async () => {
+        reply({ items: [makeCard({ date: "x" })] });
+        await expect(client.overdueAdEnquiries()).rejects.toThrow();
+        reply({ items: [] });
+        expect(await client.overdueAdEnquiries()).toEqual({ items: [] });
+    });
+});
+
 describe("метки", () => {
     const good = { code: "p1", marker: "Борщагівка" };
     it("слишком длинный код выбрасывается один, остальные работают; в журнале одна строка, пока ничего не изменилось", async () => {
