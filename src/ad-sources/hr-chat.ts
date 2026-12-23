@@ -51,5 +51,8 @@ export function isDefiniteFailure(error: unknown): boolean {
     return error instanceof GrammyError || isUnreachable(error);
 }
 
+/** Telegram ответил сбоем: он может быть и на одно это сообщение. */
+export const isServerError = (error: unknown): boolean => error instanceof GrammyError && error.error_code >= 500;
+
 /** Telegram отклонил сам запрос: повтор даст то же. */
 export const isRefused = (error: unknown): boolean => error instanceof GrammyError && error.error_code === 400;

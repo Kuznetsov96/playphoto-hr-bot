@@ -33,6 +33,8 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
     let telegram: ReturnType<typeof fakeTelegram>;
     /** Лента вебаппа: курсор — номер последнего изменения; `overlap` повторяет последние. */
     let feed: AdCard[];
+    /** Прежний id влитого обращения: он снаружи, внутри — оставшееся. */
+    let mergedFrom: Map<string, string>;
     let overlap: number;
     let failure: Error | null;
     let firstId = 0;
@@ -43,7 +45,7 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
             const from = Math.max(0, Number(after.slice(1)) - overlap);
             const cards = feed.slice(from, from + limit);
             return {
-                cards: cards.map((card) => ({ publicId: card.publicId, card: structuredClone(card) })),
+                cards: cards.map((card) => ({ publicId: mergedFrom.get(card.publicId) ?? card.publicId, card: structuredClone(card) })),
                 cursor: `c${Math.max(from + cards.length, Number(after.slice(1)))}`, more: from + limit < feed.length,
             };
         }),
@@ -67,7 +69,7 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
         await prisma.hrDialog.deleteMany();
         // Номера сообщений в чате не повторяются, а память о карточках живёт дольше теста.
         telegram = fakeTelegram(firstId += 1_000);
-        [feed, overlap, failure] = [[], 0, null];
+        [feed, overlap, failure, mergedFrom] = [[], 0, null, new Map()];
         sync = changes.createCardSync(telegram.api, client);
     });
     afterEach(() => vi.restoreAllMocks());
@@ -88,12 +90,13 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
     const shown = (n: number) => telegram.messages.get(`${HR_ID}:${messageOf.get(n)}`)!;
     const edits = () => telegram.of("editMessageText").length;
     const logged = () => log.mock.calls.map(([entry]) => entry);
-    const press = async (n: number, code: string, webapp: ReturnType<typeof fakeWebapp>) => {
+    /** `on` — на чьей карточке нажали. */
+    const press = async (n: number, code: string, webapp: ReturnType<typeof fakeWebapp>, on = n) => {
         const bot = telegram.bot();
         bot.use(handlers.createAdSourceHandlers(webapp as any) as any);
         await bot.handleUpdate({ update_id: 1, callback_query: {
             id: "q", chat_instance: "c", data: `ad:d:${code}:${id(n)}`, from: { id: HR_ID, is_bot: false, first_name: "HR" },
-            message: { message_id: messageOf.get(n)!, date: 1, chat: { id: HR_ID, type: "private", first_name: "HR" }, text: "x" },
+            message: { message_id: messageOf.get(on)!, date: 1, chat: { id: HR_ID, type: "private", first_name: "HR" }, text: "x" },
         } } as any);
     };
 
@@ -258,6 +261,140 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
         feed.push(erased(1));
         await sync();
         expect(shown(1).text).toContain("Name erased");
+    });
+
+    const cursor = async () => JSON.parse((await prisma.systemState.findUniqueOrThrow({ where: { key: "ad_card_changes" } })).value).cursor;
+    const INTERNAL = { error_code: 500, description: "Internal Server Error" };
+    /** Telegram отвечает 500 на правку этой карточки, остальные правит. */
+    const breakCard = (n: number) => {
+        telegram.state.before = async ({ method, payload }) => {
+            if (method === "editMessageText") telegram.fail(method, ...(payload.message_id === messageOf.get(n) ? [INTERNAL] : []));
+        };
+    };
+    const editsOf = (n: number) => telegram.of("editMessageText").filter(({ message_id }) => message_id === messageOf.get(n)).length;
+
+    it("Telegram отвечает 500 на одну карточку: остальные доведены и второй раз не правятся, курсор на месте", async () => {
+        for (const n of [1, 2, 3]) await show(n);
+        await sync();
+        feed.push(erased(1), erased(2), erased(3));
+        breakCard(1);
+        for (let i = 0; i < 3; i++) await sync();
+        expect([1, 2, 3].map(editsOf)).toEqual([3, 1, 1]);
+        expect(shown(3).text).toContain("Name erased");
+        expect(await cursor()).toBe("c0");
+        telegram.state.before = async () => {};
+        await sync();
+        expect(shown(1).text).toContain("Name erased");
+        expect(await cursor()).toBe("c3");
+    });
+
+    it("десять проходов подряд 500: ошибка в журнале, идём дальше; повтор в ленте снова не держит, новое изменение пробуем", async () => {
+        await show(1);
+        await show(2);
+        await sync();
+        overlap = 5;
+        feed.push(erased(1));
+        breakCard(1);
+        for (let i = 0; i < 9; i++) await sync();
+        expect(await cursor()).toBe("c0");
+        await sync();
+        expect(await cursor()).toBe("c1");
+        feed.push(erased(2));
+        for (let i = 0; i < 3; i++) await sync();
+        expect(await cursor()).toBe("c2");
+        expect(shown(2).text).toContain("Name erased");
+        expect(editsOf(1)).toBe(10);
+        expect(logged().filter(({ event }) => event === "ad_card_changes.card_skipped")).toEqual([{ event: "ad_card_changes.card_skipped", publicId: id(1), passes: 10 }]);
+        telegram.state.before = async () => {};
+        feed.push(enquiry(1, { decision: "SUITABLE" }));
+        await sync();
+        expect(labels(shown(1).keyboard)[0]![0]).toBe("✓ Suitable");
+    });
+
+    it("успех между сбоями обнуляет счёт; 429 и обрыв сети в счёт не идут", async () => {
+        await show(1);
+        await sync();
+        feed.push(erased(1));
+        for (let i = 0; i < 12; i++) {
+            telegram.fail("editMessageText", i % 2 ? new Error("network") : { error_code: 429, description: "Too Many Requests" });
+            await sync();
+        }
+        expect(await cursor()).toBe("c0");
+        breakCard(1);
+        for (let i = 0; i < 9; i++) await sync();
+        telegram.state.before = async () => {};
+        await sync();
+        expect(await cursor()).toBe("c1");
+        feed.push(enquiry(1, { decision: "SUITABLE" }));
+        breakCard(1);
+        for (let i = 0; i < 9; i++) await sync();
+        expect(await cursor()).toBe("c1");
+    });
+
+    it("HR нажал кнопку: лента приносит то же самое, лишней правки нет", async () => {
+        await show(1);
+        await sync();
+        await press(1, "s", fakeWebapp(enquiry(1)));
+        expect(edits()).toBe(1);
+        feed.push(enquiry(1, { decision: "SUITABLE" }));
+        await sync();
+        expect(edits()).toBe(1);
+        expect(await cursor()).toBe("c1");
+        expect(labels(shown(1).keyboard)[0]![0]).toBe("✓ Suitable");
+    });
+
+    it("нажатие не перерисовалось: лента доводит", async () => {
+        await show(1);
+        await sync();
+        telegram.fail("editMessageText", new Error("network"));
+        await press(1, "s", fakeWebapp(enquiry(1)));
+        feed.push(enquiry(1, { decision: "SUITABLE" }));
+        await sync();
+        expect(labels(shown(1).keyboard)[0]![0]).toBe("✓ Suitable");
+    });
+
+    describe("слияние", () => {
+        /** Карточка HR была у обращения 1; осталось заведённое руками 50. */
+        const survivor = (over: Partial<AdCard> = {}) => enquiry(50, { channel: "MANUAL", name: "Ручна", username: null, ...over });
+        beforeEach(async () => {
+            await show(1);
+            await sync();
+            mergedFrom.set(id(50), id(1));
+        });
+
+        it("карточка находится по прежнему id и показывает оставшееся; нажатие идёт уже ему", async () => {
+            feed.push(survivor());
+            await sync();
+            expect(shown(1).text).toContain("New enquiry: <a href=\"tg://user?id=1\">Ручна</a>");
+            expect(shown(1).keyboard[0]![0].callback_data).toBe(`ad:d:s:${id(50)}`);
+            expect((await prisma.hrDialog.findFirstOrThrow()).enquiryPublicId).toBe(id(50));
+            const webapp = fakeWebapp(survivor());
+            const save = vi.spyOn(webapp, "setAdDecision");
+            await press(50, "s", webapp, 1);
+            expect(save).toHaveBeenCalledWith(id(50), "SUITABLE", expect.any(Number));
+            expect(labels(shown(1).keyboard)[0]![0]).toBe("✓ Suitable");
+        });
+
+        it.each([["прежний id снаружи", true], ["уже только новый id", false]])("«не кандидат» на оставшемся (%s): имени на карточке нет", async (_name, old) => {
+            feed.push(survivor());
+            await sync();
+            if (!old) mergedFrom.clear();
+            feed.push(survivor({ name: null, decision: "NOT_CANDIDATE" }));
+            await sync();
+            expect(shown(1).text).toContain("Name erased");
+            expect(JSON.stringify(shown(1))).not.toMatch(/Ручна|Людина|tg:/u);
+        });
+
+        it("новый id не записался: курсор не сдвинут, следующий проход записывает", async () => {
+            feed.push(survivor());
+            await prisma.$executeRawUnsafe(`ALTER TABLE "HrDialog" ADD CONSTRAINT refuse CHECK ("enquiryPublicId" <> '${id(50)}')`);
+            await sync();
+            expect(await cursor()).toBe("c0");
+            await prisma.$executeRawUnsafe(`ALTER TABLE "HrDialog" DROP CONSTRAINT refuse`);
+            await sync();
+            expect(await cursor()).toBe("c1");
+            expect((await prisma.hrDialog.findFirstOrThrow()).enquiryPublicId).toBe(id(50));
+        });
     });
 
     it("рабочий стол HR сам делает это раз в минуту и досылает отложенное сообщение админам", async () => {

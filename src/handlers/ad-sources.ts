@@ -82,7 +82,7 @@ async function handle(ctx: MyContext, client: PressClient, press: AdPress): Prom
         if (code === "AD_ENQUIRY_NOT_FOUND") {
             await answer(ctx, ADMIN_TEXTS["ad-card-gone"]);
             const showsAnother = dialog?.cardMessageId === message.message_id && dialog.enquiryPublicId !== press.publicId;
-            if (!showsAnother) return quietly(press, () => redraw(message.message_id, () => closeCard(ctx)));
+            if (!showsAnother) return quietly(press, () => redraw(message.message_id, null, () => closeCard(ctx)));
             result = await read();
         } else if (REFUSALS[code]) {
             await answer(ctx, REFUSALS[code], true);
@@ -98,7 +98,7 @@ async function handle(ctx: MyContext, client: PressClient, press: AdPress): Prom
         }
     }
     const shown = result && renderResult(result, dialog);
-    if (shown) await quietly(press, () => redraw(message.message_id, () =>
+    if (shown) await quietly(press, () => redraw(message.message_id, shown, () =>
         editPrivate(ctx.api, message.chat.id, message.message_id, shown.text, shown.keyboard, deadline(EDIT_MS))));
 }
 

@@ -90,6 +90,7 @@ async function sendCard(api: PrivateApi, touch: AdTouchPayload, card: AdCard): P
     // Место уже не наше: карточку ведёт кто-то другой, вторая с кнопками не нужна.
     if (!(await writeDialog(ours, telegramId, { cardMessageId: messageId, cardReservedAt: null }))) throw new CardBusyError();
     await settled(api.editMessageReplyMarkup(hrChat(), messageId, { reply_markup: keyboard }, signal));
+    remember(shownNow, messageId, look({ text, keyboard }));
     logger.info({ event: "ad_card.sent", publicId: card.publicId }, "HR card sent");
 }
 
@@ -122,22 +123,30 @@ async function refreshCard(
         await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: result.enquiry.publicId, cardTouchKey: key });
     }
     const shown = renderResult(result, dialog);
-    if (shown) await redraw(messageId, () => editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS)));
+    if (shown) await redraw(messageId, shown, () => editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS)));
 }
 
-/** Что карточка показывает после ленты изменений: та повторяется, а одинаковую правку слать незачем. */
-const shownByFeed = new Map<number, string>();
+type Look = ReturnType<typeof renderAdCard>;
+const look = ({ text, keyboard }: Look): string => JSON.stringify([text, keyboard]);
+
+/** Что карточка показывает сейчас: лента повторяется и приносит сделанное кнопкой, а одинаковую правку слать незачем. */
+const shownNow = new Map<number, string>();
 /** Номер последней правки карточки не из ленты; по нему видно, что было раньше, а что позже чтения. */
 let redraws = 0;
 export const redrawsSoFar = (): number => redraws;
 const redrawnAt = new Map<number, number>();
 const MAX_REMEMBERED = 5_000;
 
-/** Любая правка карточки не из ленты: иначе лента сочла бы показанным то, чего уже нет. */
-export async function redraw(messageId: number, edit: () => Promise<void>): Promise<void> {
-    shownByFeed.delete(messageId);
+/**
+ * Любая правка карточки не из ленты: иначе лента сочла бы показанным то, чего уже нет. `shown` — что
+ * будет на карточке; `null` — такого вида лента не даёт.
+ */
+export async function redraw(messageId: number, shown: Look | null, edit: () => Promise<void>): Promise<void> {
+    // До правки: не удалась — что на карточке, неизвестно.
+    shownNow.delete(messageId);
     remember(redrawnAt, messageId, ++redraws);
     await edit();
+    if (shown) remember(shownNow, messageId, look(shown));
 }
 
 function remember<T>(memory: Map<number, T>, messageId: number, value: T): void {
@@ -145,13 +154,13 @@ function remember<T>(memory: Map<number, T>, messageId: number, value: T): void 
     memory.set(messageId, value);
 }
 
-class StaleCardError extends Error {
+/** Карточку изменили после чтения ленты: ленту надо прочитать заново. */
+export class StaleCardError extends Error {
     override name = "StaleCardError";
 }
 
 /**
  * Показывает состояние из ленты, прочитанной, когда правок было `seen`. `false` — править было нечего.
- * Если карточку успели изменить после чтения, бросает: ленту надо прочитать заново.
  */
 export function showChange(api: PrivateApi, telegramId: bigint, publicIds: string[], card: AdCard, seen: number): Promise<boolean> {
     return cardTurn(telegramId, async () => {
@@ -159,9 +168,11 @@ export function showChange(api: PrivateApi, telegramId: bigint, publicIds: strin
         const messageId = dialog?.cardMessageId ?? null;
         if (messageId === null || !publicIds.includes(dialog!.enquiryPublicId ?? "")) return false;
         const { text, keyboard } = renderAdCard(card, String(telegramId));
-        const shown = JSON.stringify([text, keyboard]);
-        if (shownByFeed.get(messageId) === shown) return false;
+        const shown = look({ text, keyboard });
+        if (shownNow.get(messageId) === shown) return false;
         if ((redrawnAt.get(messageId) ?? 0) > seen) throw new StaleCardError();
+        // Сначала id: упади запись после правки, карточка считалась бы готовой с прежним.
+        if (dialog!.enquiryPublicId !== card.publicId) await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: card.publicId });
         try {
             await editPrivate(api, hrChat(), messageId, text, keyboard, deadline(TELEGRAM_MS));
         } catch (error) {
@@ -169,8 +180,7 @@ export function showChange(api: PrivateApi, telegramId: bigint, publicIds: strin
             if (!isRefused(error) || isUnreachable(error)) throw error;
             logger.error({ event: "ad_card.refused", publicId: card.publicId, reason: describeError(error) }, "Telegram refused the card");
         }
-        remember(shownByFeed, messageId, shown);
-        if (dialog!.enquiryPublicId !== card.publicId) await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: card.publicId });
+        remember(shownNow, messageId, shown);
         return true;
     });
 }
