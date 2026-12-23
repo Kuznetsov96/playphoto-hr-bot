@@ -1215,3 +1215,42 @@ model SeekerHit {
   @@index([authorTgId, createdAt])
   @@index([createdAt])
 }
+
+/// Ad sources: черга дотиків (написала HR або натиснула «Старт» за посиланням) у вебапп.
+/// Тексту повідомлень тут немає й бути не може — лише коди міток (src/ad-sources/contract.ts).
+model AdTouchOutbox {
+  id            Int       @id @default(autoincrement())
+  /// Ключ ідемпотентності: повтор того самого апдейту не створює другого рядка.
+  key           String    @unique
+  /// Після доставки очищується до {}: імʼя й нік у черзі більше не потрібні.
+  payload       Json
+  attempts      Int       @default(0)
+  /// Коли рядок можна брати. На час відправки зсувається вперед — це оренда рядка процесом.
+  nextAttemptAt DateTime  @default(now())
+  sentAt        DateTime?
+  /// Вебапп остаточно відмовив; рядок лишається для розбору.
+  stoppedAt     DateTime?
+  /// Лише HTTP-статус і код або назва помилки, без її тексту.
+  lastError     String?
+  createdAt     DateTime  @default(now())
+
+  @@index([sentAt, stoppedAt, nextAttemptAt])
+}
+
+enum HrDialogStarter {
+  IN
+  OUT
+}
+
+/// Ad sources: розмова людини з акаунтом HR. Без тексту: лише хто почав і скільки вхідних.
+model HrDialog {
+  telegramId      BigInt          @id
+  startedAt       DateTime
+  startedBy       HrDialogStarter
+  incomingCount   Int             @default(0)
+  lastAt          DateTime
+  /// Джерело визначено — наступні повідомлення не перевіряються.
+  resolvedAt      DateTime?
+  enquiryPublicId String?
+  cardMessageId   Int?
+}

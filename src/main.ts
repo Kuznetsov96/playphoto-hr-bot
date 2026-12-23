@@ -33,6 +33,8 @@ import { run, type RunnerHandle } from "@grammyjs/runner";
 import { ADMIN_IDS, BUSINESS_DATA_SOURCE, SUPPORT_THREADS_ENABLED } from "./config.js";
 import { awsBusinessSyncService } from "./services/aws-business-sync.js";
 import { telegramBlocklist } from "./services/telegram-blocklist.js";
+import { startAdTouchDispatcher } from "./ad-sources/outbox.js";
+import { awsBusinessClient } from "./services/aws-business-client.js";
 import { reconcileKnownChats } from "./services/known-chat-reconciler.js";
 
 let runner: RunnerHandle | undefined;
@@ -53,6 +55,7 @@ let staffActivationSweepTimer: NodeJS.Timeout | undefined;
 let supportThreadJobsTimer: NodeJS.Timeout | undefined;
 let scheduleMirrorTimer: NodeJS.Timeout | undefined;
 let unresolvedCityTimer: NodeJS.Timeout | undefined;
+let adTouchTimer: NodeJS.Timeout | undefined;
 
 async function bootstrap() {
     configureContainer();
@@ -175,6 +178,8 @@ async function bootstrap() {
         replacementStatusSweepTimer = startReplacementStatusSweep(bot.api);
         staffActivationSweepTimer = startStaffActivationSweep(bot.api);
         supportThreadJobsTimer = startSupportThreadJobs(bot.api);
+        // Без адреса вебаппа отправлять некуда: строки ждут в очереди.
+        if (BUSINESS_DATA_SOURCE === "aws") adTouchTimer = startAdTouchDispatcher(awsBusinessClient);
         startBirthdayLoop(bot);
         shiftReminderTimer = startShiftReminderLoop(bot);
         // Nothing else notices when the schedule sync dies: the loop swallows its
@@ -296,6 +301,7 @@ async function shutdown(signal: string) {
         if (supportThreadJobsTimer) clearInterval(supportThreadJobsTimer);
         if (scheduleMirrorTimer) clearInterval(scheduleMirrorTimer);
         if (unresolvedCityTimer) clearInterval(unresolvedCityTimer);
+        if (adTouchTimer) clearInterval(adTouchTimer);
         if (shiftReminderTimer) clearInterval(shiftReminderTimer);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
         if (shootTaskPoller && !(await shootTaskPoller.stop(SHOOT_TASK_STOP_TIMEOUT_MS))) {
