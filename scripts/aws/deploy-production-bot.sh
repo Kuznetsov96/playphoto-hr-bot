@@ -241,6 +241,7 @@ export DOCKER_CONFIG="$docker_config_directory"
 
 cleanup() {
   rm -f "$runtime_json_file" "$environment_file" "$google_file"
+  unset MIGRATE_DATABASE_URL
   if [[ -n "$registry" ]]; then
     docker logout "$registry" >/dev/null 2>&1 || true
   fi
@@ -273,6 +274,35 @@ jq -e '
   (.businessApiToken | type == "string" and length >= 32)
 ' "$runtime_json_file" >/dev/null
 
+# Сертификат RDS проверяется (аудит БД 23.12.2026, OWASP A02). Prisma 6.19 проверяет его
+# только при sslcert=<CA>&sslaccept=strict: sslmode=verify-full он молча игнорирует (проверено
+# в прод-контейнере 23.12: чужой CA проходил). Prisma читает лишь первый сертификат файла,
+# поэтому в ревизии один корень RSA2048 G1 eu-north-1; он монтируется в bot и seeker.
+rds_ca_file="$DEPLOY_DIRECTORY/rds-ca.pem"
+rds_ca_container_path="/etc/playphoto/rds-ca.pem"
+[[ -s "$rds_ca_file" && "$(grep -c 'BEGIN CERTIFICATE' "$rds_ca_file")" == 1 ]] || {
+  echo "Deployment refused: $rds_ca_file must hold exactly one RDS root certificate." >&2
+  exit 1
+}
+
+verified_database_url() {
+  local url="$1" base query part
+  local -a parts=() kept=()
+  base="${url%%\?*}"
+  query=""
+  [[ "$url" == *\?* ]] && query="${url#*\?}"
+  IFS='&' read -r -a parts <<<"$query"
+  for part in "${parts[@]}"; do
+    case "${part%%=*}" in
+      sslmode | sslcert | sslaccept | sslrootcert | "") ;;
+      *) kept+=("$part") ;;
+    esac
+  done
+  kept+=("sslmode=require" "sslcert=$rds_ca_container_path" "sslaccept=strict")
+  local IFS='&'
+  printf '%s?%s' "$base" "${kept[*]}"
+}
+
 jq -r '.dockerEnv' "$runtime_json_file" >"$environment_file"
 jq -r '.googleServiceAccountJson' "$runtime_json_file" >"$google_file"
 jq -e . "$google_file" >/dev/null
@@ -291,7 +321,7 @@ set_env NODE_ENV production
 set_env BUSINESS_DATA_SOURCE aws
 set_env AWS_BUSINESS_API_URL "$(jq -r '.businessApiUrl' "$runtime_json_file")"
 set_env AWS_BUSINESS_API_TOKEN "$(jq -r '.businessApiToken' "$runtime_json_file")"
-set_env DATABASE_URL "$(jq -r '.databaseUrl' "$runtime_json_file")"
+set_env DATABASE_URL "$(verified_database_url "$(jq -r '.databaseUrl' "$runtime_json_file")")"
 set_env REDIS_URL "$(jq -r '.redisUrl // "redis://redis:6379"' "$runtime_json_file")"
 set_env AWS_SCHEDULE_SHADOW_READ_ENABLED "$AWS_SCHEDULE_SHADOW_READ_ENABLED"
 set_env AWS_SCHEDULE_CANONICAL_READ_ENABLED "$AWS_SCHEDULE_CANONICAL_READ_ENABLED"
@@ -331,6 +361,28 @@ fi
 
 "${selected[@]}" config --quiet
 "${selected[@]}" pull
+
+# Миграции — отдельным разовым контейнером до замены бота, под ролью-владельцем таблиц
+# playphoto_bot_migrator, если она есть в секрете (scripts/aws/split-migration-role-bot.sh);
+# бот работает под playphoto_bot_app только с чтением и записью строк. Строка мигратора идёт
+# в окружение процесса (-e без значения), не в argv и не в .env. Без ключа — роль приложения,
+# как раньше. npm start:* тоже зовёт migrate deploy, но после этого шага применять ему нечего.
+# Граница: от выполнения кода в контейнере не защищает — контейнеры получают роль инстанса
+# через IMDS (hop limit 2), а она читает этот секрет.
+migration_url="$(jq -r '.migrationDatabaseUrl // ""' "$runtime_json_file")"
+if [[ -n "$migration_url" ]]; then
+  echo "Migrations run as the dedicated migration role."
+  MIGRATE_DATABASE_URL="$(verified_database_url "$migration_url")"
+else
+  echo "migrationDatabaseUrl is not set: migrations run as the runtime role."
+  MIGRATE_DATABASE_URL="$(verified_database_url "$(jq -r '.databaseUrl' "$runtime_json_file")")"
+fi
+unset migration_url
+export MIGRATE_DATABASE_URL
+DATABASE_URL="$MIGRATE_DATABASE_URL" "${selected[@]}" run --rm --no-deps -e DATABASE_URL bot \
+  npx prisma migrate deploy
+unset MIGRATE_DATABASE_URL
+
 "${selected[@]}" up -d --remove-orphans
 wait_for_stable_container "$expected_command" "${selected[@]}"
 trap - ERR

@@ -386,6 +386,8 @@ jobs:
           install -m 0644 deploy/aws/appspec.yml "${revision_directory}/appspec.yml"
           install -m 0644 compose.aws.yaml "${revision_directory}/compose.aws.yaml"
           install -m 0644 compose.aws.live.yaml "${revision_directory}/compose.aws.live.yaml"
+          # Корень RDS eu-north-1 (один сертификат: Prisma читает только первый в файле).
+          install -m 0644 deploy/aws/rds-ca-eu-north-1-rsa2048-g1.pem "${revision_directory}/rds-ca.pem"
           install -m 0755 deploy/aws/hooks/*.sh "${revision_directory}/hooks/"
           install -m 0755 \
             scripts/aws/deploy-production-bot.sh \

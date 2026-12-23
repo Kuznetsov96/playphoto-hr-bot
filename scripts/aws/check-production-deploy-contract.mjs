@@ -57,7 +57,10 @@ const requirements = [
     ["validate checks live command", content.validate, 'expected_command="start:live"'],
     ["validate checks the shadow flag", content.validate, "actual_shadow_flag"],
     ["validate checks the canonical flag", content.validate, "actual_canonical_flag"],
-    ["validate invokes rollback on failure", content.validate, "deploy-production-bot.sh rollback"]
+    ["validate invokes rollback on failure", content.validate, "deploy-production-bot.sh rollback"],
+    ["workflow ships the RDS root certificate", content.workflow, "rds-ca-eu-north-1-rsa2048-g1.pem"],
+    ["deploy verifies the RDS certificate", content.deploy, "sslaccept=strict"],
+    ["deploy migrates before replacing the bot", content.deploy, "npx prisma migrate deploy"]
 ];
 
 for (const [description, value, expected] of requirements) {

@@ -11,6 +11,7 @@ services:
       - /opt/playphoto-bot/.env
     volumes:
       - /opt/playphoto-bot/google-service-account.json:/app/google-service-account.json:ro
+      - /opt/playphoto-bot/rds-ca.pem:/etc/playphoto/rds-ca.pem:ro
     depends_on:
       redis:
         condition: service_healthy
