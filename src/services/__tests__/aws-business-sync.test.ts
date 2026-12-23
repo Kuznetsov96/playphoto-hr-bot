@@ -29,10 +29,12 @@ function transactionStub() {
             updateMany: vi.fn().mockResolvedValue({ count: 0 }),
         },
         locationOpeningHours: {
+            findMany: vi.fn().mockResolvedValue([]),
             deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
             createMany: vi.fn().mockResolvedValue({ count: 0 }),
         },
         user: {
+            findUnique: vi.fn().mockResolvedValue(null),
             upsert: vi.fn().mockResolvedValue({ id: "user-1" }),
         },
         staffProfile: {
@@ -669,5 +671,144 @@ describe("AwsBusinessSyncService — blockedTelegramIds", () => {
             expect.objectContaining({ err: expect.any(Error) }),
             expect.any(String),
         );
+    });
+});
+
+// 23.12.2026: прохід кожні п'ять хвилин переписував усе вікно — 15,7 млн UPDATE
+// `WorkShift` за 82 дні на 4,8 тис. рядків. Тепер пишеться лише те, що змінилося.
+describe("AwsBusinessSyncService — пише лише змінене", () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        prismaMock.staffProfile.count.mockResolvedValue(0);
+        prismaMock.staffProfile.findMany.mockResolvedValue([]);
+        prismaMock.user.findMany.mockResolvedValue([]);
+        prismaMock.systemState.upsert.mockResolvedValue(undefined);
+    });
+
+    const SHIFT_ID = "33333333-3333-4333-8333-333333333300";
+    const LOCATION = {
+        publicId: "22222222-2222-4222-8222-222222222200",
+        canonicalCode: "location-0",
+        name: "Location 0",
+        city: "Kyiv",
+        isActive: true,
+        openingHours: [{ dayOfWeek: 1, opens: "10:00", closes: "21:00" }, { dayOfWeek: 2, opens: "10:00", closes: "21:00" }],
+    };
+
+    function withShift(startsAt: string) {
+        const base = snapshot([{ telegramId: "486213975" }]);
+        return {
+            ...base,
+            locations: [LOCATION],
+            shifts: [{
+                publicId: SHIFT_ID,
+                employeePublicId: base.employees[0]!.publicId,
+                employeeTelegramId: "486213975",
+                locationPublicId: LOCATION.publicId,
+                locationCode: "location-0",
+                localDate: "2026-08-10",
+                startsAt,
+                endsAt: "2026-08-10T18:00:00.000Z",
+            }],
+        };
+    }
+
+    function knownWorld() {
+        const transaction = { ...transactionStub(), parcel: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) } };
+        transaction.location.findFirst.mockResolvedValue({ id: "location-1", address: null });
+        transaction.location.update.mockResolvedValue({ id: "location-1" });
+        transaction.location.findMany.mockResolvedValue([{ id: "location-1", canonicalCode: "location-0" }]);
+        // Порядок навмисно інший, ніж у знімку: набір той самий.
+        transaction.locationOpeningHours.findMany.mockResolvedValue([
+            { dayOfWeek: 2, opens: "10:00", closes: "21:00" },
+            { dayOfWeek: 1, opens: "10:00", closes: "21:00" },
+        ]);
+        transaction.user.findUnique.mockResolvedValue({
+            id: "user-1", username: null, firstName: "Test", lastName: "Employee", role: "STAFF",
+        });
+        transaction.staffProfile.findUnique.mockResolvedValue({
+            id: "staff-1", awsEmployeePublicId: "11111111-1111-4111-8111-111111111110", fullName: "Test Employee",
+            surnameNameDot: "Employee T.", phone: null, birthDate: null, isActive: true, locationId: null,
+            deactivatedAt: null, deactivatedBy: null, deactivatedSource: null, deactivatedReason: null,
+        });
+        transaction.staffProfile.findMany.mockImplementation(((args: { where?: { isActive?: boolean } }) =>
+            Promise.resolve(args?.where?.isActive ? [] : [{ id: "staff-1", user: { telegramId: 486213975n } }])) as never);
+        transaction.workShift.findMany.mockResolvedValue([{
+            id: "shift-1",
+            awsScheduledShiftPublicId: SHIFT_ID,
+            staffId: "staff-1",
+            locationId: "location-1",
+            date: new Date("2026-08-10T00:00:00.000Z"),
+            startTime: new Date("2026-08-10T08:00:00.000Z"),
+            endTime: new Date("2026-08-10T18:00:00.000Z"),
+            staff: { id: "staff-1", user: { telegramId: 486213975n } },
+            location: { id: "location-1", canonicalCode: "location-0" },
+        }]);
+        prismaMock.$transaction.mockImplementation(((callback: (tx: unknown) => unknown) => callback(transaction)) as never);
+        return transaction;
+    }
+
+    it("повторний прохід із тим самим знімком нічого не переписує", async () => {
+        const transaction = knownWorld();
+        awsBusinessClientMock.snapshot.mockResolvedValue(withShift("2026-08-10T08:00:00.000Z"));
+        const { AwsBusinessSyncService } = await import("../aws-business-sync.js");
+
+        await new AwsBusinessSyncService().syncAll();
+
+        expect(transaction.workShift.update).not.toHaveBeenCalled();
+        expect(transaction.workShift.create).not.toHaveBeenCalled();
+        expect(transaction.workShift.deleteMany).not.toHaveBeenCalled();
+        expect(transaction.staffProfile.update).not.toHaveBeenCalled();
+        expect(transaction.user.upsert).not.toHaveBeenCalled();
+        expect(transaction.locationOpeningHours.deleteMany).not.toHaveBeenCalled();
+        expect(transaction.locationOpeningHours.createMany).not.toHaveBeenCalled();
+    });
+
+    it("переписує зміну, якій зсунули початок", async () => {
+        const transaction = knownWorld();
+        awsBusinessClientMock.snapshot.mockResolvedValue(withShift("2026-08-10T09:00:00.000Z"));
+        const { AwsBusinessSyncService } = await import("../aws-business-sync.js");
+
+        await new AwsBusinessSyncService().syncAll();
+
+        expect(transaction.workShift.update).toHaveBeenCalledTimes(1);
+        expect(transaction.workShift.update).toHaveBeenCalledWith(expect.objectContaining({
+            where: { id: "shift-1" },
+            data: expect.objectContaining({ startTime: new Date("2026-08-10T09:00:00.000Z") }),
+        }));
+    });
+
+    it("оновлює профіль і користувача, коли у вебаппі змінились телефон і нік", async () => {
+        const transaction = knownWorld();
+        const base = withShift("2026-08-10T08:00:00.000Z");
+        awsBusinessClientMock.snapshot.mockResolvedValue({
+            ...base,
+            employees: base.employees.map((employee) => ({ ...employee, phone: "+380501112233", telegramUsername: "new_nick" })),
+        });
+        const { AwsBusinessSyncService } = await import("../aws-business-sync.js");
+
+        await new AwsBusinessSyncService().syncAll();
+
+        expect(transaction.staffProfile.update).toHaveBeenCalledWith(expect.objectContaining({
+            data: expect.objectContaining({ phone: "+380501112233" }),
+        }));
+        expect(transaction.user.upsert).toHaveBeenCalledWith(expect.objectContaining({
+            update: expect.objectContaining({ username: "new_nick" }),
+        }));
+    });
+
+    it("переписує тиждень, коли змінилась година закриття", async () => {
+        const transaction = knownWorld();
+        const base = withShift("2026-08-10T08:00:00.000Z");
+        awsBusinessClientMock.snapshot.mockResolvedValue({
+            ...base,
+            locations: [{ ...LOCATION, openingHours: [{ dayOfWeek: 1, opens: "10:00", closes: "22:00" }, LOCATION.openingHours[1]!] }],
+        });
+        const { AwsBusinessSyncService } = await import("../aws-business-sync.js");
+
+        await new AwsBusinessSyncService().syncAll();
+
+        expect(transaction.locationOpeningHours.deleteMany).toHaveBeenCalledWith({ where: { locationId: "location-1" } });
+        expect(transaction.locationOpeningHours.createMany).toHaveBeenCalledTimes(1);
     });
 });

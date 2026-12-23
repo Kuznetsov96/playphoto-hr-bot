@@ -9,8 +9,12 @@ services:
     stop_grace_period: 90s
     env_file:
       - /opt/playphoto-bot/.env
+    # Боту AWS не потрібен: SDK не ходить в IMDS; сам IMDS закривається hop limit 1 (вебапп, README).
+    environment:
+      AWS_EC2_METADATA_DISABLED: "true"
     volumes:
       - /opt/playphoto-bot/google-service-account.json:/app/google-service-account.json:ro
+      - /opt/playphoto-bot/rds-ca.pem:/etc/playphoto/rds-ca.pem:ro
     depends_on:
       redis:
         condition: service_healthy

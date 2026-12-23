@@ -140,7 +140,10 @@ describe("staff hub → «📚 База знань» з гідом", () => {
     it("збій гіда пишеться в лог без ланки й токена", async () => {
         getGuideLink.mockRejectedValue(Object.assign(new Error(`fail ${SECRET}`), { status: 503 }));
         await pressKnowledgeBase();
-        expect(warn).toHaveBeenCalledTimes(1);
+        // Меню пишет и чужие предупреждения (в конце месяца — окно пожеланий на следующий),
+        // поэтому считаем только запись о гиде.
+        const guideWarns = warn.mock.calls.filter((c) => String(c[1] ?? c[0]).startsWith("Guide link"));
+        expect(guideWarns).toHaveLength(1);
         expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET-TOKEN");
     });
 

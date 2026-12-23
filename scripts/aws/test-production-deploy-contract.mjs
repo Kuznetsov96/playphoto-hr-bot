@@ -23,7 +23,7 @@ executable(
     `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$*" == *"secretsmanager get-secret-value"* ]]; then
-  printf '%s\\n' '{"dockerEnv":"BOT_TOKEN=dummy","googleServiceAccountJson":"{}","databaseUrl":"postgresql://db","businessApiUrl":"https://api.example","businessApiToken":"12345678901234567890123456789012","redisUrl":"redis://redis:6379"}'
+  printf '%s\\n' '{"dockerEnv":"BOT_TOKEN=dummy","googleServiceAccountJson":"{}","databaseUrl":"postgresql://app:pw@db:5432/bot?schema=public&sslmode=require",'"\${MIGRATION_FIELD:-}"'"businessApiUrl":"https://api.example","businessApiToken":"12345678901234567890123456789012","redisUrl":"redis://redis:6379"}'
 elif [[ "$*" == *"ecr get-login-password"* ]]; then
   printf 'password'
 else
@@ -39,6 +39,7 @@ executable(
     `#!/usr/bin/env bash
 set -euo pipefail
 args="$*"
+printf '%s|%s\\n' "$args" "\${DATABASE_URL:-}" >>"\${DEPLOY_TEST_STATE}/docker.log"
 case "$args" in
   *"login --username AWS"*|*"logout "*) exit 0 ;;
   *"ps --quiet bot"*) echo bot-container ;;
@@ -57,6 +58,10 @@ exit 0
 );
 
 const writeRuntime = () => {
+    writeFileSync(
+        join(deployDirectory, "rds-ca.pem"),
+        readFileSync("deploy/aws/rds-ca-eu-north-1-rsa2048-g1.pem", "utf8")
+    );
     writeFileSync(join(deployDirectory, ".env"), "ORIGINAL_ENV=true\n", { mode: 0o600 });
     writeFileSync(join(deployDirectory, "google-service-account.json"), "{}\n", { mode: 0o600 });
     writeFileSync(join(deployDirectory, "compose.aws.yaml"), "services: {}\n");
@@ -79,9 +84,11 @@ const writeRuntime = () => {
     );
 };
 
-const run = (failDeploy) => {
+const run = (failDeploy, { migrationUrl = "", removeCa = false } = {}) => {
     writeRuntime();
+    if (removeCa) rmSync(join(deployDirectory, "rds-ca.pem"));
     rmSync(join(root, "failed-once"), { force: true });
+    rmSync(join(root, "docker.log"), { force: true });
     return spawnSync("bash", ["scripts/aws/deploy-production-bot.sh"], {
         cwd: process.cwd(),
         encoding: "utf8",
@@ -105,7 +112,8 @@ const run = (failDeploy) => {
             ANNOUNCEMENTS_COMMANDS_ENABLED: "false",
             DEPLOY_DIRECTORY: deployDirectory,
             DEPLOY_TEST_STATE: root,
-            FAIL_DEPLOY: failDeploy ? "true" : "false"
+            FAIL_DEPLOY: failDeploy ? "true" : "false",
+            MIGRATION_FIELD: migrationUrl ? `"migrationDatabaseUrl":"${migrationUrl}",` : ""
         }
     });
 };
@@ -146,6 +154,38 @@ try {
     }
     if (!deployedEnv.includes("AWS_PARCELS_CANONICAL_READ_ENABLED=false")) {
         throw new Error("Live deploy did not force the reviewed parcels canonical read flag");
+    }
+
+    const strict = "sslmode=require&sslcert=/etc/playphoto/rds-ca.pem&sslaccept=strict";
+    if (!deployedEnv.includes(`DATABASE_URL=postgresql://app:pw@db:5432/bot?schema=public&${strict}\n`)) {
+        throw new Error("Deployed DATABASE_URL must verify the RDS certificate");
+    }
+    const dockerCalls = (log) => readFileSync(join(root, "docker.log"), "utf8").split("\n");
+    const order = (calls) => [
+        calls.findIndex((line) => line.includes("run --rm --no-deps -e DATABASE_URL bot npx prisma migrate deploy")),
+        calls.findIndex((line) => line.includes("up -d --remove-orphans"))
+    ];
+    let calls = dockerCalls();
+    let [migrate, up] = order(calls);
+    if (migrate < 0 || up < 0 || migrate > up) throw new Error("Migrations must run before the bot is replaced");
+    if (!calls[migrate].endsWith(`|postgresql://app:pw@db:5432/bot?schema=public&${strict}`)) {
+        throw new Error("Without migrationDatabaseUrl migrations must use the runtime role");
+    }
+
+    const withMigrator = run(false, { migrationUrl: "postgresql://migrator:pw2@db:5432/bot?schema=public" });
+    if (withMigrator.status !== 0) throw new Error(`Migrator deploy simulation failed: ${withMigrator.stderr}`);
+    calls = dockerCalls();
+    [migrate, up] = order(calls);
+    if (migrate < 0 || !calls[migrate].endsWith(`|postgresql://migrator:pw2@db:5432/bot?schema=public&${strict}`)) {
+        throw new Error("Migrations must run as the migration role when it is configured");
+    }
+    if (readFileSync(join(deployDirectory, ".env"), "utf8").includes("migrator")) {
+        throw new Error("The migration role must never reach the bot .env");
+    }
+
+    const noCa = run(false, { removeCa: true });
+    if (noCa.status === 0 || !noCa.stderr.includes("exactly one RDS root certificate")) {
+        throw new Error("Deploy without the RDS certificate must be refused");
     }
 
     const failure = run(true);

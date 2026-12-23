@@ -9,6 +9,7 @@ import { logBusinessEvent, logSecurityEvent } from "../core/log-events.js";
 import { findShiftLocationLabelCollisions } from "../utils/logistics-formatters.js";
 import { AWS_BUSINESS_SYNC_INTERVAL_MS } from "../config.js";
 import { withSerializableRetry } from "../utils/serializable-retry.js";
+import { rowDiffers, sameRowSet } from "../utils/row-diff.js";
 import { telegramBlocklist } from "./telegram-blocklist.js";
 import { topicLink } from "./support-thread-service.js";
 import {
@@ -461,8 +462,17 @@ export class AwsBusinessSyncService {
                  * than merging: a day the owner deleted upstream must disappear here too,
                  * otherwise a stale row would keep answering for it.
                  */
-                await transaction.locationOpeningHours.deleteMany({ where: { locationId: saved.id } });
-                if (location.openingHours.length > 0) {
+                // Тиждень той самий — нічого не переписуємо: інакше кожні п'ять хвилин
+                // видалявся й створювався заново кожен рядок годин (rowDiffers у utils/row-diff).
+                const currentHours = await transaction.locationOpeningHours.findMany({
+                    where: { locationId: saved.id },
+                    select: { dayOfWeek: true, opens: true, closes: true },
+                });
+                const hoursKey = (day: { dayOfWeek: number; opens: string; closes: string }) =>
+                    `${day.dayOfWeek}|${day.opens}|${day.closes}`;
+                const hoursUnchanged = sameRowSet(currentHours, location.openingHours, hoursKey);
+                if (!hoursUnchanged) await transaction.locationOpeningHours.deleteMany({ where: { locationId: saved.id } });
+                if (!hoursUnchanged && location.openingHours.length > 0) {
                     await transaction.locationOpeningHours.createMany({
                         data: location.openingHours.map((day) => ({
                             locationId: saved.id,
@@ -532,26 +542,40 @@ export class AwsBusinessSyncService {
             const snapshotTelegramIds = snapshot.employees.map((employee) => BigInt(employee.telegramId));
             for (const employee of snapshot.employees) {
                 const telegramId = BigInt(employee.telegramId);
-                const user = await transaction.user.upsert({
+                const userUpdate = {
+                    username: employee.telegramUsername,
+                    firstName: employee.firstName,
+                    lastName: employee.lastName,
+                    ...(employee.status === "ACTIVE" ? { role: Role.STAFF } : {}),
+                };
+                // Користувач уже такий самий — без запису. Нового або зміненого веде upsert,
+                // як і раніше: він же переживає гонку з /start, що створює того самого User.
+                const knownUser = await transaction.user.findUnique({
                     where: { telegramId },
-                    create: {
-                        telegramId,
-                        username: employee.telegramUsername,
-                        firstName: employee.firstName,
-                        lastName: employee.lastName,
-                        role: Role.STAFF,
-                    },
-                    update: {
-                        username: employee.telegramUsername,
-                        firstName: employee.firstName,
-                        lastName: employee.lastName,
-                        ...(employee.status === "ACTIVE" ? { role: Role.STAFF } : {}),
-                    },
-                    select: { id: true },
+                    select: { id: true, username: true, firstName: true, lastName: true, role: true },
                 });
+                const user = knownUser && !rowDiffers(knownUser, userUpdate)
+                    ? knownUser
+                    : await transaction.user.upsert({
+                        where: { telegramId },
+                        create: {
+                            telegramId,
+                            username: employee.telegramUsername,
+                            firstName: employee.firstName,
+                            lastName: employee.lastName,
+                            role: Role.STAFF,
+                        },
+                        update: userUpdate,
+                        select: { id: true },
+                    });
                 const current = await transaction.staffProfile.findUnique({
                     where: { userId: user.id },
-                    select: { id: true, deactivatedAt: true, isActive: true },
+                    // Усі поля, які пише `data` нижче: rowDiffers вважає невибране поле зміненим.
+                    select: {
+                        id: true, awsEmployeePublicId: true, fullName: true, surnameNameDot: true, phone: true,
+                        birthDate: true, isActive: true, locationId: true, deactivatedAt: true,
+                        deactivatedBy: true, deactivatedSource: true, deactivatedReason: true,
+                    },
                 });
                 const isActive = employee.status === "ACTIVE";
                 const primaryLocationCode = employee.assignments[0]?.locationCode;
@@ -572,7 +596,9 @@ export class AwsBusinessSyncService {
                 if (isActive && !current?.isActive) activatedTelegramIds.push(telegramId);
                 if (!isActive && current?.isActive) deactivatedTelegramIds.push(telegramId);
                 if (current) {
-                    await transaction.staffProfile.update({ where: { id: current.id }, data });
+                    if (rowDiffers(current, data)) {
+                        await transaction.staffProfile.update({ where: { id: current.id }, data });
+                    }
                     if (current.isActive && !isActive) {
                         await releaseParcelsOf(transaction, [current.id]);
                     }
@@ -780,9 +806,12 @@ export class AwsBusinessSyncService {
                 };
                 const projected = existingByAwsId.get(shift.publicId);
                 if (projected) {
-                    await transaction.workShift.update({ where: { id: projected.id }, data });
+                    // Та сама зміна — без UPDATE: раніше кожен прохід переписував усе вікно.
+                    if (rowDiffers(projected, data)) {
+                        await transaction.workShift.update({ where: { id: projected.id }, data });
+                        shiftsUpdated++;
+                    }
                     consumed.add(projected.id);
-                    shiftsUpdated++;
                     continue;
                 }
                 const key = naturalShiftKey(shift.employeeTelegramId, shift.locationCode, shift.localDate);
