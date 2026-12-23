@@ -489,6 +489,10 @@ New enquiries are saved in the web app.`,
 
 New people who write to HR are not counted.
 Ask HR to connect the bot again: Telegram Settings → Chat Automation. Add the people you missed in Enquiries.`,
+  "ad-alert-rights": `<b>The bot has rights it does not need</b>
+
+With them it could act in HR's chats. It needs no rights at all.
+Ask HR to turn them all off: Telegram Settings → Chat Automation. Keep the bot connected.`,
   "ad-alert-username-changed": `<b>HR username has changed</b>
 
 Posts with the old link no longer lead to HR.

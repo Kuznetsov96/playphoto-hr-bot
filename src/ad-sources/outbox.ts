@@ -5,7 +5,7 @@ import prisma from "../db/core.js";
 import { AwsBusinessApiError, type AwsBusinessClient } from "../services/aws-business-client.js";
 import { startPolling } from "../utils/polling.js";
 import { finishedDialogs } from "./dialog.js";
-import { adTouchSchema, MAX_VARIANT_CODES, type AdTouchPayload, type AdTouchResult } from "./contract.js";
+import { adTouchSchema, InvalidAdCardError, MAX_VARIANT_CODES, type AdTouchPayload, type AdTouchResult } from "./contract.js";
 
 /**
  * Очередь касаний Ad sources. Строка закрывается только после ответа вебаппа, поэтому перезапуск
@@ -16,6 +16,8 @@ const POLL_MS = 5_000;
 const BATCH = 20;
 const RETRY_MS = [5_000, 30_000, 120_000];
 const RETRY_LATER_MS = 600_000;
+/** Касание вебапп уже принял, не читается только карточка: ждём исправления около часа. */
+const MAX_CARD_ATTEMPTS = 10;
 const REQUEST_TIMEOUT_MS = 10_000;
 const HANDLER_TIMEOUT_MS = 10_000;
 /** Заметно дольше запроса и обработчика вместе: пока они идут, другой процесс строку не берёт. */
@@ -23,8 +25,8 @@ const LEASE_MS = 60_000;
 
 const HOUR_MS = 60 * 60 * 1000;
 const KEEP_SENT_MS = 30 * 24 * HOUR_MS;
-/** В остановленных строках остаются имя и ник: дольше полугода их не держим. */
-const KEEP_STOPPED_MS = 180 * 24 * HOUR_MS;
+/** В недоставленных и остановленных строках остаются имя и ник: дольше полугода их не держим. */
+const KEEP_ANY_MS = 180 * 24 * HOUR_MS;
 
 type TouchClient = Pick<AwsBusinessClient, "pushAdTouch">;
 /**
@@ -87,11 +89,13 @@ export function startAdTouchDispatcher(
     };
 }
 
-function findDue(): Promise<AdTouchOutbox | null> {
-    return prisma.adTouchOutbox.findFirst({
-        where: { sentAt: null, stoppedAt: null, nextAttemptAt: { lte: new Date() } },
+/** Сначала написавшие HR: их карточку ждут, а нажатий на открытую ссылку может быть сколько угодно. */
+async function findDue(): Promise<AdTouchOutbox | null> {
+    const due = (key?: Prisma.StringFilter) => prisma.adTouchOutbox.findFirst({
+        where: { sentAt: null, stoppedAt: null, nextAttemptAt: { lte: new Date() }, ...(key ? { key } : {}) },
         orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }],
     });
+    return (await due({ startsWith: "hr:" })) ?? due();
 }
 
 /** Условие на прежний `nextAttemptAt` пропускает только один процесс из нескольких. */
@@ -121,14 +125,15 @@ async function deliver(
         result = await client.pushAdTouch(parsed.data, REQUEST_TIMEOUT_MS);
     } catch (error) {
         const kind = failureKind(error);
-        if (kind === "REJECTED") await stop(row, lease, describeError(error));
+        if (kind === "REJECTED" || cardGivenUp(row, error)) await stop(row, lease, describeError(error));
         else await retryLater(row, lease, describeError(error));
         return kind !== "UNAVAILABLE";
     }
     try {
         if (onDelivered) await withTimeout(onDelivered(parsed.data, result), HANDLER_TIMEOUT_MS);
     } catch (error) {
-        await retryLater(row, lease, `onDelivered: ${describeError(error)}`);
+        if (cardGivenUp(row, error)) await stop(row, lease, describeError(error));
+        else await retryLater(row, lease, `onDelivered: ${describeError(error)}`);
         return true;
     }
     // Без условия на аренду: доставлено — значит доставлено, кто бы ни держал строку сейчас.
@@ -153,8 +158,11 @@ function failureKind(error: unknown): "REJECTED" | "UNAVAILABLE" | "ROW" {
         return error.status >= 500 || UNAVAILABLE.includes(error.status) ? "UNAVAILABLE" : "ROW";
     }
     // Ответ 200 пришёл, но не читается: вебапп работает, остальные строки не ждут.
-    return error instanceof z.ZodError || error instanceof SyntaxError ? "ROW" : "UNAVAILABLE";
+    return error instanceof InvalidAdCardError || error instanceof z.ZodError || error instanceof SyntaxError ? "ROW" : "UNAVAILABLE";
 }
+
+const cardGivenUp = (row: AdTouchOutbox, error: unknown): boolean =>
+    error instanceof InvalidAdCardError && row.attempts + 1 >= MAX_CARD_ATTEMPTS;
 
 async function withTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
@@ -199,7 +207,7 @@ async function prune(): Promise<void> {
         where: {
             OR: [
                 { sentAt: { lt: new Date(Date.now() - KEEP_SENT_MS) } },
-                { stoppedAt: { lt: new Date(Date.now() - KEEP_STOPPED_MS) } },
+                { createdAt: { lt: new Date(Date.now() - KEEP_ANY_MS) } },
             ],
         },
     });

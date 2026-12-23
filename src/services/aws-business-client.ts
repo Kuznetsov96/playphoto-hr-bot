@@ -7,10 +7,10 @@ import {
 } from "../config.js";
 import {
     adCardSchema,
-    adCardsSchema,
-    adMarkersSchema,
     adRemindedSchema,
-    adTouchResultSchema,
+    readCards,
+    readMarkers,
+    readTouchResult,
     type AdCard,
     type AdConnection,
     type AdDecision,
@@ -2183,7 +2183,7 @@ export class AwsBusinessClient {
     /** Метки площадок и вариантов, которые бот ищет в сообщениях HR. */
     async getAdMarkers(): Promise<AdMarkers> {
         const body = await this.request("/recruiting/ad-markers", { method: "GET" });
-        return adMarkersSchema.parse(body);
+        return readMarkers(body);
     }
 
     /** Идемпотентно по `key`. Напрямую не звать — только через очередь `ad-sources/outbox.ts`. */
@@ -2193,7 +2193,7 @@ export class AwsBusinessClient {
             { method: "POST", body: JSON.stringify(touch) },
             timeoutMs,
         );
-        return adTouchResultSchema.parse(body);
+        return readTouchResult(body);
     }
 
     /** 409 AD_ENQUIRY_NOT_CANDIDATE — человека уже взяли, «не кандидат» невозможно. */
@@ -2219,7 +2219,7 @@ export class AwsBusinessClient {
     /** Написавшие HR, по которым три дня нет решения и ещё не напоминали; не больше 100. */
     async overdueAdEnquiries(): Promise<{ items: AdCard[] }> {
         const body = await this.request("/recruiting/ad-enquiries/overdue", { method: "GET" });
-        return adCardsSchema.parse(body);
+        return readCards(body);
     }
 
     async markAdReminded(publicIds: string[]): Promise<{ updated: number }> {

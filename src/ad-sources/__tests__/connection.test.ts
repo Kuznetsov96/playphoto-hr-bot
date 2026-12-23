@@ -334,3 +334,25 @@ describe("подключение", () => {
         });
     });
 });
+
+describe("права, выданные боту", () => {
+    const granted = () => (store.get("ad_hr_rights_alert") as { granted: string[] } | undefined)?.granted;
+    it("замечены и из обновления, и из ответа Telegram; в вебапп не уходят", async () => {
+        await module.takeConnectionUpdate(connection({ rights: { can_reply: true, can_edit_name: false } }));
+        await tick();
+        expect(granted()).toEqual(["can_reply"]);
+        expect(putAdConnection).toHaveBeenLastCalledWith({ telegramId: String(HR_ID), username: "hr_nick", enabled: true });
+        await restart();
+        await module.isHrConnection("conn-hr", { getBusinessConnection: vi.fn().mockResolvedValue(connection({ rights: {} })) });
+        await tick();
+        expect(granted()).toEqual([]);
+    });
+
+    it("подключение без прав, выключенное и чужое состояния прав не заводят", async () => {
+        await module.takeConnectionUpdate(connection({ rights: undefined }));
+        await module.takeConnectionUpdate(connection({ rights: { can_reply: true }, is_enabled: false }));
+        await module.takeConnectionUpdate(connection({ id: "conn-x", ...stranger, rights: { can_reply: true } }));
+        await tick();
+        expect(granted()).toBeUndefined();
+    });
+});

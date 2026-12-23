@@ -97,16 +97,22 @@ export const openAdSources = (): InlineKeyboardMarkup => ({
 function person({ name, username, decision }: AdCard, telegramId: string | undefined): string {
     const nick = username ? `@${escaped(username, MAX_NAME)}` : null;
     if (!name) return nick ?? ADMIN_TEXTS[decision === "NOT_CANDIDATE" ? "ad-card-name-erased" : "ad-card-no-name"];
-    const shown = escaped(name, MAX_NAME);
+    const shown = escaped(name, MAX_NAME, unlinked);
     if (nick) return `${shown}, ${nick}`;
     return telegramId ? `<a href="tg://user?id=${telegramId}">${shown}</a>` : shown;
 }
 
-const dayMonth = (date: string): string => date.split("-").slice(1).reverse().join(".");
+const dayMonth = (date: string): string => escaped(date.split("-").slice(1).reverse().join("."), 10);
+
+/**
+ * Имя пишет сам человек, а Telegram делает ссылку из любого `t.me/…`, `@ник`, `#слово` или `/команда`.
+ * Невидимый U+2060 после знака это разрывает, а выглядит имя так же.
+ */
+const unlinked = (value: string): string => value.replace(/([@#/$.])(?=[^\s@#/$.])/gu, "$1\u2060");
 
 /** Сначала обрезать, потом экранировать: иначе ножницы разрежут `&amp;`. */
-const escaped = (value: string, max: number): string =>
-    clip(value, max).replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+const escaped = (value: string, max: number, change = (clipped: string) => clipped): string =>
+    change(clip(value, max)).replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
 
 /** В одну строку и без знаков, меняющих направление письма: чужое имя не ломает карточку. */
 function clip(value: string, max: number): string {

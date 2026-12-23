@@ -91,6 +91,20 @@ describe("что считается отказом, а что — «могло �
         expect(telegram.requests).toHaveLength(1);
     });
 
+    it.each([["403", FORBIDDEN], ["500", INTERNAL], ["429", tooMany(30)]])("%s: отказ в ChatLog исходящим сообщением не записан", async (_name, answer) => {
+        telegram.answer(answer);
+        await send();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(logOutgoing).not.toHaveBeenCalled();
+    });
+
+    it("ответ опоздал: в ChatLog, как и раньше, строка с ошибкой", async () => {
+        telegram.answer("late");
+        await send();
+        await vi.waitFor(() => expect(logOutgoing).toHaveBeenCalledTimes(1));
+        expect(logOutgoing.mock.calls[0]![3]).toEqual(expect.any(String));
+    });
+
     it("429: до срока Telegram не трогаем ни в одном чате, отказ виден сразу; после срока шлём", async () => {
         telegram.answer(tooMany(30));
         await send();

@@ -15,7 +15,13 @@ vi.mock("../../repositories/user-repository.js", () => ({
     userRepository: { findWithProfilesByTelegramId: vi.fn().mockResolvedValue(null) },
 }));
 vi.mock("../../db/core.js", () => ({
-    default: { user: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) }, adTouchOutbox: { createMany } },
+    default: {
+        user: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+        // Предел на человека и гонку проверяет start-link.db.test.ts на настоящей базе.
+        $transaction: (work: (tx: unknown) => unknown) => work({
+            $executeRaw: async () => 1, adTouchOutbox: { createMany, findUnique: async () => null, count: async () => 0 },
+        }),
+    },
 }));
 vi.mock("../../utils/screen-manager.js", () => ({ ScreenManager: { renderScreen: vi.fn() } }));
 vi.mock("../../utils/cleanup.js", () => ({ cleanupMessages: vi.fn(), trackMessage: vi.fn() }));
@@ -74,9 +80,9 @@ describe("/start p_<код>", () => {
         expect(createMany.mock.calls[0]![0]).toMatchObject({
             skipDuplicates: true,
             data: {
-                key: "bot:111:71",
+                key: "bot:111:a1b2c3d4:2026-12-23",
                 payload: {
-                    key: "bot:111:71", telegramId: "111", username: "ira_k", name: "Іра Коваль",
+                    key: "bot:111:a1b2c3d4:2026-12-23", telegramId: "111", username: "ira_k", name: "Іра Коваль",
                     channel: "BOT", placementCode: "a1b2c3d4", at: new Date(1_798_020_000_000).toISOString(),
                 },
             },

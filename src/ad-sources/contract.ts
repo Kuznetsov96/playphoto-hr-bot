@@ -1,4 +1,5 @@
 import { z } from "zod";
+import logger from "../core/logger.js";
 
 /**
  * Договор с вебаппом: apps/api/src/recruiting/ad-sources (ad-sources-bot.controller.ts, dto/ad-bot.dto.ts).
@@ -8,6 +9,9 @@ import { z } from "zod";
 
 /** Предел `variantCodes` в AdTouchDto: длиннее вебапп отвечает 400. */
 export const MAX_VARIANT_CODES = 200;
+
+/** Коды площадок и вариантов: тот же предел, что в AdTouchDto, и знаки, которые не сломают кнопку. */
+const codeSchema = z.string().regex(/^[A-Za-z0-9_-]{1,16}$/u);
 
 /** Незнакомые поля zod отбрасывает — текст не попадёт в очередь даже по ошибке вызывающего. */
 export const adTouchSchema = z.object({
@@ -24,38 +28,76 @@ export const adTouchSchema = z.object({
 });
 export type AdTouchPayload = z.infer<typeof adTouchSchema>;
 
-const markerSchema = z.object({ code: z.string(), marker: z.string() });
+const markerSchema = z.object({ code: codeSchema, marker: z.string() });
 /** По строке на каждую метку, нынешнюю и прежние: код площадки повторяется. */
-export const adMarkersSchema = z.object({ platforms: z.array(markerSchema), variants: z.array(markerSchema) });
-export type AdMarkers = z.infer<typeof adMarkersSchema>;
+export type AdMarkers = Record<"platforms" | "variants", z.infer<typeof markerSchema>[]>;
+const markersSchema = z.object({ platforms: z.array(z.unknown()), variants: z.array(z.unknown()) });
+
+/** Плохая метка выпадает одна: без неё бот не узнает одну площадку, без списка — ни одной. */
+export function readMarkers(body: unknown): AdMarkers {
+    const { platforms, variants } = markersSchema.parse(body);
+    return { platforms: keepValid("platform markers", markerSchema, platforms), variants: keepValid("variant markers", markerSchema, variants) };
+}
+
+const lastDropped = new Map<string, number>();
+
+/** В журнал — только когда число плохих изменилось: метки читаются каждую минуту. */
+function keepValid<T>(kind: string, schema: z.ZodType<T>, items: unknown[]): T[] {
+    const valid = items.flatMap((item) => {
+        const parsed = schema.safeParse(item);
+        return parsed.success ? [parsed.data] : [];
+    });
+    const dropped = items.length - valid.length;
+    if (dropped > 0 && lastDropped.get(kind) !== dropped) {
+        logger.error({ event: "ad_contract.items_dropped", kind, dropped }, "The web app sent items the bot cannot use");
+    }
+    lastDropped.set(kind, dropped);
+    return valid;
+}
 
 const adDecisionSchema = z.enum(["SUITABLE", "NOT_SUITABLE", "NOT_CANDIDATE"]);
 export type AdDecision = z.infer<typeof adDecisionSchema>;
 
 export const adCardSchema = z.object({
-    publicId: z.string(),
+    /** В том виде, в каком его читает кнопка. */
+    publicId: z.string().regex(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u),
     name: z.string().nullable(),
     username: z.string().nullable(),
     platformName: z.string().nullable(),
     variantLetter: z.string().nullable(),
     /** День обращения по Киеву, `YYYY-MM-DD`. */
-    date: z.string(),
+    date: z.iso.date(),
     /** Канал самого раннего касания: карточка HR нужна только для `HR`. */
     channel: z.enum(["HR", "BOT", "MANUAL"]),
     decision: adDecisionSchema.nullable(),
-    /** Пусто, когда источник известен. */
-    platformChoices: z.array(z.object({ code: z.string(), name: z.string() })),
+    /** Пусто, когда источник известен. Вебапп присылает до 12. */
+    platformChoices: z.array(z.object({ code: codeSchema, name: z.string() })).max(20),
 });
 export type AdCard = z.infer<typeof adCardSchema>;
-export const adCardsSchema = z.object({ items: z.array(adCardSchema) });
 
-export const adTouchResultSchema = z.object({
-    enquiry: adCardSchema.nullable(),
+/** Плохая карточка не лишает HR напоминания об остальных. */
+export const readCards = (body: unknown): { items: AdCard[] } =>
+    ({ items: keepValid("overdue cards", adCardSchema, z.object({ items: z.array(z.unknown()) }).parse(body).items) });
+
+/** Касание вебапп принял, но показать карточку нельзя. Содержимого карточки в ошибке нет. */
+export class InvalidAdCardError extends Error {
+    override name = "InvalidAdCardError";
+}
+
+const adTouchResultSchema = z.object({
+    enquiry: z.unknown(),
     created: z.boolean(),
     /** Сейчас `EMPLOYEE`, `IN_FUNNEL` или `NOT_CANDIDATE`; новая причина не должна держать очередь. */
     skipped: z.string().nullable(),
 });
-export type AdTouchResult = z.infer<typeof adTouchResultSchema>;
+export type AdTouchResult = Omit<z.infer<typeof adTouchResultSchema>, "enquiry"> & { enquiry: AdCard | null };
+
+export function readTouchResult(body: unknown): AdTouchResult {
+    const { enquiry, ...rest } = adTouchResultSchema.parse(body);
+    const card = adCardSchema.nullable().safeParse(enquiry);
+    if (!card.success) throw new InvalidAdCardError();
+    return { enquiry: card.data, ...rest };
+}
 
 export const adRemindedSchema = z.object({ updated: z.number() });
 

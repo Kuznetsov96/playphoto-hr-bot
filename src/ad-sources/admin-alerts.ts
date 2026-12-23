@@ -49,7 +49,7 @@ async function tellUnreachable(api: PrivateApi, state: Unreachable): Promise<voi
  * по одному, новость могла устареть. `false` — сказано не всем.
  */
 export async function tellAdmins(
-    api: PrivateApi, text: string, keyboard: InlineKeyboardMarkup, key: string, state: Told, timeoutMs: number,
+    api: PrivateApi, text: string, keyboard: InlineKeyboardMarkup | null, key: string, state: Told, timeoutMs: number,
     outdated: () => boolean = () => false,
 ): Promise<boolean> {
     let complete = true;

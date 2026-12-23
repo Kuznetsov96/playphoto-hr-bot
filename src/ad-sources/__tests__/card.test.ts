@@ -44,9 +44,39 @@ describe("карточка HR", () => {
 
     it("имя, ник и площадка экранируются; в кнопке экранирования нет", () => {
         const card = makeCard({ name: "<b>Оля</b> & Ко", username: "a<i>", platformName: "A&B <x>" });
-        expect(renderAdCard(card).text).toBe("New enquiry: &lt;b&gt;Оля&lt;/b&gt; &amp; Ко, @a&lt;i&gt;\nA&amp;B &lt;x&gt; · variant A · 23.12");
+        expect(renderAdCard(card).text).toBe("New enquiry: &lt;b&gt;Оля&lt;/\u2060b&gt; &amp; Ко, @a&lt;i&gt;\nA&amp;B &lt;x&gt; · variant A · 23.12");
         const choices = [{ code: "p1", name: "A&B <x>" }];
         expect(renderAdCard(makeCard({ ...unknown, platformChoices: choices })).keyboard.inline_keyboard[0]![0]!.text).toBe("A&B <x>");
+    });
+
+    /** Невидимый знак U+2060 рвёт ссылку; на экране имя то же. */
+    const visible = (text: string) => text.replace(/\u2060/gu, "");
+    it.each([
+        ["ссылка", "Оля t.me/evil", "Оля t.\u2060me/\u2060evil"],
+        ["ссылка с протоколом", "https://evil.com", "https://\u2060evil.\u2060com"],
+        ["tg://", "tg://resolve", "tg://\u2060resolve"],
+        ["чужой ник", "@evil_bot", "@\u2060evil_bot"],
+        ["почта", "a@evil.com", "a@\u2060evil.\u2060com"],
+        ["хештег и команда", "#job /start", "#\u2060job /\u2060start"],
+        ["знак, который Telegram считает частью адреса", "evil.\u200Ccom", "evil.\u2060\u200Ccom"],
+    ])("имя: %s сама собой не появляется ни в карточке, ни в напоминании", (_name, name, shown) => {
+        const card = makeCard({ name });
+        expect(renderAdCard(card).text.split("\n")[0]).toBe(`New enquiry: ${shown}, @olya`);
+        expect(renderReminder([card], false, new Map()).text).toContain(`1. ${shown}, @olya`);
+        expect(renderAdCard(makeCard({ name, username: null }), "111").text).toContain(`<a href="tg://user?id=111">${shown}</a>`);
+        expect(visible(shown)).toBe(name);
+    });
+
+    it.each(["Оля Маячок", "Анна-Марія", "Дар'я", "Дарʼя", "Dr. Olia", "Оля...", "👩‍🎤 Оля ❤️", "Оля 💛💙", "O'Neil & Co"])("обычное имя %s не меняется", (name) => {
+        expect(renderAdCard(makeCard({ name })).text.split("\n")[0]).toBe(`New enquiry: ${name.replace("&", "&amp;")}, @olya`);
+    });
+
+    it("имя с точками выглядит так же", () => {
+        expect(visible(renderAdCard(makeCard({ name: "О.К. Коваль" })).text)).toContain("New enquiry: О.К. Коваль, @olya");
+    });
+
+    it("дата экранируется, даже если пришла странной", () => {
+        expect(renderAdCard(makeCard({ date: "2026-<b>-&" })).text).not.toContain("<b>");
     });
 
     it("очень длинное имя обрезано целиком по знакам, перенос строки и смена направления убраны", () => {
@@ -93,7 +123,7 @@ describe("напоминание", () => {
     });
 
     it("двадцать самых длинных строк помещаются в одно сообщение", () => {
-        const long = makeCard({ name: "й".repeat(200), username: "u".repeat(64), platformName: "п".repeat(300) });
+        const long = makeCard({ name: "a.".repeat(100), username: "u".repeat(32), platformName: "п".repeat(300) });
         expect(renderReminder(Array(20).fill(long), true, new Map()).text.length).toBeLessThan(4096);
     });
 });

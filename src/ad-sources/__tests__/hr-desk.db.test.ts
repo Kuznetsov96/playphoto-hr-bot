@@ -333,6 +333,66 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
             });
         });
 
+        describe("лишние права", () => {
+            const rights = async (list: string[], wait = MIN) => {
+                alerts.noticeRights(String(HR_ID), list, new Date(now));
+                await alerts.finishConnectionAlerts(new Date(now));
+                if (wait) await later(wait);
+            };
+
+            it("прав нет — тишина; дали — одно сообщение каждому, повтор и перезапуск молчат", async () => {
+                await rights([]);
+                expect(told()).toEqual([0, 0]);
+                await rights(["can_reply", "can_read_messages"]);
+                await rights(["can_read_messages", "can_reply"]);
+                vi.resetModules();
+                const restarted = await import("../connection-alerts.js");
+                restarted.setAlertApi(telegram.api, () => confirm());
+                restarted.noticeRights(String(HR_ID), ["can_reply", "can_read_messages"], new Date(now));
+                await restarted.finishConnectionAlerts(new Date(now + MIN));
+                expect(told()).toEqual([1, 1]);
+                expect(telegram.chat(501)).toEqual([{
+                    text: "<b>The bot has rights it does not need</b>\n\nWith them it could act in HR's chats. It needs no rights at all.\nAsk HR to turn them all off: Telegram Settings → Chat Automation. Keep the bot connected.",
+                    keyboard: [],
+                }]);
+                expect(telegram.chat(HR_ID)).toEqual([]);
+            });
+
+            it("убрали — тишина; дали снова или добавили ещё — новое сообщение", async () => {
+                await rights(["can_reply"]);
+                await rights([]);
+                expect(told()).toEqual([1, 1]);
+                await rights(["can_reply"]);
+                expect(told()).toEqual([2, 2]);
+                await rights(["can_reply", "can_edit_name"]);
+                expect(told()).toEqual([3, 3]);
+                await rights(["can_edit_name"]);
+                expect(told()).toEqual([3, 3]);
+            });
+
+            it("убрали меньше чем за минуту: сообщения нет", async () => {
+                await rights(["can_reply"], 30_000);
+                await rights([]);
+                expect(told()).toEqual([0, 0]);
+            });
+
+            it("отказ — досылаем только этому админу; неизвестный исход — второй раз не пишем", async () => {
+                telegram.fail("sendMessage", { error_code: 500, description: "Internal" }, "lost");
+                await rights(["can_reply"]);
+                expect(told()).toEqual([0, 1]);
+                await later();
+                await later();
+                expect(told()).toEqual([1, 1]);
+            });
+
+            it("убрали, пока писали первому: второму не приходит", async () => {
+                telegram.state.before = async () => { telegram.state.before = async () => {}; alerts.noticeRights(String(HR_ID), [], new Date(now)); };
+                await rights(["can_reply"]);
+                await later();
+                expect(told()).toEqual([1, 0]);
+            });
+        });
+
         describe("ник HR", () => {
             const rename = async (from: string | null, to: string | null, wait = MIN) => {
                 confirm = async () => to;
@@ -388,7 +448,7 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                 expect(told()).toEqual([1, 1]);
             });
 
-            it("пока писали первому админу, прежний ник вернули: второму о смене не пишем, о возврате узнают оба", async () => {
+            it("пока писали первому админу, прежний ник вернули: второй не узнаёт ни о смене, ни о возврате", async () => {
                 await notice(on, null);
                 telegram.state.before = async () => {
                     telegram.state.before = async () => {};
@@ -397,10 +457,10 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                 };
                 await rename("hr_nick", "hr_new");
                 expect(told()).toEqual([1, 0]);
-                // Первый уже мог обновить посты: возврат для них — новая смена.
+                // Первый уже мог обновить посты: возврат для него — новая смена.
                 await later();
                 await later();
-                expect(told()).toEqual([2, 1]);
+                expect(told()).toEqual([2, 0]);
             });
 
             it("пока писали первому, пришло опоздавшее обновление, а ник прежний новый: второй узнаёт, первый не повторно", async () => {
@@ -413,6 +473,56 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                 await later();
                 await later();
                 expect(told()).toEqual([1, 1]);
+            });
+
+            const refused = { error_code: 500, description: "Internal" };
+            it("всем отказ, а ник вернули: никому ничего", async () => {
+                await notice(on, null);
+                telegram.fail("sendMessage", refused, refused);
+                await rename("hr_nick", "hr_new");
+                expect(told()).toEqual([0, 0]);
+                await rename("hr_new", "hr_nick");
+                await later();
+                expect(told()).toEqual([0, 0]);
+                await rename("hr_nick", "hr_newest");
+                expect(told()).toEqual([1, 1]);
+            });
+
+            it("отказ одному, ник вернули: о возврате узнаёт только тот, кому сказали о смене", async () => {
+                await notice(on, null);
+                telegram.fail("sendMessage", refused);
+                await rename("hr_nick", "hr_new", 0);
+                telegram.fail("sendMessage", refused);
+                await later();
+                expect(told()).toEqual([0, 1]);
+                await rename("hr_new", "hr_nick", 0);
+                await later();
+                await later();
+                expect(told()).toEqual([0, 2]);
+            });
+
+            it("одному отказ на двух сменах подряд, потом вернули первый ник: он молчит", async () => {
+                await notice(on, null);
+                for (const [from, to] of [["hr_nick", "hr_b"], ["hr_b", "hr_c"]] as const) {
+                    telegram.fail("sendMessage", refused);
+                    await rename(from, to);
+                }
+                expect(told()).toEqual([0, 2]);
+                await rename("hr_c", "hr_nick");
+                await later();
+                expect(told()).toEqual([0, 3]);
+            });
+
+            it("о смене не сказали, ник сняли и вернули новый: узнаёт, что старый не работает", async () => {
+                await notice(on, null);
+                telegram.fail("sendMessage", refused);
+                await rename("hr_nick", "hr_new");
+                expect(told()).toEqual([0, 1]);
+                await rename("hr_new", null);
+                expect(told()).toEqual([1, 2]);
+                await rename(null, "hr_new");
+                expect(texts().at(-1)).toContain("HR username has changed");
+                expect(told()).toEqual([2, 2]);
             });
 
             it("Telegram не подтвердил: ждём, а не гадаем", async () => {

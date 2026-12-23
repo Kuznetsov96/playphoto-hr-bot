@@ -18,7 +18,7 @@ vi.mock("../../db/core.js", () => ({
             deleteMany,
             findFirst: async ({ where }: any) => {
                 const due = (rows as Row[])
-                    .filter((r) => !r.sentAt && !r.stoppedAt && r.nextAttemptAt <= where.nextAttemptAt.lte)
+                    .filter((r) => !r.sentAt && !r.stoppedAt && r.nextAttemptAt <= where.nextAttemptAt.lte && r.key.startsWith(where.key?.startsWith ?? ""))
                     .sort((a, b) => +a.nextAttemptAt - +b.nextAttemptAt || a.id - b.id)[0];
                 return due ? { ...due } : null;
             },
@@ -32,6 +32,7 @@ vi.mock("../../core/logger.js", async (importOriginal) => ({
 
 const { deliverDueTouches, enqueueTouch, startAdTouchDispatcher } = await import("../outbox.js");
 const { AwsBusinessApiError } = await import("../../services/aws-business-client.js");
+const { InvalidAdCardError } = await import("../contract.js");
 
 const touch = {
     key: "bot:111:71", telegramId: "111", username: "olia", name: "Оля Маячок",
@@ -187,6 +188,34 @@ describe("deliverDueTouches", () => {
         expect(rows[1].sentAt).not.toBeNull();
     });
 
+    it("дотик прийнято, а картка не читається: повтори скінченні, рядок зупинено, черга йде далі", async () => {
+        const pushAdTouch = vi.fn(async (sent: { key: string }) => {
+            if (sent.key === touch.key) throw new InvalidAdCardError();
+            return answer;
+        });
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        for (let i = 0; i < 30; i++) {
+            await deliverDueTouches({ pushAdTouch });
+            vi.setSystemTime(Date.now() + 600_000);
+        }
+        expect(pushAdTouch.mock.calls.filter(([sent]) => sent.key === touch.key)).toHaveLength(10);
+        expect(rows[0]).toMatchObject({ sentAt: null, stoppedAt: expect.any(Date), lastError: "InvalidAdCardError" });
+        expect(rows[1].sentAt).not.toBeNull();
+    });
+
+    it("картка не читається вже в onDelivered: межа та сама", async () => {
+        const pushAdTouch = vi.fn().mockResolvedValue(answer);
+        const onDelivered = vi.fn().mockRejectedValue(new InvalidAdCardError());
+        await enqueueTouch(touch);
+        for (let i = 0; i < 30; i++) {
+            await deliverDueTouches({ pushAdTouch }, onDelivered);
+            vi.setSystemTime(Date.now() + 600_000);
+        }
+        expect(onDelivered).toHaveBeenCalledTimes(10);
+        expect(rows[0].stoppedAt).not.toBeNull();
+    });
+
     it("рядок, на якому вебапп щоразу падає, не заважає здоровому", async () => {
         const pushAdTouch = vi.fn(async (sent: { key: string }) => {
             if (sent.key === touch.key) throw new AwsBusinessApiError(500, undefined, "x");
@@ -318,14 +347,14 @@ describe("startAdTouchDispatcher", () => {
         await expect(stopped).resolves.toBe(false);
     });
 
-    it("щогодини прибирає старі рядки: доставлені за 30 днів, зупинені за 180", async () => {
+    it("щогодини прибирає старі рядки: доставлені за 30 днів, будь-які за 180 від створення", async () => {
         const { timer } = startAdTouchDispatcher({ pushAdTouch: vi.fn() });
         await vi.advanceTimersByTimeAsync(10_000);
         expect(deleteMany).toHaveBeenCalledTimes(1);
         const { OR } = deleteMany.mock.calls[0]![0].where;
         const days = (date: Date) => Math.round((+NOW - +date) / 86_400_000);
         expect(days(OR[0].sentAt.lt)).toBe(30);
-        expect(days(OR[1].stoppedAt.lt)).toBe(180);
+        expect(days(OR[1].createdAt.lt)).toBe(180);
         expect(days(deleteDialogs.mock.calls[0]![0].where.startedAt.lt)).toBe(91);
         await vi.advanceTimersByTimeAsync(3_600_000);
         expect(deleteMany).toHaveBeenCalledTimes(2);

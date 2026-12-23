@@ -6,7 +6,7 @@ import { systemStateRepository } from "../repositories/system-state-repository.j
 import { awsBusinessClient } from "../services/aws-business-client.js";
 import { within } from "../utils/within.js";
 import type { AdConnection } from "./contract.js";
-import { noticeConnection } from "./connection-alerts.js";
+import { noticeConnection, noticeRights } from "./connection-alerts.js";
 import { describeError } from "./outbox.js";
 
 /**
@@ -192,8 +192,9 @@ async function askOnce(id: string, api: ConnectionApi): Promise<BusinessConnecti
 
 /** HR переподключает бота: у старого и нового подключения разные id, а порядок событий любой. */
 function accept({ id, user, is_enabled: enabled, rights }: BusinessConnection, seenAt: number, fromUpdate: boolean): void {
-    // Прав боту не нужно: названия выданных видны здесь, чтобы их заметили и сняли.
-    logger.info({ event: "hr_intake.connection", fromUpdate, enabled, rights: Object.keys(rights ?? {}) }, "HR business connection");
+    // Прав боту не нужно: о выданных узнают админы.
+    const granted = Object.entries(rights ?? {}).filter(([, on]) => on).map(([name]) => name);
+    logger.info({ event: "hr_intake.connection", fromUpdate, enabled, rights: granted }, "HR business connection");
     if (current !== null && current.id !== id) {
         // Выключили не то, которое действует.
         if (!enabled && current.enabled) return;
@@ -201,6 +202,8 @@ function accept({ id, user, is_enabled: enabled, rights }: BusinessConnection, s
     }
     currentFromUpdate = fromUpdate;
     setCurrent({ id, telegramId: String(user.id), username: user.username ?? null, enabled, seenAt });
+    // У выключенного подключения бот ничего сделать не может.
+    noticeRights(String(user.id), enabled ? granted : []);
 }
 
 function setCurrent(next: HrConnection): void {
