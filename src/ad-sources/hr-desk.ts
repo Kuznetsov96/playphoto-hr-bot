@@ -2,6 +2,7 @@ import type { Api } from "grammy";
 import logger from "../core/logger.js";
 import type { AwsBusinessClient } from "../services/aws-business-client.js";
 import { startPolling } from "../utils/polling.js";
+import { finishUnreachableAlert } from "./admin-alerts.js";
 import { createCardDelivery } from "./card-delivery.js";
 import { finishConnectionAlerts, setAlertApi } from "./connection-alerts.js";
 import { confirmHrUsername } from "./connection.js";
@@ -21,6 +22,7 @@ export function startHrDesk(
     const { stop } = startPolling(
         async () => {
             await finishConnectionAlerts();
+            await finishUnreachableAlert(api);
             await remindHr(api, client);
         },
         POLL_MS,

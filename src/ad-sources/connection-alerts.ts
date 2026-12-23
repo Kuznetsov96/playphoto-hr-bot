@@ -62,6 +62,10 @@ async function update<T>(key: string, next: (stored: T | null) => T | null): Pro
     if (value !== stored) await systemStateRepository.setJson(key, value);
 }
 
+/** Что пришло, пока шла отправка: в базе этого ещё нет, запишет следующий вызов. */
+const arrived = ({ telegramId }: { telegramId: string }): AdConnection[] =>
+    changes.map(({ connection }) => connection).filter((connection) => connection.telegramId === telegramId);
+
 const settled = (since: string, now: Date): boolean => now.getTime() - Date.parse(since) >= SETTLE_MS;
 
 /**
@@ -80,7 +84,8 @@ async function tellDisconnected(now: Date): Promise<void> {
     if (api === null) return;
     const state = await systemStateRepository.getJson<Disconnect>(DISCONNECT_KEY);
     if (state === null || state.enabled || state.done || !settled(state.since, now)) return;
-    if (await tellAdmins(api, ADMIN_TEXTS["ad-alert-disconnected"], openEnquiries(), DISCONNECT_KEY, state, SEND_TIMEOUT_MS)) {
+    const outdated = () => arrived(state).some(({ enabled }) => enabled);
+    if (await tellAdmins(api, ADMIN_TEXTS["ad-alert-disconnected"], openEnquiries(), DISCONNECT_KEY, state, SEND_TIMEOUT_MS, outdated)) {
         await systemStateRepository.setJson(DISCONNECT_KEY, { ...state, done: true });
     }
 }
@@ -102,23 +107,27 @@ function nextUsername(stored: Username | null, { connection, previous, at }: Cha
 async function tellUsername(now: Date): Promise<void> {
     if (api === null) return;
     let state = await systemStateRepository.getJson<Username>(USERNAME_KEY);
-    if (state?.since && state.tell === null && settled(state.since, now)) {
+    if (state?.since) {
+        // Ник снова другой: недосказанное ждёт, пока не станет ясно, какой остался.
+        if (!settled(state.since, now)) return;
         // Ник мог прийти в опоздавшем обновлении: верим только ответу Telegram.
         const username = await confirmUsername();
         if (username === undefined) return;
-        state = { ...state, ...announcement(state, username), since: null, told: [] };
+        const news = same(username, state.known) ? {} : { ...announcement(state, username), told: [] };
+        state = { ...state, ...news, since: null };
         await systemStateRepository.setJson(USERNAME_KEY, state);
     }
     if (!state?.tell) return;
     const text = ADMIN_TEXTS[state.tell === "removed" ? "ad-alert-username-removed" : "ad-alert-username-changed"];
-    if (await tellAdmins(api, text, openAdSources(), USERNAME_KEY, state, SEND_TIMEOUT_MS)) {
+    const current = state;
+    const outdated = () => arrived(current).some(({ username = null }) => !same(username, current.known));
+    if (await tellAdmins(api, text, openAdSources(), USERNAME_KEY, state, SEND_TIMEOUT_MS, outdated)) {
         await systemStateRepository.setJson(USERNAME_KEY, { ...state, tell: null });
     }
 }
 
-/** Вернули прежний ник — старые ссылки снова работают; первый ник ничего не ломает. */
-function announcement({ known, last }: Username, username: string | null): Pick<Username, "known" | "last" | "tell"> {
-    if (same(username, known)) return { known, last, tell: null };
+/** Вернули последний ник — старые ссылки снова работают; первый ник ничего не ломает. */
+function announcement({ last }: Username, username: string | null): Pick<Username, "known" | "last" | "tell"> {
     if (username === null) return { known: null, last, tell: "removed" };
     return { known: username, last: username, tell: last === null || same(username, last) ? null : "changed" };
 }

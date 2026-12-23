@@ -113,11 +113,13 @@ function reserve(telegramId: bigint, data: Partial<HrDialog>): Promise<{ at: Dat
 async function refreshCard(
     api: PrivateApi, client: CardClient, dialog: HrDialog, messageId: number, touch: AdTouchPayload, delivered: AdTouchResult,
 ): Promise<void> {
-    const result = delivered.enquiry ? await readCard(client, touch.telegramId, touch.key) : delivered;
+    // Ключ пропущенного касания вебапп не хранит, поэтому читаем по касанию, с которым пришла карточка.
+    const key = delivered.enquiry ? touch.key : dialog.cardTouchKey;
+    const result = key === null ? delivered : await readCard(client, touch.telegramId, key);
     const { telegramId } = dialog;
     if (result.enquiry) {
         // После слияния обращение другое, а человек и карточка те же.
-        await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: result.enquiry.publicId, cardTouchKey: touch.key });
+        await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: result.enquiry.publicId, cardTouchKey: key });
     }
     const shown = renderResult(result, dialog);
     if (shown) await editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS));

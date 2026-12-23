@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createScratchDb, isTestDb } from "./helpers/scratch-db.js";
 import { fakeTelegram, FORBIDDEN, labels } from "./helpers/fake-telegram.js";
 import { CHOICES, ENQUIRY, fakeWebapp, makeCard, refusal } from "./helpers/fake-webapp.js";
 import { HR_ID, incoming, PERSON_ID } from "./helpers/hr-chat.js";
+import { clockAhead, FORBIDDEN as BLOCKED, BAD_REQUEST, INTERNAL, shortDeadlines, telegramServer, tooMany } from "./helpers/telegram-server.js";
 
 /** Жизнь карточки: доставка и нажатия. База настоящая, Telegram и вебапп — нет. */
 const log = vi.hoisted(() => {
@@ -208,6 +209,7 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
 
         it("«не кандидат» поставили в вебаппе: следующее касание убирает имя с карточки", async () => {
             await deliver();
+            webapp.result = () => skipped;
             await delivery.createCardDelivery(telegram.api, webapp as any)(touch({ key: "hr:111:72" }), skipped);
             expectErased();
         });
@@ -218,6 +220,17 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             webapp.result = () => skipped;
             await delivery.createCardDelivery(telegram.api, webapp as any)(touch({ key: "hr:111:72" }), stale);
             expectErased();
+        });
+
+        it("касание пропущено как «не кандидат», а HR успел нажать Suitable: на карточке его решение", async () => {
+            await deliver();
+            await press(`ad:d:x:${ENQUIRY}`);
+            await press(`ad:d:s:${ENQUIRY}`);
+            await delivery.createCardDelivery(telegram.api, webapp as any)(touch({ key: "hr:111:72" }), skipped);
+            expect(labels(card().keyboard)[0]![0]).toBe("✓ Suitable");
+            // Ключ пропущенного касания вебапп не хранит: с ним это было бы новое касание, а не чтение.
+            expect(webapp.reads.at(-1)!.key).toBe("hr:111:71");
+            expect((await dialog()).cardTouchKey).toBe("hr:111:71");
         });
 
         it("касание пропущено, а карточки нет или причина другая: ничего не шлём", async () => {
@@ -264,6 +277,91 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
             const writes = Array.from({ length: 12 }, (_, i) => intake.takeHrMessage(incoming(80 + i, `2026-12-23T10:01:${10 + i}Z`)));
             await Promise.all([deliver(), ...writes]);
             expect((await dialog()).cardMessageId).toBe(101);
+        });
+    });
+
+    describe("настоящий HTTP", () => {
+        let server: Awaited<ReturnType<typeof telegramServer>>;
+        let send: () => Promise<void>;
+        beforeEach(async () => {
+            const { onceApi } = await import("../once-api.js");
+            server = await telegramServer();
+            const api = onceApi("1:test", server.options);
+            send = () => delivery.createCardDelivery(api, webapp as any)(touch(), webapp.result());
+            shortDeadlines();
+        });
+        afterEach(async () => { vi.restoreAllMocks(); await server.close(); });
+
+        it.each([["429 на 1 с", tooMany(1)], ["429 на 30 с", tooMany(30)], ["500 JSON", INTERNAL]])(
+            "%s: попытка не потрачена, место свободно, карточка приходит позже", async (_name, answer) => {
+                server.answer(answer);
+                await expect(send()).rejects.toMatchObject({ name: "GrammyError" });
+                expect(await dialog()).toMatchObject({ cardAttempts: 0, cardReservedAt: null, cardMessageId: null });
+                clockAhead(31_000);
+                await send();
+                expect(server.sent(HR_ID)).toBe(2);
+                expect(await dialog()).toMatchObject({ cardMessageId: 101 });
+            });
+
+        it("429 на 30 с: повторы очереди раньше срока до Telegram не доходят и попыток не тратят", async () => {
+            server.answer(tooMany(30));
+            for (let i = 0; i < 6; i++) await expect(send()).rejects.toMatchObject({ error_code: 429 });
+            expect(server.requests).toHaveLength(1);
+            expect((await dialog()).cardAttempts).toBe(0);
+        });
+
+        it("429 на кнопках: текст второй раз не уходит, кнопки добавляются позже", async () => {
+            const { onceApi } = await import("../once-api.js");
+            const api = onceApi("1:test", server.options);
+            const plain = api.editMessageReplyMarkup.bind(api);
+            vi.spyOn(api, "editMessageReplyMarkup").mockImplementationOnce((...args) => { server.answer(tooMany(30)); return plain(...args); });
+            const deliverCard = () => delivery.createCardDelivery(api, webapp as any)(touch(), webapp.result());
+            await expect(deliverCard()).rejects.toMatchObject({ error_code: 429 });
+            clockAhead(31_000);
+            await deliverCard();
+            expect(server.sent(HR_ID)).toBe(1);
+            expect(server.requests.at(-1)).toMatchObject({ method: "editMessageText", body: { message_id: 101 } });
+        });
+
+        it.each([["502 HTML", "html502"], ["ответ опоздал", "late"], ["соединение оборвалось", "drop"]] as const)(
+            "%s: могло дойти — попытка потрачена, сразу не повторяем", async (_name, answer) => {
+                server.answer(answer);
+                await expect(send()).rejects.toThrow();
+                expect(await dialog()).toMatchObject({ cardAttempts: 1, cardReservedAt: expect.any(Date), cardMessageId: null });
+                await expect(send()).rejects.toMatchObject({ name: "CardBusyError" });
+                expect(server.sent(HR_ID)).toBe(1);
+            });
+
+        it("400: касание закрыто, повтора нет; 403: ещё и сообщение админам", async () => {
+            server.answer(BAD_REQUEST);
+            await send();
+            expect(server.requests).toHaveLength(1);
+            server.answer(BLOCKED);
+            await send();
+            expect([server.sent(HR_ID), server.sent(501), server.sent(502)]).toEqual([2, 1, 1]);
+        });
+
+        it.each([["429", tooMany(30), [1, 0]], ["500", INTERNAL, [1, 1]]] as const)(
+            "HR недоступен, а сообщение админу получило %s: досылаем позже и только ему", async (_name, answer, first) => {
+                const { onceApi } = await import("../once-api.js");
+                const { finishUnreachableAlert } = await import("../admin-alerts.js");
+                server.answer(BLOCKED, answer);
+                await send();
+                expect([server.sent(501), server.sent(502)]).toEqual(first);
+                clockAhead(31_000);
+                const api = onceApi("1:test", server.options);
+                await finishUnreachableAlert(api);
+                await finishUnreachableAlert(api);
+                expect([server.sent(501), server.sent(502)]).toEqual([2, 1]);
+            });
+
+        it("HR недоступен, а ответ на сообщение админу опоздал: второй раз не пишем", async () => {
+            const { onceApi } = await import("../once-api.js");
+            const { finishUnreachableAlert } = await import("../admin-alerts.js");
+            server.answer(BLOCKED, "late");
+            await send();
+            await finishUnreachableAlert(onceApi("1:test", server.options));
+            expect([server.sent(501), server.sent(502)]).toEqual([1, 1]);
         });
     });
 

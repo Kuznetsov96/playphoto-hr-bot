@@ -11,7 +11,8 @@ vi.mock("../../db/core.js", () => ({ default: { user: { findUnique: async () => 
 vi.mock("../../services/telegram-blocklist.js", () => ({ telegramBlocklist: blocklist }));
 
 const { onceApi } = await import("../once-api.js");
-const { deadline, isDefiniteFailure, sendPrivate } = await import("../hr-chat.js");
+const { deadline, isDefiniteFailure, isRefused, isUnreachable, sendPrivate } = await import("../hr-chat.js");
+const { BAD_REQUEST, clockAhead, FORBIDDEN, INTERNAL, shortDeadlines, telegramServer, tooMany } = await import("./helpers/telegram-server.js");
 
 describe("onceApi", () => {
     let server: Server;
@@ -56,5 +57,51 @@ describe("onceApi", () => {
         blocklist.isBlocked.mockReturnValue(true);
         expect(await failure(send())).toMatchObject({ name: "BlockedRecipientError" });
         expect(requests).toBe(1);
+    });
+});
+
+describe("что считается отказом, а что — «могло дойти»", () => {
+    let telegram: Awaited<ReturnType<typeof telegramServer>>;
+    let api: ReturnType<typeof onceApi>;
+    beforeEach(async () => {
+        blocklist.isBlocked.mockReturnValue(false);
+        logOutgoing.mockReset();
+        shortDeadlines();
+        telegram = await telegramServer();
+        api = onceApi("1:test", telegram.options);
+    });
+    afterEach(async () => { vi.restoreAllMocks(); await telegram.close(); });
+    const send = (chatId = 501) => sendPrivate(api, chatId, "text", null, deadline(6_000)).then(() => undefined, (error: unknown) => error);
+
+    it.each([
+        ["429 на 1 с", tooMany(1), true],
+        ["429 на 30 с", tooMany(30), true],
+        ["500 JSON", INTERNAL, true],
+        ["403", FORBIDDEN, true],
+        ["400", BAD_REQUEST, true],
+        ["502 HTML", "html502", false],
+        ["принял, ответ опоздал", "late", false],
+        ["принял, соединение оборвалось", "drop", false],
+    ] as const)("%s: один запрос, исход понят верно", async (_name, answer, definite) => {
+        telegram.answer(answer, answer, answer);
+        const error = await send();
+        expect(error).toBeDefined();
+        expect(isDefiniteFailure(error)).toBe(definite);
+        expect([isUnreachable(error), isRefused(error)]).toEqual([answer === FORBIDDEN, answer === BAD_REQUEST]);
+        expect(telegram.requests).toHaveLength(1);
+    });
+
+    it("429: до срока Telegram не трогаем ни в одном чате, отказ виден сразу; после срока шлём", async () => {
+        telegram.answer(tooMany(30));
+        await send();
+        clockAhead(29_000);
+        const error = await send(502);
+        expect(error).toMatchObject({ error_code: 429, parameters: { retry_after: expect.any(Number) } });
+        expect(isDefiniteFailure(error)).toBe(true);
+        expect(telegram.requests).toHaveLength(1);
+        vi.mocked(Date.now).mockRestore();
+        clockAhead(30_100);
+        expect(await send(502)).toBeUndefined();
+        expect(telegram.requests).toHaveLength(2);
     });
 });

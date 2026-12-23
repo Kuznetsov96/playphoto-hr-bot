@@ -10,7 +10,7 @@ export type PrivateApi = Pick<Api, "sendMessage" | "editMessageText" | "editMess
 
 const FORMAT = { parse_mode: "HTML", link_preview_options: { is_disabled: true } } as const;
 
-/** autoRetry ждёт 429 и сеть сколько угодно, поэтому срок обязателен. Тип сигнала у grammY свой. */
+/** Сам grammY ждёт ответа минуты, поэтому срок обязателен. Тип сигнала у grammY свой. */
 export const deadline = (ms: number) => AbortSignal.timeout(ms) as unknown as Parameters<Api["sendMessage"]>[3];
 type Signal = ReturnType<typeof deadline>;
 
@@ -41,7 +41,11 @@ export function isUnreachable(error: unknown): boolean {
 /** До Telegram даже не дозвонились. */
 const NOT_CONNECTED = ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH"];
 
-/** Сообщения точно нет: Telegram отказал или соединения не было. Тайм-аут и обрыв этого не доказывают. */
+/**
+ * Сообщения точно нет: Telegram отказал (в том числе 429 и 5xx) или соединения не было. Тайм-аут,
+ * обрыв и ответ не от Telegram (502 с HTML от прокси) этого не доказывают. Верно только для
+ * `onceApi`: `autoRetry` заменяет отказ обычной ошибкой.
+ */
 export function isDefiniteFailure(error: unknown): boolean {
     if (error instanceof HttpError) return NOT_CONNECTED.includes((error.error as { code?: string } | null)?.code ?? "");
     return error instanceof GrammyError || isUnreachable(error);

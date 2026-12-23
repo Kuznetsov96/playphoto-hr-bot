@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createScratchDb, isTestDb } from "./helpers/scratch-db.js";
 import { fakeTelegram, FORBIDDEN } from "./helpers/fake-telegram.js";
 import { makeCard } from "./helpers/fake-webapp.js";
 import { HR_ID } from "./helpers/hr-chat.js";
+import { BAD_REQUEST, clockAhead, FORBIDDEN as BLOCKED, INTERNAL, shortDeadlines, telegramServer, tooMany } from "./helpers/telegram-server.js";
 
 /** Напоминание HR и сообщение об отключении: состояние в настоящей базе переживает «перезапуск». */
 const log = vi.hoisted(() => {
@@ -294,6 +295,27 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                 expect(told()).toEqual([1, 1]);
             });
 
+            it("пока писали первому админу, HR вернулся: второму «отключено» не приходит", async () => {
+                await notice(on, null);
+                await notice(off, on, 0);
+                telegram.state.before = async () => { alerts.noticeConnection(hr(on), hr(off), new Date(now)); telegram.state.before = async () => {}; };
+                await later();
+                await later();
+                expect(told()).toEqual([1, 0]);
+                // Новое отключение — новое сообщение обоим.
+                await notice(off, on);
+                expect(told()).toEqual([2, 1]);
+            });
+
+            it("пока писали первому, пришла та же разница: второй узнаёт", async () => {
+                await notice(on, null);
+                await notice(off, on, 0);
+                telegram.state.before = async () => { alerts.noticeConnection(hr(off), hr(off), new Date(now)); telegram.state.before = async () => {}; };
+                await later();
+                await later();
+                expect(told()).toEqual([1, 1]);
+            });
+
             it("база недоступна в этот момент: отключение не забыто", async () => {
                 await notice(on, null);
                 const spy = vi.spyOn(state, "getJson").mockRejectedValue(new Error("db"));
@@ -366,6 +388,33 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                 expect(told()).toEqual([1, 1]);
             });
 
+            it("пока писали первому админу, прежний ник вернули: второму о смене не пишем, о возврате узнают оба", async () => {
+                await notice(on, null);
+                telegram.state.before = async () => {
+                    telegram.state.before = async () => {};
+                    confirm = async () => "hr_nick";
+                    alerts.noticeConnection(hr(on), hr({ username: "hr_new" }), new Date(now));
+                };
+                await rename("hr_nick", "hr_new");
+                expect(told()).toEqual([1, 0]);
+                // Первый уже мог обновить посты: возврат для них — новая смена.
+                await later();
+                await later();
+                expect(told()).toEqual([2, 1]);
+            });
+
+            it("пока писали первому, пришло опоздавшее обновление, а ник прежний новый: второй узнаёт, первый не повторно", async () => {
+                await notice(on, null);
+                telegram.state.before = async () => {
+                    telegram.state.before = async () => {};
+                    alerts.noticeConnection(hr(on), hr({ username: "hr_new" }), new Date(now));
+                };
+                await rename("hr_nick", "hr_new");
+                await later();
+                await later();
+                expect(told()).toEqual([1, 1]);
+            });
+
             it("Telegram не подтвердил: ждём, а не гадаем", async () => {
                 confirm = async () => { throw new Error("hr_new"); };
                 await notice({ username: "hr_new" }, on);
@@ -397,6 +446,92 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
                     expect(told().every((count) => count === 1), `crash at write ${crashAt}: ${told()}`).toBe(true);
                 }
             });
+        });
+    });
+
+    describe("настоящий HTTP", () => {
+        const MIN = 60_000;
+        const NICK = { telegramId: String(HR_ID), username: "hr_nick", enabled: true };
+        let server: Awaited<ReturnType<typeof telegramServer>>;
+        let api: ReturnType<typeof import("../once-api.js").onceApi>;
+        beforeEach(async () => {
+            server = await telegramServer();
+            api = (await import("../once-api.js")).onceApi("1:test", server.options);
+            alerts.setAlertApi(api, async () => "hr_new");
+            shortDeadlines();
+        });
+        afterEach(async () => { vi.restoreAllMocks(); await server.close(); });
+        const remindAt = (minutes: number) => reminder.remindHr(api, client, plus(minutes * MIN)).then(() => "ok", (error: Error) => error.name);
+        const attempts = async () => (await state.getJson<{ attempts?: number }>("ad_hr_reminder"))?.attempts;
+        const admins = () => [server.sent(501), server.sent(502)];
+
+        describe("напоминание", () => {
+            it.each([["429 на 1 с", tooMany(1)], ["429 на 30 с", tooMany(30)], ["500 JSON", INTERNAL]])(
+                "%s: попытка не потрачена, список приходит через минуту", async (_name, answer) => {
+                    server.answer(answer);
+                    expect(await remindAt(0)).toBe("GrammyError");
+                    expect(await attempts()).toBe(0);
+                    clockAhead(MIN);
+                    expect(await remindAt(1)).toBe("ok");
+                    expect(server.sent(HR_ID)).toBe(2);
+                    expect(waiting).toEqual([]);
+                });
+
+            it("429 на 10 минут: каждую минуту Telegram не дёргаем", async () => {
+                server.answer(tooMany(600));
+                for (let minute = 0; minute < 10; minute++) await remindAt(minute);
+                expect(server.requests).toHaveLength(1);
+                clockAhead(10 * MIN + 1_000);
+                expect(await remindAt(11)).toBe("ok");
+            });
+
+            it.each([["502 HTML", "html502"], ["ответ опоздал", "late"], ["соединение оборвалось", "drop"]] as const)(
+                "%s: могло дойти — попытка потрачена, вторая через полчаса, третьей нет", async (_name, answer) => {
+                    server.answer(answer, answer, answer);
+                    for (const minute of [0, 1, 29]) await remindAt(minute);
+                    expect(await attempts()).toBe(1);
+                    expect(server.sent(HR_ID)).toBe(1);
+                    for (const minute of [30, 60, 90]) await remindAt(minute);
+                    expect(server.sent(HR_ID)).toBe(2);
+                    expect(waiting).toHaveLength(2);
+                });
+
+            it.each([["400", BAD_REQUEST, [0, 0]], ["403", BLOCKED, [1, 1]]] as const)("%s: сегодня больше не шлём", async (_name, answer, told) => {
+                server.answer(answer);
+                for (const minute of [0, 1, 31]) await remindAt(minute);
+                expect(server.sent(HR_ID)).toBe(1);
+                expect(admins()).toEqual(told);
+                expect(waiting).toHaveLength(2);
+            });
+        });
+
+        describe.each([
+            ["отключение", { ...NICK, enabled: false }],
+            ["смена ника", { ...NICK, username: "hr_new" }],
+        ])("сообщение админам: %s", (_kind, next) => {
+            const tick = (minutes: number) => alerts.finishConnectionAlerts(plus(minutes * MIN));
+            beforeEach(async () => {
+                alerts.noticeConnection(NICK, null, TEN);
+                alerts.noticeConnection(next, NICK, TEN);
+                await tick(0);
+            });
+
+            it.each([["429 на 1 с", tooMany(1), [1, 0]], ["429 на 30 с", tooMany(30), [1, 0]], ["500 JSON", INTERNAL, [1, 1]]] as const)(
+                "%s: этому админу досылаем, другому второй раз не пишем", async (_name, answer, first) => {
+                    server.answer(answer);
+                    await tick(1);
+                    expect(admins()).toEqual(first);
+                    clockAhead(MIN);
+                    for (const minute of [2, 3]) await tick(minute);
+                    expect(admins()).toEqual([2, 1]);
+                });
+
+            it.each([["502 HTML", "html502"], ["ответ опоздал", "late"], ["соединение оборвалось", "drop"], ["403", BLOCKED], ["400", BAD_REQUEST]] as const)(
+                "%s: второй раз не пишем", async (_name, answer) => {
+                    server.answer(answer);
+                    for (const minute of [1, 2, 3]) await tick(minute);
+                    expect(admins()).toEqual([1, 1]);
+                });
         });
     });
 });

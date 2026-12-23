@@ -16,28 +16,46 @@ const UNREACHABLE_TIMEOUT_MS = 5_000;
 const UNREACHABLE_KEY = "ad_hr_unreachable";
 
 export type Told = { told: number[] };
+/** `pending` — кому-то ещё не отправлено. */
+type Unreachable = Told & { day: string; pending: boolean };
 
 /** HR не получает карточки: не чаще раза в сутки. Не бросает. */
 export function tellHrUnreachable(api: PrivateApi, now = new Date()): Promise<void> {
     return guarded(UNREACHABLE_KEY, async () => {
         const { day } = kyivClock(now);
-        const stored = await systemStateRepository.getJson<Told & { day: string }>(UNREACHABLE_KEY);
-        const state = stored?.day === day ? stored : { day, told: [] };
-        await tellAdmins(api, ADMIN_TEXTS["ad-alert-hr-unreachable"], openEnquiries(), UNREACHABLE_KEY, state, UNREACHABLE_TIMEOUT_MS);
+        const stored = await systemStateRepository.getJson<Unreachable>(UNREACHABLE_KEY);
+        await tellUnreachable(api, { day, told: stored?.day === day ? stored.told : [], pending: true });
     });
+}
+
+/** Досылает тем, кому Telegram отказал: новой карточки можно ждать днями. Не бросает. */
+export function finishUnreachableAlert(api: PrivateApi): Promise<void> {
+    return guarded(UNREACHABLE_KEY, async () => {
+        const state = await systemStateRepository.getJson<Unreachable>(UNREACHABLE_KEY);
+        if (state?.pending) await tellUnreachable(api, state);
+    });
+}
+
+async function tellUnreachable(api: PrivateApi, state: Unreachable): Promise<void> {
+    if (await tellAdmins(api, ADMIN_TEXTS["ad-alert-hr-unreachable"], openEnquiries(), UNREACHABLE_KEY, state, UNREACHABLE_TIMEOUT_MS)) {
+        await systemStateRepository.setJson(UNREACHABLE_KEY, { ...state, pending: false });
+    }
 }
 
 /**
  * Отметка ставится до отправки и снимается, только если Telegram ответил отказом. Тайм-аут, обрыв
  * сети и падение бота её оставляют: сообщение могло дойти, а второго быть не должно. Цена — если
- * оно не дошло, этот админ его не получит. `false` — кому-то надо попробовать ещё.
+ * оно не дошло, этот админ его не получит. `outdated` спрашиваем перед каждым: пока ждали ответа
+ * по одному, новость могла устареть. `false` — сказано не всем.
  */
 export async function tellAdmins(
     api: PrivateApi, text: string, keyboard: InlineKeyboardMarkup, key: string, state: Told, timeoutMs: number,
+    outdated: () => boolean = () => false,
 ): Promise<boolean> {
     let complete = true;
     for (const adminId of ADMIN_IDS) {
         if (state.told.includes(adminId)) continue;
+        if (outdated()) return false;
         state.told.push(adminId);
         await systemStateRepository.setJson(key, state);
         try {
