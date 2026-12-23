@@ -29,10 +29,12 @@ function transactionStub() {
             updateMany: vi.fn().mockResolvedValue({ count: 0 }),
         },
         locationOpeningHours: {
+            findMany: vi.fn().mockResolvedValue([]),
             deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
             createMany: vi.fn().mockResolvedValue({ count: 0 }),
         },
         user: {
+            findUnique: vi.fn().mockResolvedValue(null),
             upsert: vi.fn().mockResolvedValue({ id: "user-1" }),
         },
         staffProfile: {
