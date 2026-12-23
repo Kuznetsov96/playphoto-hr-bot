@@ -18,6 +18,8 @@ const QUIET_MS = 7 * DAY_MS;
 /** Столько Telegram хранит недоставленные обновления. */
 const LATE_UPDATE_MS = DAY_MS;
 
+/** Почему входящее не проверяем. */
+export type SkipReason = "hr_first" | "source_known" | "three_checked" | "after_24h";
 export type HrMessageFact = { direction: "IN" | "OUT"; at: Date };
 
 /**
@@ -31,6 +33,8 @@ export function nextDialog(
     state: Omit<HrDialog, "telegramId">;
     /** Искать ли метки в этом сообщении и записывать ли касание. */
     check: boolean;
+    /** Почему нет; `null` — проверяем или сообщение от HR и начал не он. */
+    skip: SkipReason | null;
     /** Выяснилось, что первым написал HR: прежние касания были ответами ему. */
     hrWasFirst: boolean;
 } {
@@ -50,16 +54,21 @@ export function nextDialog(
         state.startedAt = at;
         state.startedBy = direction;
     }
+    const skip = skipReason(state, direction, at);
     return {
         state,
-        check:
-            direction === "IN" &&
-            state.startedBy === "IN" &&
-            state.resolvedAt === null &&
-            state.incomingCount < CHECKED_MESSAGES &&
-            at.getTime() <= state.startedAt.getTime() + CHECK_WINDOW_MS,
+        check: direction === "IN" && skip === null,
+        skip,
         hrWasFirst: !over && row?.startedBy === "IN" && state.startedBy === "OUT",
     };
+}
+
+function skipReason(state: Omit<HrDialog, "telegramId">, direction: HrMessageFact["direction"], at: Date): SkipReason | null {
+    if (state.startedBy === "OUT") return "hr_first";
+    if (direction === "OUT") return null;
+    if (state.resolvedAt !== null) return "source_known";
+    if (state.incomingCount >= CHECKED_MESSAGES) return "three_checked";
+    return at.getTime() > state.startedAt.getTime() + CHECK_WINDOW_MS ? "after_24h" : null;
 }
 
 function withoutId({ telegramId: _telegramId, ...state }: HrDialog): Omit<HrDialog, "telegramId"> {

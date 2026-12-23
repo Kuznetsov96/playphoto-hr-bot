@@ -3,7 +3,7 @@ import { createScratchDb, isTestDb } from "./helpers/scratch-db.js";
 import { fakeTelegram, FORBIDDEN, labels } from "./helpers/fake-telegram.js";
 import { CHOICES, ENQUIRY, fakeWebapp, makeCard, refusal } from "./helpers/fake-webapp.js";
 import { HR_ID, incoming, PERSON_ID } from "./helpers/hr-chat.js";
-import { clockAhead, FORBIDDEN as BLOCKED, BAD_REQUEST, INTERNAL, shortDeadlines, telegramServer, tooMany } from "./helpers/telegram-server.js";
+import { clockAhead, FORBIDDEN as BLOCKED, BAD_REQUEST, INTERNAL, deadlinesByServer, telegramServer, tooMany } from "./helpers/telegram-server.js";
 
 /** Жизнь карточки: доставка и нажатия. База настоящая, Telegram и вебапп — нет. */
 const log = vi.hoisted(() => {
@@ -61,6 +61,7 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
         await prisma.hrDialog.create({ data: { telegramId, startedAt: new Date(START), startedBy: "IN", incomingCount: 1, lastAt: new Date(START) } });
     });
 
+    /** Отвечает, есть ли у HR карточка: это видно в журнале доставки. */
     const deliver = (over: object = {}) => delivery.createCardDelivery(telegram.api, webapp as any)(touch(over), webapp.result());
     /** Сдвигает занятое место в прошлое: как будто прошло время. */
     const pass = async (ms: number) => {
@@ -84,6 +85,19 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
     };
 
     describe("доставка", () => {
+        it("журналу доставки видно, пришла ли карточка: отправили, обновили, не для карточки, HR недоступен, прошлый разговор", async () => {
+            const card = webapp.state.card;
+            expect(await deliver()).toBe(true);
+            expect(await deliver({ key: "hr:111:72" })).toBe(true);
+            expect(await deliver({ at: "2026-09-01T10:00:00Z" })).toBe(false);
+            webapp.state.card = makeCard({ channel: "BOT" });
+            expect(await deliver()).toBe(false);
+            webapp.state.card = card;
+            await prisma.hrDialog.update({ where: { telegramId }, data: { cardMessageId: null, cardAttempts: 0, cardReservedAt: null } });
+            telegram.fail("sendMessage", FORBIDDEN);
+            expect(await deliver()).toBe(false);
+        });
+
         it("новый человек: одна карточка в чате HR с ботом, номер записан", async () => {
             await deliver();
             expect(card()).toMatchObject({ text: "New enquiry: Оля, @olya\nБорщагівка · variant A · 23.12" });
@@ -282,13 +296,13 @@ describe.skipIf(!isTestDb)("карточка HR", () => {
 
     describe("настоящий HTTP", () => {
         let server: Awaited<ReturnType<typeof telegramServer>>;
-        let send: () => Promise<void>;
+        let send: () => Promise<unknown>;
         beforeEach(async () => {
             const { onceApi } = await import("../once-api.js");
             server = await telegramServer();
             const api = onceApi("1:test", server.options);
             send = () => delivery.createCardDelivery(api, webapp as any)(touch(), webapp.result());
-            shortDeadlines();
+            deadlinesByServer();
         });
         afterEach(async () => { vi.restoreAllMocks(); await server.close(); });
 

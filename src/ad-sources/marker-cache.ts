@@ -14,14 +14,24 @@ type MarkerClient = Pick<AwsBusinessClient, "getAdMarkers">;
 
 let copy: AdMarkers | null = null;
 let loading: Promise<void> | null = null;
+/** О чём уже записано: метки читаются каждую минуту. */
+let problem: string | null = null;
 
 /** Не бросает: при сбое остаётся прежняя копия. */
 export function refreshMarkers(client: MarkerClient): Promise<void> {
     loading ??= client
         .getAdMarkers()
         .then(
-            (markers) => { copy = markers; },
-            (error: unknown) => logger.warn({ reason: describeError(error) }, "Ad markers not refreshed, keeping the last copy"),
+            (markers) => {
+                copy = markers;
+                if (problem !== null) logger.info({ event: "ad_markers.recovered" }, "Ad markers refreshed again");
+                problem = null;
+            },
+            (error: unknown) => {
+                const reason = describeError(error);
+                if (reason !== problem) logger.warn({ event: "ad_markers.failed", reason }, "Ad markers not refreshed, keeping the last copy");
+                problem = reason;
+            },
         )
         .finally(() => { loading = null; });
     return loading;

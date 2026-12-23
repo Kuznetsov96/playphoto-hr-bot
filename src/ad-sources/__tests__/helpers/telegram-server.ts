@@ -10,9 +10,12 @@ export const FORBIDDEN = { error_code: 403, description: "Forbidden: bot was blo
 export const BAD_REQUEST = { error_code: 400, description: "Bad Request: can't parse entities" };
 type Answer = { error_code: number; description: string } | "html502" | "late" | "drop";
 
-/** Наш срок ожидания в этих тестах и ответ, который приходит позже него. */
-export const SHORT_DEADLINE_MS = 400;
-const LATE_MS = 900;
+/** Сроки ожидания в этих тестах истекают по команде сервера, а не по часам: загруженная машина их не сдвинет. */
+const deadlines = new Set<AbortController>();
+const expire = () => {
+    for (const deadline of deadlines) deadline.abort(new DOMException("Timed out", "TimeoutError"));
+    deadlines.clear();
+};
 
 /** Telegram как настоящий HTTP-сервер: ответы разбирает grammY, а не тест. Память бота о карточках живёт дольше теста: номера сообщений в одном файле не повторять. */
 export async function telegramServer(messageId = 100) {
@@ -23,7 +26,8 @@ export async function telegramServer(messageId = 100) {
         const accept = () => response.end(JSON.stringify({ ok: true, result: method === "sendMessage" ? { message_id: ++messageId } : true }));
         if (answer === undefined) accept();
         else if (answer === "drop") response.socket!.destroy();
-        else if (answer === "late") setTimeout(accept, LATE_MS);
+        // Запрос принят, но ответа бот уже не дождётся.
+        else if (answer === "late") expire();
         else if (answer === "html502") response.writeHead(502, { "content-type": "text/html" }).end("<html><h1>502 Bad Gateway</h1></html>");
         else response.writeHead(answer.error_code, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, ...answer }));
     };
@@ -48,10 +52,13 @@ export async function telegramServer(messageId = 100) {
     };
 }
 
-/** Сроки в коде — секунды и минута: здесь они короткие, всё остальное настоящее. */
-export function shortDeadlines(): void {
-    const timeout = AbortSignal.timeout.bind(AbortSignal);
-    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(Math.min(ms, SHORT_DEADLINE_MS)));
+/** Срок ожидания истекает, только когда сервер отвечает `late`. */
+export function deadlinesByServer(): void {
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+        const deadline = new AbortController();
+        deadlines.add(deadline);
+        return deadline.signal;
+    });
 }
 
 /** Часы процесса вперёд: паузу Telegram ждать не нужно. */

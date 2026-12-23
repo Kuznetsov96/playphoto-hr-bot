@@ -40,6 +40,19 @@ describe("копия меток", () => {
         clearInterval(timer);
     });
 
+    it("в журнале по строке на смену состояния, а не раз в минуту", async () => {
+        const getAdMarkers = vi.fn().mockResolvedValueOnce(first);
+        for (let i = 0; i < 5; i++) getAdMarkers.mockRejectedValueOnce(new TypeError("x"));
+        for (let i = 0; i < 5; i++) getAdMarkers.mockRejectedValueOnce(new SyntaxError("x"));
+        getAdMarkers.mockResolvedValue(second);
+        const { timer } = cache.startMarkerRefresh({ getAdMarkers });
+        await vi.advanceTimersByTimeAsync(900_000);
+        expect(log.mock.calls.map(([entry]) => entry).filter((entry) => typeof entry === "object")).toEqual([
+            { event: "ad_markers.failed", reason: "TypeError" }, { event: "ad_markers.failed", reason: "SyntaxError" }, { event: "ad_markers.recovered" },
+        ]);
+        clearInterval(timer);
+    });
+
     it("обновление висит: сообщение его не ждёт, второго запроса нет", async () => {
         const getAdMarkers = vi.fn().mockResolvedValueOnce(first).mockReturnValue(new Promise(() => {}));
         const { timer } = cache.startMarkerRefresh({ getAdMarkers });

@@ -1,6 +1,8 @@
 import { sequentialize } from "@grammyjs/runner";
 import type { Context, MiddlewareFn } from "grammy";
+import type { Message } from "grammy/types";
 import { CONNECTION_WAIT_MS, connectionSaved, isHrConnection, takeConnectionUpdate } from "../ad-sources/connection.js";
+import { logOutcome } from "../ad-sources/intake-log.js";
 import { saveLeftovers, takeHrMessage } from "../ad-sources/intake.js";
 import { describeError } from "../ad-sources/outbox.js";
 import { HR_INTAKE_ENABLED } from "../config.js";
@@ -25,19 +27,21 @@ const inProgress = new Set<Promise<void>>();
 export const hrBusinessGate: MiddlewareFn<Context> = async (ctx, next) => {
     if (!BUSINESS_UPDATES.some((type) => type in ctx.update)) return next();
     // Правки и удаления не нужны: источник — это то, что человек написал сначала.
-    if (!HR_INTAKE_ENABLED || !(ctx.update.business_connection || ctx.update.business_message)) return;
-    if (ctx.update.business_message && inProgress.size >= MAX_IN_PROGRESS) {
+    const { business_connection: connection, business_message: message } = ctx.update;
+    if (!HR_INTAKE_ENABLED) return message && logDropped(message, "intake_off");
+    if (!connection && !message) return;
+    if (message && inProgress.size >= MAX_IN_PROGRESS) {
         logger.error({ event: "hr_intake.overflow", update_id: ctx.update.update_id }, "HR update dropped: too many are waiting");
         return;
     }
-    const work = process(ctx);
+    const work = takeInTurn(ctx);
     inProgress.add(work);
     await work;
     inProgress.delete(work);
 };
 
 /** Не бросает. */
-async function process(ctx: Context): Promise<void> {
+async function takeInTurn(ctx: Context): Promise<void> {
     // От прихода, а не от начала обработки: очередь одного чата не должна копить ожидание.
     const deadline = Date.now() + CONNECTION_WAIT_MS;
     try {
@@ -50,9 +54,15 @@ async function process(ctx: Context): Promise<void> {
 async function handle({ update, api }: Context, deadline: number): Promise<void> {
     const { business_connection: connection, business_message: message } = update;
     if (connection) await takeConnectionUpdate(connection);
-    else if (message?.business_connection_id && (await isHrConnection(message.business_connection_id, api, deadline - Date.now()))) {
-        await takeHrMessage(message);
+    else if (message?.business_connection_id) {
+        if (await isHrConnection(message.business_connection_id, api, deadline - Date.now())) await takeHrMessage(message);
+        else logDropped(message, "connection_not_hr");
     }
+}
+
+/** Раз в день на подключение, а не на человека: чужих чатов может быть сколько угодно. */
+function logDropped({ date, business_connection_id: connectionId }: Message, reason: "intake_off" | "connection_not_hr"): void {
+    logOutcome("dropped", new Date(date * 1000), { reason }, connectionId ?? "");
 }
 
 /**

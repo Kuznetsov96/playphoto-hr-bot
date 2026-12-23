@@ -92,8 +92,8 @@ describe("enqueueTouch", () => {
         await enqueueTouch({ ...touch, key: "bot:111:72", variantCodes: codes(210) });
         expect(rows[1].payload.variantCodes).toHaveLength(200);
         expect(rows[1].payload.variantCodes.at(-1)).toBe("v209");
-        expect(log).toHaveBeenCalledWith({ key: "bot:111:72", total: 210, kept: 200 }, expect.any(String));
-        expect(JSON.stringify(log.mock.calls)).not.toContain("Маячок");
+        expect(log).toHaveBeenCalledWith({ event: "ad_touch.variants_trimmed", total: 210, kept: 200 }, expect.any(String));
+        expect(JSON.stringify(log.mock.calls)).not.toMatch(/Маячок|111/u);
     });
 
     it("помилка бази доходить до того, хто кликав", async () => {
@@ -111,6 +111,28 @@ describe("deliverDueTouches", () => {
         expect(pushAdTouch).toHaveBeenCalledTimes(1);
         expect(pushAdTouch).toHaveBeenCalledWith(touch, 10_000);
         expect(rows[0]).toMatchObject({ sentAt: NOW, payload: {}, lastError: null });
+    });
+
+    it("доставлено: один рядок журналу з номером, каналом, відповіддю вебаппа й карткою, без особистого", async () => {
+        const delivered = () => log.mock.calls.map(([entry]) => entry).filter(({ event }) => event === "ad_touch.delivered");
+        const publicId = "00000000-0000-4000-8000-000000000001";
+        const enquiry = { publicId, channel: "BOT", name: "Оля Маячок", username: "olia" };
+        const pushAdTouch = vi.fn()
+            .mockRejectedValueOnce(new AwsBusinessApiError(500, undefined, "x"))
+            .mockResolvedValueOnce({ enquiry, created: true, skipped: null })
+            .mockResolvedValue({ enquiry: null, created: false, skipped: "EMPLOYEE" });
+        await enqueueTouch({ ...touch, key: "hr:111:71", channel: "HR" });
+        await deliverDueTouches({ pushAdTouch }, async () => true);
+        expect(delivered()).toEqual([]);
+        vi.setSystemTime(rows[0].nextAttemptAt);
+        await deliverDueTouches({ pushAdTouch }, async () => true);
+        await enqueueTouch(touch);
+        await deliverDueTouches({ pushAdTouch });
+        expect(delivered()).toEqual([
+            { event: "ad_touch.delivered", outboxId: 1, channel: "HR", created: true, skipped: null, publicId, enquiryChannel: "BOT", card: true },
+            { event: "ad_touch.delivered", outboxId: 2, channel: "BOT", created: false, skipped: "EMPLOYEE", publicId: null, enquiryChannel: null, card: false },
+        ]);
+        expect(JSON.stringify(log.mock.calls)).not.toMatch(/Маячок|olia|:111/u);
     });
 
     it("повтори через 5 с, 30 с, 2 хв, далі щоразу 10 хв, без межі", async () => {

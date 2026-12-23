@@ -43,19 +43,21 @@ export const cardTurn = <T>(person: bigint | string, work: () => Promise<T>): Pr
 export function createCardDelivery(api: PrivateApi, client: CardClient): AdTouchDelivered {
     return async (touch, result) => {
         // Пришедших через бота ведёт воронка. «Не кандидат» без карточки ничего не меняет.
-        if (result.enquiry ? result.enquiry.channel !== "HR" : result.skipped !== NOT_CANDIDATE) return;
-        await cardTurn(BigInt(touch.telegramId), () => deliver(api, client, touch, result));
+        if (result.enquiry ? result.enquiry.channel !== "HR" : result.skipped !== NOT_CANDIDATE) return false;
+        return cardTurn(BigInt(touch.telegramId), () => deliver(api, client, touch, result));
     };
 }
 
-async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayload, result: AdTouchResult): Promise<void> {
+/** `true` — карточка отправлена или обновлена. Почему нет, пишет отдельная строка журнала. */
+async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayload, result: AdTouchResult): Promise<boolean> {
     const dialog = await prisma.hrDialog.findUnique({ where: { telegramId: BigInt(touch.telegramId) } });
     // Опоздавшее касание прошлого разговора: карточка по нему уже была.
-    if (!dialog || new Date(touch.at) < dialog.startedAt) return;
+    if (!dialog || new Date(touch.at) < dialog.startedAt) return false;
     const publicId = result.enquiry?.publicId ?? dialog.enquiryPublicId;
     try {
-        if (dialog.cardMessageId !== null) await refreshCard(api, client, dialog, dialog.cardMessageId, touch, result);
-        else if (result.enquiry) await sendCard(api, touch, result.enquiry);
+        if (dialog.cardMessageId === null) return result.enquiry !== null && (await sendCard(api, touch, result.enquiry));
+        await refreshCard(api, client, dialog, dialog.cardMessageId, touch, result);
+        return true;
     } catch (error) {
         const reason = describeError(error);
         if (isUnreachable(error)) {
@@ -66,15 +68,16 @@ async function deliver(api: PrivateApi, client: CardClient, touch: AdTouchPayloa
         } else {
             throw error;
         }
+        return false;
     }
 }
 
-async function sendCard(api: PrivateApi, touch: AdTouchPayload, card: AdCard): Promise<void> {
+async function sendCard(api: PrivateApi, touch: AdTouchPayload, card: AdCard): Promise<boolean> {
     const telegramId = BigInt(touch.telegramId);
     const reservation = await reserve(telegramId, { enquiryPublicId: card.publicId, cardTouchKey: touch.key });
     if (reservation === null) {
         logger.error({ event: "ad_card.gave_up", publicId: card.publicId, attempts: MAX_ATTEMPTS }, "Telegram does not confirm the card, not sending again");
-        return;
+        return false;
     }
     const ours = { telegramId, cardReservedAt: reservation.at };
     const { text, keyboard } = renderAdCard(card, touch.telegramId);
@@ -92,6 +95,7 @@ async function sendCard(api: PrivateApi, touch: AdTouchPayload, card: AdCard): P
     await settled(api.editMessageReplyMarkup(hrChat(), messageId, { reply_markup: keyboard }, signal));
     remember(shownNow, messageId, look({ text, keyboard }));
     logger.info({ event: "ad_card.sent", publicId: card.publicId }, "HR card sent");
+    return true;
 }
 
 /** Занимает место. Занято или пауза не прошла — ошибка, `null` — попытки кончились. */

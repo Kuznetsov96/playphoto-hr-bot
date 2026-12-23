@@ -49,3 +49,35 @@ The deployment group configuration itself is not changed.
 7. Confirm no second poller exists before considering the release complete.
 
 Do not enable schedule shadow telemetry in the same deployment that introduces a new bot image.
+
+## Ad sources: people who write to HR
+
+The bot reads HR's chats through Telegram Chat Automation, counts new people and sends them to the web
+app. It never writes, edits or marks anything as read in those chats.
+
+Turn it on in this order:
+
+1. Release the web app with the Ad sources routes.
+2. Add `HR_BUSINESS_TELEGRAM_ID=<numeric id>` to `DOCKER_ENV`.
+3. Deploy the bot with `hr_intake_enabled=true`.
+4. HR opens the bot and presses Start. Without this the bot cannot send HR the cards.
+5. HR opens Telegram settings, Chat Automation, adds the bot and turns all rights off.
+
+What the logs show (no text, name, username or Telegram ID):
+
+- `hr_intake.connection` with `enabled: true`: HR connected the bot. `rights` lists what is still on.
+- `hr_intake.message`: what happened to a message. `at` is the time of the message in UTC; use it to find
+  a person from HR's chat. `outcome` is `queued`, `repeat`, `not_checked`, `hr_first`, `ignored_admin`,
+  `ignored_blocklist` or `dropped`. All except `queued` and `repeat` are written once a day per person
+  (`dropped`: once a day per connection), so later messages of the same chat add no lines.
+- `ad_touch.delivered`: the web app accepted the message with the same `outboxId`. `skipped` says why it
+  is not an enquiry, `card` says whether HR's card was sent or updated.
+- `hr_intake.markers_missing`: the person is counted, but the source is unknown.
+
+To turn intake off, redeploy with `hr_intake_enabled=false`. The bot then stops asking Telegram for HR's
+messages, so new people leave no log lines. Only messages that were already waiting are logged, as
+`dropped` with `reason: intake_off`.
+
+Before going back to an image without this feature, HR must disconnect the bot in Telegram Chat
+Automation. Messages still waiting at Telegram would reach the older image, and it does not know that
+they must stay out of its logs.

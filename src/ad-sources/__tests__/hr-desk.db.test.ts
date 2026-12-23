@@ -3,7 +3,7 @@ import { createScratchDb, isTestDb } from "./helpers/scratch-db.js";
 import { fakeTelegram, FORBIDDEN } from "./helpers/fake-telegram.js";
 import { makeCard } from "./helpers/fake-webapp.js";
 import { HR_ID } from "./helpers/hr-chat.js";
-import { BAD_REQUEST, clockAhead, FORBIDDEN as BLOCKED, INTERNAL, shortDeadlines, telegramServer, tooMany } from "./helpers/telegram-server.js";
+import { BAD_REQUEST, clockAhead, FORBIDDEN as BLOCKED, INTERNAL, deadlinesByServer, telegramServer, tooMany } from "./helpers/telegram-server.js";
 
 /** Напоминание HR и сообщение об отключении: состояние в настоящей базе переживает «перезапуск». */
 const log = vi.hoisted(() => {
@@ -69,6 +69,39 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
 
     const remind = (now: Date) => reminder.remindHr(telegram.api, client, now);
     const lists = () => telegram.chat(HR_ID).map(({ text }) => text).filter((text) => text.includes("\n1. "));
+
+    it("напоминание не выходит каждую минуту: одна строка на причину, вышло — ещё одна", async () => {
+        vi.doMock("../once-api.js", () => ({ onceApi: () => telegram.api }));
+        const { startHrDesk } = await import("../hr-desk.js");
+        vi.doUnmock("../once-api.js");
+        const { AwsBusinessApiError } = await import("../../services/aws-business-client.js");
+        let failure: Error | null = new AwsBusinessApiError(503, undefined, "x");
+        const overdueAdEnquiries = vi.fn(async () => { if (failure) throw failure; return { items: waiting }; });
+        const changedAdCards = async () => ({ cards: [], cursor: "c0", more: false });
+        const lines = () => log.mock.calls.map(([entry]) => entry).filter((entry) => entry.event?.startsWith("ad_reminder."));
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], now: TEN });
+        const desk = startHrDesk({ token: "1:test" } as any, { ...client, overdueAdEnquiries, changedAdCards } as any);
+        const minutesUntil = async (enough: () => boolean) => {
+            for (let i = 0; i < 300 && !enough(); i++) {
+                await vi.advanceTimersByTimeAsync(60_000);
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+        };
+        try {
+            await minutesUntil(() => overdueAdEnquiries.mock.calls.length >= 4);
+            failure = new TypeError("x");
+            await minutesUntil(() => overdueAdEnquiries.mock.calls.length >= 8);
+            failure = null;
+            await minutesUntil(() => lines().some(({ event }) => event === "ad_reminder.settled"));
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(await desk.stop(5_000)).toBe(true);
+        expect(lines()).toEqual([
+            { event: "ad_reminder.failed", reason: "HTTP 503" }, { event: "ad_reminder.failed", reason: "TypeError" },
+            { event: "ad_reminder.sent", count: 2 }, { event: "ad_reminder.settled" },
+        ]);
+    }, 30_000);
 
     describe("напоминание", () => {
         it("одно сообщение в 10:00 со ссылкой на Enquiries, второй раз за день не приходит", async () => {
@@ -568,7 +601,7 @@ describe.skipIf(!isTestDb)("рабочий стол HR", () => {
             server = await telegramServer();
             api = (await import("../once-api.js")).onceApi("1:test", server.options);
             alerts.setAlertApi(api, async () => "hr_new");
-            shortDeadlines();
+            deadlinesByServer();
         });
         afterEach(async () => { vi.restoreAllMocks(); await server.close(); });
         const remindAt = (minutes: number) => reminder.remindHr(api, client, plus(minutes * MIN)).then(() => "ok", (error: Error) => error.name);

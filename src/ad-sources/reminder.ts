@@ -34,29 +34,29 @@ type ReminderClient = Pick<AwsBusinessClient, "overdueAdEnquiries" | "markAdRemi
 /**
  * Можно звать сколько угодно раз. Сначала уходит заголовок, записывается его номер, потом в него
  * дописывается список: после падения список не придёт второй раз. Ошибку бросает, следующий
- * вызов продолжит с того же места.
+ * вызов продолжит с того же места. `true` — на сегодня всё, `false` — сегодня ещё попробуем.
  */
-export async function remindHr(api: PrivateApi, client: ReminderClient, now = new Date()): Promise<void> {
-    if (HR_BUSINESS_TELEGRAM_ID === undefined) return;
+export async function remindHr(api: PrivateApi, client: ReminderClient, now = new Date()): Promise<boolean> {
+    if (HR_BUSINESS_TELEGRAM_ID === undefined) return true;
     const { day, minute } = kyivClock(now);
     let state = await systemStateRepository.getJson<Reminder>(KEY);
     // И вчерашних: иначе они попали бы в сегодняшний список.
     if (state?.stage === "listed") state = await confirm(client, state);
-    if (state?.day === day && state.stage === "done") return;
-    if (minute < FROM_MINUTE || minute >= UNTIL_MINUTE) return;
+    if (state?.day === day && state.stage === "done") return true;
+    if (minute < FROM_MINUTE || minute >= UNTIL_MINUTE) return false;
     const today = state?.day === day ? state : null;
     const attempts = today?.attempts ?? 0;
     if (today?.stage === "sending") {
-        if (minute < (today.minute ?? 0) + ATTEMPT_PAUSE_MINUTES) return;
+        if (minute < (today.minute ?? 0) + ATTEMPT_PAUSE_MINUTES) return false;
         if (attempts >= MAX_ATTEMPTS) {
             // Люди не отмечены и придут завтра.
             logger.error({ event: "ad_reminder.gave_up", attempts }, "HR reminder: Telegram does not answer");
-            return save({ day, stage: "done" });
+            return finish(day);
         }
     }
 
     const { items } = await client.overdueAdEnquiries();
-    if (items.length === 0) return save({ day, stage: "done" });
+    if (items.length === 0) return finish(day);
     const people = items.slice(0, MAX_PEOPLE);
     const publicIds = people.map((card) => card.publicId);
     const { heading, text } = renderReminder(people, items.length > people.length, await telegramIds(publicIds));
@@ -79,14 +79,20 @@ export async function remindHr(api: PrivateApi, client: ReminderClient, now = ne
         if (!isUnreachable(error) && !isRefused(error)) throw error;
         // Повтор сегодня не поможет; люди не отмечены и придут завтра.
         logger.error({ event: "ad_reminder.refused", reason: describeError(error) }, "HR reminder not sent");
-        await save({ day, stage: "done" });
+        await finish(day);
         if (isUnreachable(error)) await tellHrUnreachable(api, now);
-        return;
+        return true;
     }
     const listed: Reminder = { day, stage: "listed", publicIds };
     await save(listed);
     logger.info({ event: "ad_reminder.sent", count: people.length }, "HR reminder sent");
     await confirm(client, listed);
+    return true;
+}
+
+async function finish(day: string): Promise<true> {
+    await save({ day, stage: "done" });
+    return true;
 }
 
 async function confirm(client: ReminderClient, state: Reminder): Promise<Reminder> {

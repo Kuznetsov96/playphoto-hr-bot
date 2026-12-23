@@ -21,15 +21,23 @@ export function startHrDesk(
     const api = onceApi(botApi.token);
     setAlertApi(api, () => confirmHrUsername(api));
     const syncCards = createCardSync(api, client);
+    let problem: string | null = null;
     const { stop } = startPolling(
         async () => {
             await syncCards();
             await finishConnectionAlerts();
             await finishUnreachableAlert(api);
-            await remindHr(api, client);
+            // Пауза между попытками — ещё не успех: та же причина после неё новой строки не даёт.
+            if (!(await remindHr(api, client)) || problem === null) return;
+            logger.info({ event: "ad_reminder.settled" }, "HR reminder for today is settled after earlier failures");
+            problem = null;
         },
         POLL_MS,
-        (error) => logger.warn({ event: "ad_reminder.failed", reason: describeError(error) }, "HR reminder failed, will retry"),
+        (error) => {
+            const reason = describeError(error);
+            if (reason !== problem) logger.warn({ event: "ad_reminder.failed", reason }, "HR reminder failed, will retry");
+            problem = reason;
+        },
     );
     return { onDelivered: createCardDelivery(api, client), stop };
 }

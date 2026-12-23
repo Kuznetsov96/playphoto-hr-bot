@@ -17,6 +17,7 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
     let intake: typeof import("../intake.js");
     let outbox: typeof import("../outbox.js");
     let cache: typeof import("../marker-cache.js");
+    let telegramBlocklist: typeof import("../../services/telegram-blocklist.js").telegramBlocklist;
 
     beforeAll(async () => {
         db = await createScratchDb("hr_intake_test");
@@ -25,6 +26,7 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
         outbox = await import("../outbox.js");
         cache = await import("../marker-cache.js");
         intake = await import("../intake.js");
+        ({ telegramBlocklist } = await import("../../services/telegram-blocklist.js"));
     }, 60_000);
     afterAll(async () => {
         await prisma?.$disconnect();
@@ -147,7 +149,6 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
     });
 
     it("администратор бота и человек из блок-листа не считаются, текст не читается", async () => {
-        const { telegramBlocklist } = await import("../../services/telegram-blocklist.js");
         await telegramBlocklist.replaceAll([444n]);
         const read = vi.fn(() => FROM_AD);
         for (const id of [12345678, 444]) {
@@ -166,7 +167,6 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
         ["не загрузился", { isLoaded: () => false, ensureLoaded: async () => false, isBlocked: () => true }],
         ["упал", { isLoaded: () => true, ensureLoaded: async () => true, isBlocked: () => { throw new TypeError(SECRET); } }],
     ])("блок-лист %s: человека считаем, в журнале только имя ошибки", async (_name, broken) => {
-        const { telegramBlocklist } = await import("../../services/telegram-blocklist.js");
         const original = { ...telegramBlocklist };
         Object.assign(telegramBlocklist, broken);
         await take(incoming(71, "2026-12-23T10:00:00Z", { text: FROM_AD }));
@@ -223,6 +223,89 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
         expect((await prisma.hrDialog.findMany()).map((row) => row.telegramId)).toEqual([222n]);
     });
 
+    describe("журнал объясняет, почему человека нет", () => {
+        const PRIVATE = /111|222|333|444|12345678|olia|Оля|Коваль|СЕКРЕТ|Борщагівка/u;
+        const outcomes = () => log.mock.calls.map(([entry]) => entry).filter((entry) => entry?.event === "hr_intake.message");
+        const codes = () => outcomes().map(({ outcome, reason }) => (reason ? `${outcome}:${reason}` : outcome));
+        const AT = "2026-12-23T10:00:00.000Z";
+        // Память журнала живёт дольше теста: каждый тест — новый день.
+        let days = 0;
+        beforeEach(() => {
+            const now = Date.now.bind(Date);
+            days += 2;
+            vi.spyOn(Date, "now").mockImplementation(() => now() + days * 86_400_000);
+        });
+        afterEach(() => {
+            vi.restoreAllMocks();
+            for (const entry of outcomes()) expect(JSON.stringify({ ...entry, at: null, outboxId: null })).not.toMatch(PRIVATE);
+        });
+
+        it("в очереди: номер строки, время сообщения, нашлась ли метка; повтор обновления виден", async () => {
+            await take(incoming(71, AT, { text: `Привіт ${SECRET}` }));
+            await take(incoming(72, "2026-12-23T10:01:00Z", { text: FROM_AD }));
+            await take(incoming(71, AT, { text: "Привіт" }, { id: 222 }));
+            await take(incoming(71, AT, { text: "Привіт" }, { id: 222 }));
+            const [first, second] = await prisma.adTouchOutbox.findMany({ orderBy: { id: "asc" } });
+            expect(outcomes().slice(0, 2)).toEqual([
+                { event: "hr_intake.message", outcome: "queued", at: AT, outboxId: first!.id, platform: false },
+                { event: "hr_intake.message", outcome: "queued", at: "2026-12-23T10:01:00.000Z", outboxId: second!.id, platform: true },
+            ]);
+            expect(codes()).toEqual(["queued", "queued", "queued", "repeat"]);
+        });
+
+        it.each([
+            ["source_known", FROM_AD, 72, 1],
+            ["three_checked", "Привіт", 74, 3],
+        ])("не проверяем (%s): одна строка на человека в день, а не на каждое сообщение", async (reason, text, next, queued) => {
+            for (let i = 71; i < next; i++) await take(incoming(i, `2026-12-23T10:00:${i}Z`.replace(/7(\d)Z/u, "0$1Z"), { text }));
+            for (let i = 0; i < 40; i++) {
+                await take(incoming(next + 2 * i, "2026-12-23T10:05:00Z", { text: "ще" }));
+                await take(outgoing(next + 2 * i + 1, "2026-12-23T10:06:00Z", { text: "так" }));
+            }
+            expect(codes()).toEqual([...Array(queued).fill("queued"), `not_checked:${reason}`]);
+        });
+
+        it("сообщение через сутки после первого: не проверяем, причина видна", async () => {
+            await take(incoming(71, AT, { text: "Привіт" }));
+            await take(incoming(72, "2026-12-24T10:00:01Z", { text: FROM_AD }));
+            expect(codes()).toEqual(["queued", "not_checked:after_24h"]);
+        });
+
+        it("первым написал HR: одна строка, ответы человека её не повторяют", async () => {
+            await take(outgoing(71, AT));
+            for (let i = 72; i < 80; i++) await take(incoming(i, "2026-12-23T10:01:00Z", { text: FROM_AD }));
+            expect(codes()).toEqual(["hr_first"]);
+        });
+
+        it("опоздавшее исходящее сняло касание из очереди: это видно", async () => {
+            await take(incoming(72, "2026-12-23T10:05:00Z", { text: "Привіт" }));
+            await take(outgoing(71, AT));
+            expect(outcomes().at(-1)).toEqual({ event: "hr_intake.message", outcome: "hr_first", at: AT, removed: 1 });
+        });
+
+        it("администратор и блок-лист: по строке на человека в день, назавтра снова", async () => {
+            await telegramBlocklist.replaceAll([444n]);
+            const both = async () => { for (const id of [12345678, 444, 444]) await take(incoming(71, AT, { text: SECRET }, { id })); };
+            await both();
+            await both();
+            expect(codes()).toEqual(["ignored_admin", "ignored_blocklist"]);
+            days++;
+            await both();
+            expect(codes()).toEqual(["ignored_admin", "ignored_blocklist", "ignored_admin", "ignored_blocklist"]);
+            await telegramBlocklist.replaceAll([]);
+        });
+
+        it("меток нет, а проверить надо: предупреждение; без текста и дальше по разговору его нет", async () => {
+            vi.resetModules();
+            const [fresh, freshDb] = [await import("../intake.js"), await import("../../db/core.js")];
+            await fresh.takeHrMessage(incoming(71, AT, { text: FROM_AD }));
+            await fresh.takeHrMessage(incoming(72, AT, { voice: { file_id: "v", duration: 3 } }));
+            const missing = log.mock.calls.map(([entry]) => entry).filter(({ event }) => event === "hr_intake.markers_missing");
+            expect(missing).toEqual([{ event: "hr_intake.markers_missing", at: AT }]);
+            await freshDb.default.$disconnect();
+        });
+    });
+
     describe("база недоступна", () => {
         beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
         afterEach(() => vi.useRealTimers());
@@ -243,6 +326,7 @@ describe.skipIf(!isTestDb)("приём сообщений HR", () => {
             await repairDb();
             await vi.advanceTimersByTimeAsync(5_000);
             await vi.waitFor(async () => expect(await touches()).toMatchObject([{ platformCode: "p1" }]));
+            await vi.waitFor(() => expect(log.mock.calls.filter(([entry]) => entry?.outcome === "queued")).toHaveLength(1));
             expect(JSON.stringify([log.mock.calls, await touches(), await dialog()], (_k, v) => typeof v === "bigint" ? String(v) : v))
                 .not.toContain(SECRET);
         });

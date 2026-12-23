@@ -12,7 +12,7 @@ vi.mock("../../services/telegram-blocklist.js", () => ({ telegramBlocklist: bloc
 
 const { onceApi } = await import("../once-api.js");
 const { deadline, isDefiniteFailure, isRefused, isUnreachable, sendPrivate } = await import("../hr-chat.js");
-const { BAD_REQUEST, clockAhead, FORBIDDEN, INTERNAL, shortDeadlines, telegramServer, tooMany } = await import("./helpers/telegram-server.js");
+const { BAD_REQUEST, clockAhead, FORBIDDEN, INTERNAL, deadlinesByServer, telegramServer, tooMany } = await import("./helpers/telegram-server.js");
 
 describe("onceApi", () => {
     let server: Server;
@@ -66,7 +66,7 @@ describe("что считается отказом, а что — «могло �
     beforeEach(async () => {
         blocklist.isBlocked.mockReturnValue(false);
         logOutgoing.mockReset();
-        shortDeadlines();
+        deadlinesByServer();
         telegram = await telegramServer();
         api = onceApi("1:test", telegram.options);
     });

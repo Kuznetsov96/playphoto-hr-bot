@@ -10,6 +10,7 @@ Telegram HR bot for PlayPhoto hiring, staff logistics, onboarding, support, fina
 - `src/core/`: infrastructure: bot, DI, Redis, queues, logging, session, crypto.
 - `src/handlers/`: Telegram interaction flows, including `handlers/admin/`.
 - `src/services/`: business logic and integrations.
+- `src/ad-sources/`: recruiting ad sources: who writes to HR and from which ad, HR cards and reminders; launch steps are in `docs/aws-production-live-deploy.md`.
 - `src/repositories/`: Prisma queries and persistence boundaries.
 - `src/modules/candidate/`, `src/modules/staff/`: modular candidate/staff features.
 - `src/constants/`: UI copy and domain constants.

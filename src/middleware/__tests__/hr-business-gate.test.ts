@@ -71,6 +71,7 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
             real(run, [2_000, 5_000, 15_000].includes(ms ?? 0) ? 1 : ms, ...rest)) as typeof setTimeout);
     };
     const outgoing2 = (id: number) => ({ business_message: outgoing(id, "2026-12-23T10:05:00Z") });
+    const dropped = () => log.mock.calls.map(([entry]) => entry).filter((entry) => entry?.outcome === "dropped");
     let updateId = 0;
     /** Ошибка, вышедшая из гейта, уронит тест здесь: в проде её получил бы bot.catch. */
     const send = (update: object) => bot.handleUpdate({ update_id: ++updateId, ...update } as any);
@@ -141,6 +142,10 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
         const written = JSON.stringify(log.mock.calls);
         expect(written).toContain("connection");
         expect(written).not.toMatch(/stranger_nick|Чужий/u);
+        for (const id of [72, 73]) {
+            await send({ business_message: { ...incoming(id, "2026-12-23T10:00:00Z", { text: SECRET }, { id }), business_connection_id: "conn-x" } });
+        }
+        expect(dropped()).toEqual([{ event: "hr_intake.message", outcome: "dropped", at: "2026-12-23T10:00:00.000Z", reason: "connection_not_hr" }]);
     });
 
     it("подключение выключено: сообщения не читаются", async () => {
@@ -224,11 +229,12 @@ describe.skipIf(!isTestDb)("hrBusinessGate", () => {
     it.each([
         ["нет HR_BUSINESS_TELEGRAM_ID", { HR_BUSINESS_TELEGRAM_ID: "" }],
         ["приём выключен", { AWS_HR_INTAKE_ENABLED: "false" }],
-    ])("%s: бот работает, накопленные сообщения HR молча отброшены", async (_name, env) => {
+    ])("%s: бот работает, накопленные сообщения HR отброшены, в журнале одна строка на подключение", async (_name, env) => {
         await prisma.$disconnect();
         Object.assign(process.env, env);
         await start();
-        await send({ business_message: incoming(71, "2026-12-23T10:00:00Z", { text: SECRET }) });
+        for (const id of [71, 72, 73]) await send({ business_message: incoming(id, "2026-12-23T10:00:00Z", { text: SECRET }, { id }) });
+        expect(dropped()).toEqual([{ event: "hr_intake.message", outcome: "dropped", at: "2026-12-23T10:00:00.000Z", reason: "intake_off" }]);
         expect(downstream).not.toHaveBeenCalled();
         expect(calls).toEqual([]);
         expect(await prisma.hrDialog.count()).toBe(0);

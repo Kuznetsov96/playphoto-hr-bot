@@ -6,6 +6,7 @@ import { telegramBlocklist } from "../services/telegram-blocklist.js";
 import { within } from "../utils/within.js";
 import { noticeHrUsername } from "./connection.js";
 import { lockDialog, nextDialog, type HrMessageFact } from "./dialog.js";
+import { logOutcome } from "./intake-log.js";
 import { currentMarkers } from "./marker-cache.js";
 import { matchMarkers } from "./markers.js";
 import { describeError, enqueueTouch } from "./outbox.js";
@@ -53,7 +54,8 @@ export async function takeHrMessage(message: Message): Promise<void> {
     if (outgoing) noticeHrUsername(from, at);
     else if (from.is_bot || from.id !== chat.id) return;
     // Свои и те, кого бот не обслуживает, кандидатами не считаются — как и в `/start p_…`.
-    if (ADMIN_IDS.includes(chat.id) || (await isBlocklisted(chat.id))) return;
+    if (ADMIN_IDS.includes(chat.id)) return logOutcome("ignored_admin", at, {}, chat.id);
+    if (await isBlocklisted(chat.id)) return logOutcome("ignored_blocklist", at, {}, chat.id);
 
     const fact: Fact = {
         direction: outgoing ? "OUT" : "IN",
@@ -89,7 +91,10 @@ async function readSource(message: Message, at: Date): Promise<Source> {
     }
     const markers = await currentMarkers();
     const text = message.text ?? message.caption;
-    return markers && text ? matchMarkers(text, markers) : UNKNOWN;
+    if (!text) return UNKNOWN;
+    if (markers) return matchMarkers(text, markers);
+    logger.warn({ event: "hr_intake.markers_missing", at: at.toISOString() }, "Ad markers not loaded yet, HR message counted without a source");
+    return UNKNOWN;
 }
 
 async function saveOrRetry(fact: Fact, attempt: number): Promise<void> {
@@ -107,36 +112,49 @@ async function saveOrRetry(fact: Fact, attempt: number): Promise<void> {
 
 async function trySave(fact: Fact): Promise<string | null> {
     try {
-        await save(fact);
+        const report = await save(fact);
         unsaved.delete(fact);
+        report();
         return null;
     } catch (error) {
         return describeError(error);
     }
 }
 
-/** Повтор и любой порядок безопасны: всё решают время сообщения и ключ касания. */
-async function save({ telegramId, messageId, username, name, source, ...message }: Fact): Promise<void> {
+/**
+ * Повтор и любой порядок безопасны: всё решают время сообщения и ключ касания. Возвращает запись в
+ * журнал: до конца транзакции писать рано.
+ */
+async function save({ telegramId, messageId, username, name, source, ...message }: Fact): Promise<() => void> {
     const keyPrefix = `hr:${telegramId}:`;
     const key = `${keyPrefix}${messageId}`;
-    await prisma.$transaction(async (tx) => {
+    const { at } = message;
+    return prisma.$transaction(async (tx) => {
         // Повтор из фона может совпасть со следующим сообщением того же человека.
         await lockDialog(tx, telegramId);
         const row = await tx.hrDialog.findUnique({ where: { telegramId } });
-        const { state, check, hrWasFirst } = nextDialog(row, message);
+        const { state, check, skip, hrWasFirst } = nextDialog(row, message);
+        let report = () => {
+            if (skip === "hr_first") logOutcome(skip, at, {}, telegramId);
+            else if (skip !== null) logOutcome("not_checked", at, { reason: skip }, telegramId);
+        };
         if (check) {
             // Telegram после перезапуска присылает последние сообщения снова: проверку на них не тратим.
-            if (await tx.adTouchOutbox.findUnique({ where: { key }, select: { id: true } })) return;
+            if (await tx.adTouchOutbox.findUnique({ where: { key }, select: { id: true } })) return () => logOutcome("repeat", at);
             await enqueueTouch(
-                { key, telegramId: String(telegramId), username, name, channel: "HR", at: message.at.toISOString(), ...source },
+                { key, telegramId: String(telegramId), username, name, channel: "HR", at: at.toISOString(), ...source },
                 tx,
             );
+            const { id: outboxId } = await tx.adTouchOutbox.findUniqueOrThrow({ where: { key }, select: { id: true } });
+            report = () => logOutcome("queued", at, { outboxId, platform: source.platformCode !== null });
             state.incomingCount += 1;
-            if (source.platformCode !== null) state.resolvedAt = message.at;
+            if (source.platformCode !== null) state.resolvedAt = at;
         }
         if (hrWasFirst) {
-            await tx.adTouchOutbox.deleteMany({ where: { key: { startsWith: keyPrefix }, sentAt: null, stoppedAt: null } });
+            const { count: removed } = await tx.adTouchOutbox.deleteMany({ where: { key: { startsWith: keyPrefix }, sentAt: null, stoppedAt: null } });
+            report = () => logOutcome("hr_first", at, { removed });
         }
         await tx.hrDialog.upsert({ where: { telegramId }, create: { telegramId, ...state }, update: state });
+        return report;
     });
 }

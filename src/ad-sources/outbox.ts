@@ -4,6 +4,7 @@ import logger from "../core/logger.js";
 import prisma from "../db/core.js";
 import { AwsBusinessApiError, type AwsBusinessClient } from "../services/aws-business-client.js";
 import { startPolling } from "../utils/polling.js";
+import { within } from "../utils/within.js";
 import { finishedDialogs } from "./dialog.js";
 import { adTouchSchema, InvalidAdCardError, MAX_VARIANT_CODES, type AdTouchPayload, type AdTouchResult } from "./contract.js";
 
@@ -33,8 +34,9 @@ type TouchClient = Pick<AwsBusinessClient, "pushAdTouch">;
  * Вызывается с ответом вебаппа до закрытия строки. Упал или не уложился в 10 с — касание
  * придёт снова (через 5 с, 30 с, 2 мин, далее каждые 10 мин), а очередь идёт дальше. Зависший
  * вызов не отменяется и может закончиться уже после повтора: обработчик обязан это переносить.
+ * Отвечает, отправил или обновил ли карточку HR.
  */
-export type AdTouchDelivered = (touch: AdTouchPayload, result: AdTouchResult) => Promise<void>;
+export type AdTouchDelivered = (touch: AdTouchPayload, result: AdTouchResult) => Promise<boolean>;
 
 /** Повтор с тем же ключом ничего не меняет. Ошибка базы доходит до вызывающего. `db` — его транзакция. */
 export async function enqueueTouch(
@@ -43,7 +45,7 @@ export async function enqueueTouch(
 ): Promise<void> {
     const total = touch.variantCodes?.length ?? 0;
     if (total > MAX_VARIANT_CODES) {
-        logger.warn({ key: touch.key, total, kept: MAX_VARIANT_CODES }, "Ad touch variant codes trimmed");
+        logger.warn({ event: "ad_touch.variants_trimmed", total, kept: MAX_VARIANT_CODES }, "Ad touch variant codes trimmed");
     }
     // Словарь идёт от старых вариантов к новым: лишними считаем самые старые.
     const payload = adTouchSchema.parse({ ...touch, variantCodes: touch.variantCodes?.slice(-MAX_VARIANT_CODES) });
@@ -130,8 +132,13 @@ async function deliver(
         else await retryLater(row, lease, describeError(error));
         return kind !== "UNAVAILABLE";
     }
+    let card = false;
     try {
-        if (onDelivered) await withTimeout(onDelivered(parsed.data, result), HANDLER_TIMEOUT_MS);
+        if (onDelivered) {
+            const answer = await within(onDelivered(parsed.data, result).then((shown) => ({ shown })), HANDLER_TIMEOUT_MS);
+            if (!answer) throw new DOMException("Timed out", "TimeoutError");
+            card = answer.shown;
+        }
     } catch (error) {
         if (error instanceof InvalidAdCardError) await cardUnreadable(row, lease, error);
         else await retryLater(row, lease, `onDelivered: ${describeError(error)}`);
@@ -142,6 +149,11 @@ async function deliver(
         where: { id: row.id },
         data: { sentAt: new Date(), stoppedAt: null, lastError: null, payload: {} },
     });
+    const { enquiry, created, skipped } = result;
+    logger.info({
+        event: "ad_touch.delivered", outboxId: row.id, channel: parsed.data.channel, created, skipped,
+        publicId: enquiry?.publicId ?? null, enquiryChannel: enquiry?.channel ?? null, card,
+    }, "Ad touch delivered");
     return true;
 }
 
@@ -160,18 +172,6 @@ function failureKind(error: unknown): "REJECTED" | "UNAVAILABLE" | "ROW" {
     }
     // Ответ 200 пришёл, но не читается: вебапп работает, остальные строки не ждут.
     return error instanceof InvalidAdCardError || error instanceof z.ZodError || error instanceof SyntaxError ? "ROW" : "UNAVAILABLE";
-}
-
-async function withTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
-    let timer: NodeJS.Timeout | undefined;
-    const expired = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new DOMException("Timed out", "TimeoutError")), timeoutMs);
-    });
-    try {
-        await Promise.race([work, expired]);
-    } finally {
-        clearTimeout(timer);
-    }
 }
 
 /** Строка всё ещё наша: иначе её уже ведёт или закрыл другой процесс. */

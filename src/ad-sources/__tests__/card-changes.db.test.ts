@@ -4,7 +4,7 @@ import { createScratchDb, isTestDb } from "./helpers/scratch-db.js";
 import { fakeTelegram, FORBIDDEN, labels } from "./helpers/fake-telegram.js";
 import { fakeWebapp, makeCard, refusal } from "./helpers/fake-webapp.js";
 import { HR_ID } from "./helpers/hr-chat.js";
-import { clockAhead, shortDeadlines, telegramServer, tooMany } from "./helpers/telegram-server.js";
+import { clockAhead, deadlinesByServer, telegramServer, tooMany } from "./helpers/telegram-server.js";
 
 /** Решение и источник, изменённые в вебаппе, доходят до карточки HR. База настоящая. */
 const log = vi.hoisted(() => {
@@ -407,32 +407,108 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
         expect(events("card_caught_up").length + events("card_gone").length).toBe(1);
     });
 
-    it("Telegram лежит 15 проходов: ничего не отложено, после — все карточки доведены", async () => {
+    it("Telegram лежит 15 проходов: карточки отложены, лента не стоит; после — все доведены", async () => {
         for (const n of [1, 2, 3]) await show(n);
         await sync();
         feed.push(erased(1), erased(2), erased(3));
         telegram.state.before = async ({ method }) => { telegram.fail(method, INTERNAL); };
         for (let i = 0; i < 15; i++) await sync();
-        expect([await cursor(), await stored()]).toEqual(["c0", []]);
+        expect(await cursor()).toBe("c3");
+        expect((await stored()).map(({ publicId }: any) => publicId)).toEqual([id(1), id(2), id(3)]);
         telegram.state.before = works;
-        await sync();
+        await pass(6);
         expect([1, 2, 3].every((n) => shown(n).text.includes("Name erased"))).toBe(true);
-        expect([await cursor(), await stored()]).toEqual(["c3", []]);
+        expect(await stored()).toEqual([]);
     });
 
-    it("одна сбойная карточка в ленте: ждёт, пока правка другой не покажет, что Telegram работает", async () => {
+    it("одна сбойная карточка в ленте, других правок нет: после десяти проходов отложена", async () => {
         await show(1);
-        await show(2);
         await sync();
         feed.push(erased(1));
         breakCard(1);
-        for (let i = 0; i < 12; i++) await sync();
+        for (let i = 0; i < 9; i++) await sync();
         expect(await cursor()).toBe("c0");
-        feed.push(erased(2));
         await sync();
-        await sync();
-        expect(await cursor()).toBe("c2");
+        expect(await cursor()).toBe("c1");
         expect(await stored()).toHaveLength(1);
+    });
+
+    /** Telegram молчит на эти карточки: исход правки неизвестен. */
+    const silentFor = (...cards: number[]) => {
+        const edit = telegram.api.editMessageText.bind(telegram.api);
+        const tried: number[] = [];
+        vi.spyOn(telegram.api, "editMessageText").mockImplementation(async (...args) => {
+            const n = [...messageOf].find(([, messageId]) => messageId === args[1])![0];
+            tried.push(n);
+            if (cards.includes(n)) throw new DOMException("x", "TimeoutError");
+            return edit(...args);
+        });
+        return tried;
+    };
+
+    it("Telegram молчит трижды подряд: страница прервана; эти карточки откладываются, и очередь доходит до следующих", async () => {
+        for (const n of [1, 2, 3, 4, 5]) await show(n);
+        await sync();
+        feed.push(...[1, 2, 3, 4, 5].map((n) => erased(n)));
+        const tried = silentFor(1, 2, 3);
+        await sync();
+        expect(tried).toEqual([1, 2, 3]);
+        for (let i = 0; i < 9; i++) await sync();
+        expect(tried).toHaveLength(30);
+        expect(await stored()).toHaveLength(3);
+        await sync();
+        expect(tried.slice(30)).toEqual([4, 5]);
+        expect(await cursor()).toBe("c5");
+        expect(await stored()).toHaveLength(3);
+    });
+
+    it("молчание не подряд страницу не прерывает", async () => {
+        for (const n of [1, 2, 3, 4, 5]) await show(n);
+        await sync();
+        feed.push(...[1, 2, 3, 4, 5].map((n) => erased(n)));
+        const tried = silentFor(1, 2, 4, 5);
+        await sync();
+        expect(tried).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    it("отложенные молчат: пробуем три, остальные ждут, лента идёт", async () => {
+        for (const n of [1, 2, 3, 4, 5, 6]) await show(n);
+        const postponed = [1, 2, 3, 4, 5].map((n) => ({ publicId: id(n), tries: 0, at: 0 }));
+        await prisma.systemState.create({ data: { key: "ad_card_changes", value: JSON.stringify({ cursor: "c0", postponed }) } });
+        feed.push(erased(6));
+        const tried = silentFor(1, 2, 3, 4, 5);
+        await sync();
+        expect(tried).toEqual([1, 2, 3, 6]);
+        expect((await stored()).map(({ tries }: any) => tries)).toEqual([1, 1, 1, 0, 0]);
+        expect(await cursor()).toBe("c1");
+    });
+
+    it("вебапп не читает одну отложенную карточку: одна строка в журнале, через сутки она вне списка с ошибкой", async () => {
+        await postpone();
+        telegram.state.before = works;
+        current = () => { throw refusal(400); };
+        log.mockReset();
+        for (let hour = 1; hour <= 20; hour++) for (const minute of [0, 10, 20, 40]) await pass(hour * 60 + minute);
+        expect(await stored()).toHaveLength(1);
+        for (let hour = 21; hour <= 30; hour++) await pass(hour * 60);
+        expect(await stored()).toEqual([]);
+        expect(logged()).toEqual([
+            { event: "ad_card_changes.card_unreadable", publicId: id(1), reason: "HTTP 400" },
+            { event: "ad_card_changes.card_dropped", publicId: id(1), reason: "HTTP 400" },
+        ]);
+    });
+
+    it("лежит весь вебапп, хоть двое суток: отложенная карточка из списка не уходит", async () => {
+        await postpone();
+        telegram.state.before = works;
+        current = () => { throw refusal(503); };
+        failure = refusal(503);
+        for (let hour = 1; hour <= 48; hour++) await pass(hour * 60);
+        expect(await stored()).toHaveLength(1);
+        failure = null;
+        current = () => ({ enquiry: null, created: false, skipped: "NOT_CANDIDATE" });
+        await pass(49 * 60);
+        expect(shown(1).text).toContain("Name erased");
     });
 
     it("после слияния одна карточка дважды на странице: проход считается один раз", async () => {
@@ -506,7 +582,7 @@ describe.skipIf(!isTestDb)("карточка узнаёт об изменени�
         const run = changes.createCardSync(api, client);
         await run();
         feed.push(erased(1), erased(2));
-        shortDeadlines();
+        deadlinesByServer();
         for (let i = 0; i < 10; i++) { server.answer("late"); await run(); }
         expect(await cursor()).toBe("c2");
         expect(await stored()).toHaveLength(1);
