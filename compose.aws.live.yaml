@@ -13,7 +13,8 @@ services:
     env_file:
       - /opt/playphoto-bot/.env
     # Ключі AWS власної ролі playphoto-staging-seeker-runtime (лише Haiku на Bedrock), не ролі
-    # сервера: їх кладе таймер вебаппу (scripts/aws/container-credentials там), IMDS закритий.
+    # сервера: їх кладе таймер вебаппу (scripts/aws/container-credentials там); IMDS контейнерам
+    # закривається hop limit 1 після перевірки (README там, крок 5).
     environment:
       AWS_CONFIG_FILE: /run/aws/config
       AWS_SHARED_CREDENTIALS_FILE: /run/aws/no-shared-credentials
