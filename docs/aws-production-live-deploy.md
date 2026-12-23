@@ -70,6 +70,8 @@ What the logs show (no text, name, username or Telegram ID):
   a person from HR's chat. `outcome` is `queued`, `repeat`, `not_checked`, `hr_first`, `ignored_admin`,
   `ignored_blocklist` or `dropped`. All except `queued` and `repeat` are written once a day per person
   (`dropped`: once a day per connection), so later messages of the same chat add no lines.
+  For `hr_first` the line carries the time of the day's first message in that chat, which is HR's own:
+  search by HR's message, not by the person's.
 - `ad_touch.delivered`: the web app accepted the message with the same `outboxId`. `skipped` says why it
   is not an enquiry, `card` says whether HR's card was sent or updated.
 - `hr_intake.markers_missing`: the person is counted, but the source is unknown.
