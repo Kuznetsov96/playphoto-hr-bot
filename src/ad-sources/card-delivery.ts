@@ -9,7 +9,7 @@ import { tellHrUnreachable } from "./admin-alerts.js";
 import { renderAdCard, renderErasedCard } from "./card.js";
 import type { AdCard, AdTouchPayload, AdTouchResult } from "./contract.js";
 import { lockDialog } from "./dialog.js";
-import { deadline, editPrivate, isDefiniteFailure, isRefused, isUnreachable, sendPrivate, settled, type PrivateApi } from "./hr-chat.js";
+import { deadline, editPrivate, isDefiniteFailure, isRefused, isServerError, isUnreachable, sendPrivate, settled, type PrivateApi } from "./hr-chat.js";
 import { describeError, type AdTouchDelivered } from "./outbox.js";
 
 /**
@@ -173,16 +173,64 @@ export function showChange(api: PrivateApi, telegramId: bigint, publicIds: strin
         if ((redrawnAt.get(messageId) ?? 0) > seen) throw new StaleCardError();
         // Сначала id: упади запись после правки, карточка считалась бы готовой с прежним.
         if (dialog!.enquiryPublicId !== card.publicId) await writeDialog({ telegramId, cardMessageId: messageId }, telegramId, { enquiryPublicId: card.publicId });
-        try {
-            await editPrivate(api, hrChat(), messageId, text, keyboard, deadline(TELEGRAM_MS));
-        } catch (error) {
-            // Остальное, даже блокировку бота, стоит повторить: имя должно уйти, когда это станет возможно.
-            if (!isRefused(error) || isUnreachable(error)) throw error;
-            logger.error({ event: "ad_card.refused", publicId: card.publicId, reason: describeError(error) }, "Telegram refused the card");
-        }
-        remember(shownNow, messageId, shown);
+        await draw(api, messageId, card.publicId, { text, keyboard });
         return true;
     });
+}
+
+/** Правка одной карточки не удалась или исход неизвестен. О других карточках это ничего не говорит. */
+export class CardEditError extends Error {
+    override name = "CardEditError";
+}
+
+/**
+ * Правка из ленты. Отвергнутая Telegram считается сделанной: повтор её не исправит. Ошибку всего чата
+ * (429, блокировка бота, нет соединения) бросает как есть.
+ */
+async function draw(api: PrivateApi, messageId: number, publicId: string, shown: Look): Promise<void> {
+    // До правки: ответ может потеряться, и что на карточке, станет неизвестно.
+    shownNow.delete(messageId);
+    try {
+        await editPrivate(api, hrChat(), messageId, shown.text, shown.keyboard, deadline(TELEGRAM_MS));
+    } catch (error) {
+        if (isServerError(error) || !isDefiniteFailure(error)) throw new CardEditError("HR card not edited", { cause: error });
+        if (!isRefused(error) || isUnreachable(error)) throw error;
+        logger.error({ event: "ad_card.refused", publicId, reason: describeError(error) }, "Telegram refused the card");
+    }
+    remember(shownNow, messageId, look(shown));
+}
+
+/**
+ * Показывает нынешнее состояние карточек обращения, спросив его у вебаппа; после слияния людей их
+ * может быть несколько. `false` — карточки больше нет: у человека новый разговор.
+ */
+export async function catchUp(api: PrivateApi, client: CardClient, enquiryPublicId: string): Promise<boolean> {
+    const dialogs = await prisma.hrDialog.findMany({ where: { enquiryPublicId, cardMessageId: { not: null } }, select: { telegramId: true } });
+    let failed: CardEditError | null = null;
+    for (const { telegramId } of dialogs) {
+        try {
+            await cardTurn(telegramId, () => showCurrent(api, client, telegramId));
+        } catch (error) {
+            if (!(error instanceof CardEditError)) throw error;
+            failed = error;
+        }
+    }
+    if (failed) throw failed;
+    return dialogs.length > 0;
+}
+
+async function showCurrent(api: PrivateApi, client: CardClient, telegramId: bigint): Promise<void> {
+    const dialog = await prisma.hrDialog.findUnique({ where: { telegramId } });
+    // Пока ждали очередь, начался новый разговор: у него своя карточка.
+    if (!dialog || dialog.cardMessageId === null || dialog.enquiryPublicId === null) return;
+    const { cardMessageId, cardTouchKey, enquiryPublicId } = dialog;
+    const result = cardTouchKey === null ? null : await readCard(client, String(telegramId), cardTouchKey);
+    const shown = result && renderResult(result, dialog);
+    if (!shown) throw new Error("The web app has no state for this card");
+    if (shownNow.get(cardMessageId) !== look(shown)) await draw(api, cardMessageId, enquiryPublicId, shown);
+    // После правки: пока она не удалась, карточку ищут по прежнему id.
+    const publicId = result.enquiry?.publicId ?? enquiryPublicId;
+    if (publicId !== enquiryPublicId) await writeDialog({ telegramId, cardMessageId }, telegramId, { enquiryPublicId: publicId });
 }
 
 /**

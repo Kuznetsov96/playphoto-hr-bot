@@ -14,11 +14,10 @@ type Answer = { error_code: number; description: string } | "html502" | "late" |
 export const SHORT_DEADLINE_MS = 400;
 const LATE_MS = 900;
 
-/** Telegram как настоящий HTTP-сервер: ответы разбирает grammY, а не тест. */
-export async function telegramServer() {
+/** Telegram как настоящий HTTP-сервер: ответы разбирает grammY, а не тест. Память бота о карточках живёт дольше теста: номера сообщений в одном файле не повторять. */
+export async function telegramServer(messageId = 100) {
     const requests: { method: string; chatId: number; body: any }[] = [];
     let answers: Answer[] = [];
-    let messageId = 100;
     const respond = (response: ServerResponse, method: string) => {
         const answer = answers.shift();
         const accept = () => response.end(JSON.stringify({ ok: true, result: method === "sendMessage" ? { message_id: ++messageId } : true }));
