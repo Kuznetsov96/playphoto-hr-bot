@@ -9,6 +9,9 @@ services:
     stop_grace_period: 90s
     env_file:
       - /opt/playphoto-bot/.env
+    # Боту AWS не потрібен: роль сервера через IMDS йому закрита (вебапп, container-credentials).
+    environment:
+      AWS_EC2_METADATA_DISABLED: "true"
     volumes:
       - /opt/playphoto-bot/google-service-account.json:/app/google-service-account.json:ro
       - /opt/playphoto-bot/rds-ca.pem:/etc/playphoto/rds-ca.pem:ro

@@ -359,6 +359,13 @@ if [[ "$BOT_RUNTIME_MODE" == "live" ]]; then
   expected_command="start:live"
 fi
 
+# Seeker ходить у Bedrock ключами своєї ролі з /var/lib/playphoto-aws/seeker, які кладе таймер
+# вебаппу. Без них не працює лише Talent Radar, тому це попередження, а не відмова.
+SEEKER_CREDENTIALS_FILE="${SEEKER_CREDENTIALS_FILE:-/var/lib/playphoto-aws/seeker/credentials.json}"
+if [[ "$BOT_RUNTIME_MODE" == "live" && ! -s "$SEEKER_CREDENTIALS_FILE" ]]; then
+  echo "WARNING: $SEEKER_CREDENTIALS_FILE is missing: seeker has no AWS credentials until the webapp release installs playphoto-container-credentials." >&2
+fi
+
 "${selected[@]}" config --quiet
 "${selected[@]}" pull
 

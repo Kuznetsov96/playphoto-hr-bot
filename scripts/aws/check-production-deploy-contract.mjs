@@ -8,7 +8,8 @@ const files = {
     start: "deploy/aws/hooks/start.sh",
     validate: "deploy/aws/hooks/validate.sh",
     deploy: "scripts/aws/deploy-production-bot.sh",
-    mode: "scripts/aws/set-production-mode.sh"
+    mode: "scripts/aws/set-production-mode.sh",
+    live: "compose.aws.live.yaml"
 };
 
 const content = Object.fromEntries(Object.entries(files).map(([name, path]) => [name, readFileSync(path, "utf8")]));
@@ -60,7 +61,9 @@ const requirements = [
     ["validate invokes rollback on failure", content.validate, "deploy-production-bot.sh rollback"],
     ["workflow ships the RDS root certificate", content.workflow, "rds-ca-eu-north-1-rsa2048-g1.pem"],
     ["deploy verifies the RDS certificate", content.deploy, "sslaccept=strict"],
-    ["deploy migrates before replacing the bot", content.deploy, "npx prisma migrate deploy"]
+    ["deploy migrates before replacing the bot", content.deploy, "npx prisma migrate deploy"],
+    ["seeker uses its own AWS role credentials", content.live, "/var/lib/playphoto-aws/seeker:/run/aws:ro"],
+    ["seeker never falls back to the host role", content.live, 'AWS_EC2_METADATA_DISABLED: "true"']
 ];
 
 for (const [description, value, expected] of requirements) {
