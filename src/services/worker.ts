@@ -11,7 +11,8 @@ import { TEAM_CHATS, HR_NAME, ADMIN_IDS, AWS_SCHEDULE_NOTIFICATIONS_ENABLED, AWS
 import { scheduleNotificationDispatcher } from "./schedule-notification-dispatcher.js";
 import { recruitingCommandDispatcher } from "./recruiting-command-dispatcher.js";
 import { createShootAlertDispatcher } from "./shoot-alert-dispatcher.js";
-import { createShootTaskDispatcher, startPolling } from "./shoot-task-dispatcher.js";
+import { createShootTaskDispatcher } from "./shoot-task-dispatcher.js";
+import { startPolling } from "../utils/polling.js";
 import { createReplacementNotificationDispatcher } from "./replacement-notification-dispatcher.js";
 import { runAccessRevocations } from "./access-revocation-dispatcher.js";
 import { taskService } from "./task-service.js";

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 /** Черга в памʼяті: логіка повторів. Унікальність і гонку двох процесів на справжній базі перевіряє outbox.db.test.ts. */
 type Row = {
@@ -79,10 +80,17 @@ describe("enqueueTouch", () => {
         expect(JSON.stringify(rows)).not.toContain("СЕКРЕТ-123");
     });
 
-    it("варіантів не більше, ніж приймає вебапп: лишаються найновіші", async () => {
-        await enqueueTouch({ ...touch, variantCodes: Array.from({ length: 30 }, (_, i) => `v${i}`) });
-        expect(rows[0].payload.variantCodes).toHaveLength(26);
-        expect(rows[0].payload.variantCodes.at(-1)).toBe("v29");
+    it("варіантів не більше, ніж приймає вебапп: лишаються найновіші, обрізання видно в журналі", async () => {
+        const codes = (count: number) => Array.from({ length: count }, (_, i) => `v${i}`);
+        await enqueueTouch({ ...touch, variantCodes: codes(200) });
+        expect(rows[0].payload.variantCodes).toHaveLength(200);
+        expect(log).not.toHaveBeenCalled();
+
+        await enqueueTouch({ ...touch, key: "bot:111:72", variantCodes: codes(210) });
+        expect(rows[1].payload.variantCodes).toHaveLength(200);
+        expect(rows[1].payload.variantCodes.at(-1)).toBe("v209");
+        expect(log).toHaveBeenCalledWith({ key: "bot:111:72", total: 210, kept: 200 }, expect.any(String));
+        expect(JSON.stringify(log.mock.calls)).not.toContain("Маячок");
     });
 
     it("помилка бази доходить до того, хто кликав", async () => {
@@ -120,6 +128,9 @@ describe("deliverDueTouches", () => {
 
     it.each([
         ["404 — вебапп ще без цього маршруту", new AwsBusinessApiError(404, "NOT_FOUND", "x")],
+        ["401 — ключ сервісу розійшовся", new AwsBusinessApiError(401, "BOT_SERVICE_AUTH_REQUIRED", "x")],
+        ["403", new AwsBusinessApiError(403, undefined, "x")],
+        ["405", new AwsBusinessApiError(405, undefined, "x")],
         ["408", new AwsBusinessApiError(408, undefined, "x")],
         ["429", new AwsBusinessApiError(429, undefined, "x")],
         ["500", new AwsBusinessApiError(500, undefined, "x")],
@@ -131,7 +142,7 @@ describe("deliverDueTouches", () => {
         expect(secondsToNext()).toBe(5);
     });
 
-    it.each([400, 401, 403, 409, 422])("%i — рядок зупинено з кодом помилки", async (status) => {
+    it.each([400, 409, 413, 422])("%i — рядок зупинено з кодом помилки", async (status) => {
         const pushAdTouch = vi.fn().mockRejectedValue(new AwsBusinessApiError(status, "AD_TOUCH_TIME_INVALID", "x"));
         await enqueueTouch(touch);
         await deliverDueTouches({ pushAdTouch });
@@ -149,6 +160,59 @@ describe("deliverDueTouches", () => {
         await enqueueTouch({ ...touch, key: "bot:112:5" });
         await deliverDueTouches({ pushAdTouch });
         expect(rows.map((r) => Boolean(r.sentAt))).toEqual([false, true]);
+    });
+
+    it.each<[string, unknown]>([
+        ["мережа", new TypeError("fetch failed")],
+        ["тайм-аут", new DOMException("x", "TimeoutError")],
+        ...[401, 403, 404, 408, 429, 500, 503].map((status): [string, unknown] => [String(status), new AwsBusinessApiError(status, undefined, "x")]),
+    ])("%s — вебапп недоступний, прохід закінчено", async (_name, error) => {
+        const pushAdTouch = vi.fn().mockRejectedValue(error);
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        await deliverDueTouches({ pushAdTouch });
+        expect(pushAdTouch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ["не та форма", z.object({ enquiry: z.string() }).safeParse({}).error],
+        ["не JSON", new SyntaxError("Unexpected token")],
+    ])("відповідь 200, яку не прочитати (%s): рядок чекає, черга йде далі", async (_name, error) => {
+        const pushAdTouch = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(answer);
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        await deliverDueTouches({ pushAdTouch });
+        expect(rows[0]).toMatchObject({ sentAt: null, stoppedAt: null });
+        expect(rows[1].sentAt).not.toBeNull();
+    });
+
+    it("рядок, на якому вебапп щоразу падає, не заважає здоровому", async () => {
+        const pushAdTouch = vi.fn(async (sent: { key: string }) => {
+            if (sent.key === touch.key) throw new AwsBusinessApiError(500, undefined, "x");
+            return answer;
+        });
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        await deliverDueTouches({ pushAdTouch });
+        vi.setSystemTime(+NOW + 5_000);
+        await deliverDueTouches({ pushAdTouch });
+        expect(rows[1].sentAt).not.toBeNull();
+        expect(rows[0].sentAt).toBeNull();
+    });
+
+    it.each([500, 400])("чужу оренду запізніла відповідь %i не чіпає", async (status) => {
+        let fail!: (error: unknown) => void;
+        await enqueueTouch(touch);
+        const slow = deliverDueTouches({ pushAdTouch: () => new Promise((_, reject) => { fail = reject; }) });
+        await vi.advanceTimersByTimeAsync(0);
+        vi.setSystemTime(+NOW + 60_000);
+        void deliverDueTouches({ pushAdTouch: () => new Promise(() => {}) });
+        await vi.advanceTimersByTimeAsync(0);
+        const lease = +rows[0].nextAttemptAt;
+        fail(new AwsBusinessApiError(status, undefined, "x"));
+        await slow;
+        expect(+rows[0].nextAttemptAt).toBe(lease);
+        expect(rows[0]).toMatchObject({ stoppedAt: null, lastError: null });
     });
 
     it("процес упав під час відправки — рядок іде знову після оренди, тим самим ключем", async () => {
@@ -192,6 +256,21 @@ describe("deliverDueTouches", () => {
         expect(rows[0].sentAt).not.toBeNull();
     });
 
+    it.each([
+        ["упав", () => Promise.reject(new Error("x")), "onDelivered: Error"],
+        ["завис", () => new Promise<void>(() => {}), "onDelivered: TimeoutError"],
+    ])("onDelivered %s — рядок повториться, черга йде далі, оренда не минає", async (_name, broken, lastError) => {
+        const pushAdTouch = vi.fn().mockResolvedValue(answer);
+        const onDelivered = vi.fn().mockImplementationOnce(broken).mockResolvedValue(undefined);
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        const pass = deliverDueTouches({ pushAdTouch }, onDelivered);
+        await vi.advanceTimersByTimeAsync(10_000);
+        await pass;
+        expect(rows[0]).toMatchObject({ sentAt: null, stoppedAt: null, lastError });
+        expect(rows[1].sentAt).not.toBeNull();
+    });
+
     it("ні в журналі, ні в рядку немає тексту помилки, імені й ніка", async () => {
         await enqueueTouch(touch);
         await deliverDueTouches({ pushAdTouch: vi.fn().mockRejectedValue(new Error("Оля Маячок СЕКРЕТ-123")) });
@@ -207,7 +286,7 @@ describe("startAdTouchDispatcher", () => {
         deleteMany.mockRejectedValueOnce(new Error("db down"));
         await enqueueTouch(touch);
         await enqueueTouch({ ...touch, key: "bot:112:5" });
-        const timer = startAdTouchDispatcher({ pushAdTouch });
+        const { timer } = startAdTouchDispatcher({ pushAdTouch });
         await vi.advanceTimersByTimeAsync(4_999);
         expect(pushAdTouch).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(15_000);
@@ -215,8 +294,31 @@ describe("startAdTouchDispatcher", () => {
         clearInterval(timer);
     });
 
+    it("зупинка чекає поточну відправку й нової не починає", async () => {
+        let finish!: (result: typeof answer) => void;
+        const pushAdTouch = vi.fn(() => new Promise<typeof answer>((resolve) => { finish = resolve; }));
+        await enqueueTouch(touch);
+        await enqueueTouch({ ...touch, key: "bot:112:5" });
+        const dispatcher = startAdTouchDispatcher({ pushAdTouch });
+        await vi.advanceTimersByTimeAsync(5_000);
+        const stopped = dispatcher.stop(10_000);
+        finish(answer);
+        await expect(stopped).resolves.toBe(true);
+        expect(rows[0].sentAt).not.toBeNull();
+        expect(pushAdTouch).toHaveBeenCalledTimes(1);
+    });
+
+    it("зупинка не чекає довше за межу", async () => {
+        await enqueueTouch(touch);
+        const dispatcher = startAdTouchDispatcher({ pushAdTouch: () => new Promise(() => {}) });
+        await vi.advanceTimersByTimeAsync(5_000);
+        const stopped = dispatcher.stop(3_000);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await expect(stopped).resolves.toBe(false);
+    });
+
     it("щогодини прибирає старі рядки: доставлені за 30 днів, зупинені за 180", async () => {
-        const timer = startAdTouchDispatcher({ pushAdTouch: vi.fn() });
+        const { timer } = startAdTouchDispatcher({ pushAdTouch: vi.fn() });
         await vi.advanceTimersByTimeAsync(10_000);
         expect(deleteMany).toHaveBeenCalledTimes(1);
         const { OR } = deleteMany.mock.calls[0]![0].where;

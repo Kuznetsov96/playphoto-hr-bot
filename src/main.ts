@@ -55,7 +55,7 @@ let staffActivationSweepTimer: NodeJS.Timeout | undefined;
 let supportThreadJobsTimer: NodeJS.Timeout | undefined;
 let scheduleMirrorTimer: NodeJS.Timeout | undefined;
 let unresolvedCityTimer: NodeJS.Timeout | undefined;
-let adTouchTimer: NodeJS.Timeout | undefined;
+let adTouchDispatcher: ReturnType<typeof startAdTouchDispatcher> | undefined;
 
 async function bootstrap() {
     configureContainer();
@@ -179,7 +179,7 @@ async function bootstrap() {
         staffActivationSweepTimer = startStaffActivationSweep(bot.api);
         supportThreadJobsTimer = startSupportThreadJobs(bot.api);
         // Без адреса вебаппа отправлять некуда: строки ждут в очереди.
-        if (BUSINESS_DATA_SOURCE === "aws") adTouchTimer = startAdTouchDispatcher(awsBusinessClient);
+        if (BUSINESS_DATA_SOURCE === "aws") adTouchDispatcher = startAdTouchDispatcher(awsBusinessClient);
         startBirthdayLoop(bot);
         shiftReminderTimer = startShiftReminderLoop(bot);
         // Nothing else notices when the schedule sync dies: the loop swallows its
@@ -281,6 +281,7 @@ async function bootstrap() {
 }
 
 const SHOOT_TASK_STOP_TIMEOUT_MS = 10_000;
+const AD_TOUCH_STOP_TIMEOUT_MS = 10_000;
 
 async function shutdown(signal: string) {
     if (shuttingDown) return;
@@ -301,11 +302,15 @@ async function shutdown(signal: string) {
         if (supportThreadJobsTimer) clearInterval(supportThreadJobsTimer);
         if (scheduleMirrorTimer) clearInterval(scheduleMirrorTimer);
         if (unresolvedCityTimer) clearInterval(unresolvedCityTimer);
-        if (adTouchTimer) clearInterval(adTouchTimer);
         if (shiftReminderTimer) clearInterval(shiftReminderTimer);
+        // Чекаємо разом зі зйомками, щоб зупинка не довшала. Не встигли — рядок піде знову після оренди.
+        const adTouchesStopped = adTouchDispatcher?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
         if (shootTaskPoller && !(await shootTaskPoller.stop(SHOOT_TASK_STOP_TIMEOUT_MS))) {
             logger.warn("Shoot task poll still in flight after shutdown timeout");
+        }
+        if ((await adTouchesStopped) === false) {
+            logger.warn("Ad touch delivery still in flight after shutdown timeout");
         }
         if (runner?.isRunning()) {
             await runner.stop();

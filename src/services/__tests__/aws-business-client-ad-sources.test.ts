@@ -50,6 +50,12 @@ describe("AwsBusinessClient: ad sources", () => {
         expect(JSON.parse(init!.body as string)).toEqual({ telegramId: "7", enabled: false });
     });
 
+    it("accepts a skip reason it does not know yet", async () => {
+        const answer = { enquiry: null, created: false, skipped: "SOMETHING_NEW" };
+        reply(answer);
+        await expect(client.pushAdTouch(touch)).resolves.toEqual(answer);
+    });
+
     it("keeps the problem code of a refusal", async () => {
         reply({ code: "AD_ENQUIRY_SOURCE_KNOWN" }, 409);
         const error = await client.setAdPlatform(ID, "borsch").catch((e: unknown) => e);

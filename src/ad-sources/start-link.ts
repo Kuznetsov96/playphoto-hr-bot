@@ -1,22 +1,27 @@
 import type { MyContext } from "../types/context.js";
+import { ADMIN_IDS } from "../config.js";
 import { logBusinessEvent } from "../core/log-events.js";
+import type { AdTouchPayload } from "./contract.js";
 import { describeError, enqueueTouch } from "./outbox.js";
 
 /** Код размещения из ссылки `?start=p_<код>`; выдаёт его вебапп — 8 знаков. */
 const PLACEMENT_PAYLOAD = /^p_([a-z0-9]{8})$/u;
 /** Дольше меню кандидата очередь не ждёт; запись при этом продолжается. */
 const ENQUEUE_WAIT_MS = 2_000;
+const ENQUEUE_RETRY_MS = 5_000;
 
 /** Записывает вход по ссылке размещения. Никогда не бросает: `/start` важнее учёта. */
 export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promise<void> {
     const placementCode = typeof payload === "string" ? PLACEMENT_PAYLOAD.exec(payload)?.[1] : undefined;
     const { from, message } = ctx;
     if (!placementCode || !from || !message) return;
+    // Администратор проверяет свою ссылку: в отчёте он выглядел бы кандидатом.
+    if (ADMIN_IDS.includes(from.id)) return;
 
-    const log = (result: "success" | "failed", reasonCode?: string) =>
+    const log = (result: "success" | "retrying" | "failed", reasonCode?: string) =>
         logBusinessEvent({
             event: "candidate.ad_link.tracked",
-            level: result === "success" ? "info" : "error",
+            level: ({ success: "info", retrying: "warn", failed: "error" } as const)[result],
             telegramId: from.id,
             actorType: "candidate",
             actorRole: "candidate",
@@ -28,7 +33,7 @@ export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promi
             safeContext: { placementCode },
         });
 
-    const saved = enqueueTouch({
+    const touch: AdTouchPayload = {
         // Повтор того же апдейта несёт тот же номер сообщения.
         key: `bot:${from.id}:${message.message_id}`,
         telegramId: String(from.id),
@@ -37,9 +42,19 @@ export async function recordAdLinkStart(ctx: MyContext, payload: unknown): Promi
         channel: "BOT",
         at: new Date(message.date * 1000).toISOString(),
         placementCode,
-    }).then(
+    };
+    const saved = enqueueTouch(touch).then(
         () => log("success"),
-        (error: unknown) => log("failed", describeError(error)),
+        (error: unknown) => {
+            log("retrying", describeError(error));
+            // Один повтор в фоне: меню его не ждёт.
+            setTimeout(() => {
+                enqueueTouch(touch).then(
+                    () => log("success"),
+                    (again: unknown) => log("failed", describeError(again)),
+                );
+            }, ENQUEUE_RETRY_MS);
+        },
     );
 
     let timer: NodeJS.Timeout | undefined;

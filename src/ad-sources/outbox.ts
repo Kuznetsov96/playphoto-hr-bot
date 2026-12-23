@@ -1,8 +1,10 @@
 import type { AdTouchOutbox } from "@prisma/client";
+import { z } from "zod";
 import logger from "../core/logger.js";
 import prisma from "../db/core.js";
 import { AwsBusinessApiError, type AwsBusinessClient } from "../services/aws-business-client.js";
-import { adTouchSchema, type AdTouchPayload, type AdTouchResult } from "./contract.js";
+import { startPolling } from "../utils/polling.js";
+import { adTouchSchema, MAX_VARIANT_CODES, type AdTouchPayload, type AdTouchResult } from "./contract.js";
 
 /**
  * Очередь касаний Ad sources. Строка закрывается только после ответа вебаппа, поэтому перезапуск
@@ -14,7 +16,8 @@ const BATCH = 20;
 const RETRY_MS = [5_000, 30_000, 120_000];
 const RETRY_LATER_MS = 600_000;
 const REQUEST_TIMEOUT_MS = 10_000;
-/** Заметно дольше запроса: пока один процесс ждёт ответа, другой строку не берёт. */
+const HANDLER_TIMEOUT_MS = 10_000;
+/** Заметно дольше запроса и обработчика вместе: пока они идут, другой процесс строку не берёт. */
 const LEASE_MS = 60_000;
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -24,45 +27,60 @@ const KEEP_STOPPED_MS = 180 * 24 * HOUR_MS;
 
 type TouchClient = Pick<AwsBusinessClient, "pushAdTouch">;
 /**
- * Вызывается с ответом вебаппа до закрытия строки: упал — строка придёт снова. Поэтому
- * обработчик должен переносить повтор того же касания.
+ * Вызывается с ответом вебаппа до закрытия строки. Упал или не уложился в 10 с — касание
+ * придёт снова (через 5 с, 30 с, 2 мин, далее каждые 10 мин), а очередь идёт дальше. Зависший
+ * вызов не отменяется и может закончиться уже после повтора: обработчик обязан это переносить.
  */
 export type AdTouchDelivered = (touch: AdTouchPayload, result: AdTouchResult) => Promise<void>;
 
 /** Повтор с тем же ключом ничего не меняет. Ошибка базы доходит до вызывающего. */
 export async function enqueueTouch(touch: AdTouchPayload): Promise<void> {
-    const payload = adTouchSchema.parse(touch);
+    const total = touch.variantCodes?.length ?? 0;
+    if (total > MAX_VARIANT_CODES) {
+        logger.warn({ key: touch.key, total, kept: MAX_VARIANT_CODES }, "Ad touch variant codes trimmed");
+    }
+    // Словарь идёт от старых вариантов к новым: лишними считаем самые старые.
+    const payload = adTouchSchema.parse({ ...touch, variantCodes: touch.variantCodes?.slice(-MAX_VARIANT_CODES) });
     await prisma.adTouchOutbox.createMany({ data: { key: payload.key, payload }, skipDuplicates: true });
 }
 
-/** Один проход. На первой временной неудаче останавливается: вебапп, скорее всего, лежит. */
-export async function deliverDueTouches(client: TouchClient, onDelivered?: AdTouchDelivered): Promise<void> {
-    for (let i = 0; i < BATCH; i++) {
+/** Один проход. Вебапп недоступен — проход закончен; отказ по одной строке остальных не держит. */
+export async function deliverDueTouches(
+    client: TouchClient,
+    onDelivered?: AdTouchDelivered,
+    signal?: AbortSignal,
+): Promise<void> {
+    for (let i = 0; i < BATCH && !signal?.aborted; i++) {
         const row = await findDue();
         if (!row) return;
-        if (!(await claim(row))) continue;
-        if (!(await deliver(row, client, onDelivered))) return;
+        const lease = await claim(row);
+        if (lease && !(await deliver(row, lease, client, onDelivered))) return;
     }
 }
 
-export function startAdTouchDispatcher(client: TouchClient, onDelivered?: AdTouchDelivered): NodeJS.Timeout {
-    let running = false;
+/** `stop` не берёт новых строк и ждёт ту, что в отправке. */
+export function startAdTouchDispatcher(
+    client: TouchClient,
+    onDelivered?: AdTouchDelivered,
+): ReturnType<typeof startPolling> {
+    const stopping = new AbortController();
     let prunedAt = 0;
-    return setInterval(async () => {
-        if (running) return;
-        running = true;
-        try {
-            if (Date.now() - prunedAt >= HOUR_MS) {
-                prunedAt = Date.now();
-                await prune();
-            }
-            await deliverDueTouches(client, onDelivered);
-        } catch (error) {
-            logger.error({ reason: describeError(error) }, "Ad touch dispatcher iteration failed");
-        } finally {
-            running = false;
+    const onError = (error: unknown) =>
+        logger.error({ reason: describeError(error) }, "Ad touch dispatcher iteration failed");
+    const poller = startPolling(async () => {
+        if (Date.now() - prunedAt >= HOUR_MS) {
+            prunedAt = Date.now();
+            await prune().catch(onError);
         }
-    }, POLL_MS);
+        await deliverDueTouches(client, onDelivered, stopping.signal);
+    }, POLL_MS, onError);
+    return {
+        timer: poller.timer,
+        stop(timeoutMs) {
+            stopping.abort();
+            return poller.stop(timeoutMs);
+        },
+    };
 }
 
 function findDue(): Promise<AdTouchOutbox | null> {
@@ -73,38 +91,43 @@ function findDue(): Promise<AdTouchOutbox | null> {
 }
 
 /** Условие на прежний `nextAttemptAt` пропускает только один процесс из нескольких. */
-async function claim(row: AdTouchOutbox): Promise<boolean> {
+async function claim(row: AdTouchOutbox): Promise<Date | null> {
+    const lease = new Date(Date.now() + LEASE_MS);
     const { count } = await prisma.adTouchOutbox.updateMany({
         where: { id: row.id, nextAttemptAt: row.nextAttemptAt, sentAt: null, stoppedAt: null },
-        data: { nextAttemptAt: new Date(Date.now() + LEASE_MS), attempts: { increment: 1 } },
+        data: { nextAttemptAt: lease, attempts: { increment: 1 } },
     });
-    return count === 1;
+    return count === 1 ? lease : null;
 }
 
-/** `false` — временная неудача, дальше в этом проходе не идём. */
-async function deliver(row: AdTouchOutbox, client: TouchClient, onDelivered?: AdTouchDelivered): Promise<boolean> {
+/** `false` — вебапп недоступен, дальше в этом проходе не идём. */
+async function deliver(
+    row: AdTouchOutbox,
+    lease: Date,
+    client: TouchClient,
+    onDelivered?: AdTouchDelivered,
+): Promise<boolean> {
     const parsed = adTouchSchema.safeParse(row.payload);
     if (!parsed.success) {
-        await stop(row, "INVALID_PAYLOAD");
+        await stop(row, lease, "INVALID_PAYLOAD");
         return true;
     }
     let result: AdTouchResult;
     try {
         result = await client.pushAdTouch(parsed.data, REQUEST_TIMEOUT_MS);
     } catch (error) {
-        if (isFinal(error)) {
-            await stop(row, describeError(error));
-            return true;
-        }
-        await retryLater(row, describeError(error));
-        return false;
+        const kind = failureKind(error);
+        if (kind === "REJECTED") await stop(row, lease, describeError(error));
+        else await retryLater(row, lease, describeError(error));
+        return kind !== "UNAVAILABLE";
     }
     try {
-        await onDelivered?.(parsed.data, result);
+        if (onDelivered) await withTimeout(onDelivered(parsed.data, result), HANDLER_TIMEOUT_MS);
     } catch (error) {
-        await retryLater(row, `onDelivered: ${describeError(error)}`);
-        return false;
+        await retryLater(row, lease, `onDelivered: ${describeError(error)}`);
+        return true;
     }
+    // Без условия на аренду: доставлено — значит доставлено, кто бы ни держал строку сейчас.
     await prisma.adTouchOutbox.updateMany({
         where: { id: row.id },
         data: { sentAt: new Date(), stoppedAt: null, lastError: null, payload: {} },
@@ -112,34 +135,57 @@ async function deliver(row: AdTouchOutbox, client: TouchClient, onDelivered?: Ad
     return true;
 }
 
+/** Отказ из-за самих данных: повтор его не исправит. */
+const REJECTED = [400, 409, 413, 422];
 /**
- * Отказ, который повтор не исправит. 404 сюда не входит: сам приём касания его не возвращает,
- * значит, в вебаппе ещё (или временно) нет этого маршрута.
+ * Вебапп не принимает никого. 404 — маршрута ещё нет (приём касания сам его не возвращает),
+ * 401 и 403 — разошёлся ключ сервиса.
  */
-function isFinal(error: unknown): boolean {
-    return (
-        error instanceof AwsBusinessApiError &&
-        error.status >= 400 &&
-        error.status < 500 &&
-        ![404, 408, 429].includes(error.status)
-    );
+const UNAVAILABLE = [401, 403, 404, 408, 429];
+
+function failureKind(error: unknown): "REJECTED" | "UNAVAILABLE" | "ROW" {
+    if (error instanceof AwsBusinessApiError) {
+        if (REJECTED.includes(error.status)) return "REJECTED";
+        return error.status >= 500 || UNAVAILABLE.includes(error.status) ? "UNAVAILABLE" : "ROW";
+    }
+    // Ответ 200 пришёл, но не читается: вебапп работает, остальные строки не ждут.
+    return error instanceof z.ZodError || error instanceof SyntaxError ? "ROW" : "UNAVAILABLE";
 }
 
-async function stop(row: AdTouchOutbox, reason: string): Promise<void> {
+async function withTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new DOMException("Timed out", "TimeoutError")), timeoutMs);
+    });
+    try {
+        await Promise.race([work, expired]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** Строка всё ещё наша: иначе её уже ведёт или закрыл другой процесс. */
+const owned = (row: AdTouchOutbox, lease: Date) => ({
+    id: row.id,
+    nextAttemptAt: lease,
+    sentAt: null,
+    stoppedAt: null,
+});
+
+async function stop(row: AdTouchOutbox, lease: Date, reason: string): Promise<void> {
     logger.error({ outboxId: row.id, reason }, "Ad touch rejected, delivery stopped");
     await prisma.adTouchOutbox.updateMany({
-        // Условие — на случай, если другой процесс успел доставить строку.
-        where: { id: row.id, sentAt: null },
+        where: owned(row, lease),
         data: { stoppedAt: new Date(), lastError: reason },
     });
 }
 
-async function retryLater(row: AdTouchOutbox, reason: string): Promise<void> {
+async function retryLater(row: AdTouchOutbox, lease: Date, reason: string): Promise<void> {
     // `row` прочитан до захвата, поэтому первая попытка — это attempts = 0.
     const delayMs = RETRY_MS[row.attempts] ?? RETRY_LATER_MS;
     logger.warn({ outboxId: row.id, attempt: row.attempts + 1, delayMs, reason }, "Ad touch not delivered, will retry");
     await prisma.adTouchOutbox.updateMany({
-        where: { id: row.id, sentAt: null },
+        where: owned(row, lease),
         data: { nextAttemptAt: new Date(Date.now() + delayMs), lastError: reason },
     });
 }

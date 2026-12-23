@@ -7,6 +7,9 @@ import { PrismaClient } from "@prisma/client";
  */
 const isTestDb = /\/test_db(\?|$)/u.test(process.env.DATABASE_URL ?? "");
 
+// У CI мовчазний пропуск видав би неперевірене за перевірене.
+if (!isTestDb && process.env.CI) throw new Error("outbox.db.test.ts: DATABASE_URL must point to test_db in CI");
+
 describe.skipIf(!isTestDb)("AdTouchOutbox на справжній базі", async () => {
     const prisma = new PrismaClient();
     const { deliverDueTouches, enqueueTouch } = await import("../outbox.js");

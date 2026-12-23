@@ -7,7 +7,7 @@ import { z } from "zod";
  */
 
 /** Предел `variantCodes` в AdTouchDto: длиннее вебапп отвечает 400. */
-const MAX_VARIANTS = 26;
+export const MAX_VARIANT_CODES = 200;
 
 /** Незнакомые поля zod отбрасывает — текст не попадёт в очередь даже по ошибке вызывающего. */
 export const adTouchSchema = z.object({
@@ -19,11 +19,10 @@ export const adTouchSchema = z.object({
     /** Момент самого сообщения (`message.date`), ISO с `Z`. */
     at: z.iso.datetime(),
     platformCode: z.string().max(16).nullish(),
-    /** Словарь идёт от старых вариантов к новым: лишними считаем самые старые. */
-    variantCodes: z.array(z.string().max(16)).transform((codes) => codes.slice(-MAX_VARIANTS)).nullish(),
+    variantCodes: z.array(z.string().max(16)).max(MAX_VARIANT_CODES).nullish(),
     placementCode: z.string().max(16).nullish(),
 });
-export type AdTouchPayload = z.input<typeof adTouchSchema>;
+export type AdTouchPayload = z.infer<typeof adTouchSchema>;
 
 const markerSchema = z.object({ code: z.string(), marker: z.string() });
 /** По строке на каждую метку, нынешнюю и прежние: код площадки повторяется. */
@@ -53,7 +52,8 @@ export const adCardsSchema = z.object({ items: z.array(adCardSchema) });
 export const adTouchResultSchema = z.object({
     enquiry: adCardSchema.nullable(),
     created: z.boolean(),
-    skipped: z.enum(["EMPLOYEE", "IN_FUNNEL", "NOT_CANDIDATE"]).nullable(),
+    /** Сейчас `EMPLOYEE`, `IN_FUNNEL` или `NOT_CANDIDATE`; новая причина не должна держать очередь. */
+    skipped: z.string().nullable(),
 });
 export type AdTouchResult = z.infer<typeof adTouchResultSchema>;
 
