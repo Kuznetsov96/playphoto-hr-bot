@@ -12,7 +12,7 @@ import { bot } from "./core/bot.js";
 import { redis } from "./core/redis.js";
 import prisma from "./db/core.js";
 import { startAnnouncementCommandPoller } from "./services/announcement-commands.js";
-import { startWorker, startScheduleNotificationDispatcher, startReplacementNotificationDispatcher, startShootAlertDispatcher, startShootTaskDispatcher, startAccessRevocationDispatcher, startRecruitingCommandDispatcher, startRecruitingMirrorSweep, startReplacementStatusSweep, startStaffActivationSweep, startSupportThreadJobs } from "./services/worker.js";
+import { startWorker, startScheduleNotificationDispatcher, startReplacementNotificationDispatcher, startShootAlertDispatcher, startShootTaskDispatcher, startTaskNoticeDispatcher, startAccessRevocationDispatcher, startRecruitingCommandDispatcher, startRecruitingMirrorSweep, startReplacementStatusSweep, startStaffActivationSweep, startSupportThreadJobs } from "./services/worker.js";
 import { startBirthdayLoop } from "./services/birthday-service.js";
 import { startShiftReminderLoop } from "./services/shift-reminder-service.js";
 import { startScheduleMirrorWatch } from "./services/stale-schedule-mirror.js";
@@ -47,6 +47,7 @@ let scheduleNotificationTimer: NodeJS.Timeout | undefined;
 let replacementNotificationTimer: NodeJS.Timeout | undefined;
 let shootAlertTimer: NodeJS.Timeout | undefined;
 let shootTaskPoller: ReturnType<typeof startShootTaskDispatcher> | undefined;
+let taskNoticePoller: ReturnType<typeof startTaskNoticeDispatcher> | undefined;
 let accessRevocationTimer: NodeJS.Timeout | undefined;
 let recruitingCommandTimer: NodeJS.Timeout | undefined;
 let announcementCommandTimer: NodeJS.Timeout | undefined;
@@ -173,6 +174,7 @@ async function bootstrap() {
         replacementNotificationTimer = startReplacementNotificationDispatcher(bot as any);
         shootAlertTimer = startShootAlertDispatcher(bot as any);
         shootTaskPoller = startShootTaskDispatcher(bot as any);
+        taskNoticePoller = startTaskNoticeDispatcher(bot as any);
         accessRevocationTimer = startAccessRevocationDispatcher(bot as any);
         recruitingCommandTimer = startRecruitingCommandDispatcher(bot as any);
         announcementCommandTimer = startAnnouncementCommandPoller(bot.api);
@@ -299,9 +301,14 @@ async function shutdown(signal: string) {
         const adTouchesStopped = adTouchDispatcher?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
         // Нагадування HR дописує, що саме надіслано: інакше після перезапуску воно пішло б удруге.
         const hrDeskStopped = hrDesk?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
+        // Відмітка про надіслане повідомлення про задачу теж має дописатися.
+        const taskNoticesStopped = taskNoticePoller?.stop(SHOOT_TASK_STOP_TIMEOUT_MS);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
         if (shootTaskPoller && !(await shootTaskPoller.stop(SHOOT_TASK_STOP_TIMEOUT_MS))) {
             logger.warn("Shoot task poll still in flight after shutdown timeout");
+        }
+        if ((await taskNoticesStopped) === false) {
+            logger.warn("Task notice poll still in flight after shutdown timeout");
         }
         if ((await adTouchesStopped) === false) {
             logger.warn("Ad touch delivery still in flight after shutdown timeout");

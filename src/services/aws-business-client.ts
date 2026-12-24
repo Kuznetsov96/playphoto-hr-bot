@@ -597,6 +597,26 @@ export interface AwsPendingShootAlerts {
     unidentifiableCount: number;
 }
 
+/** Сообщение о новой задаче кабинета её исполнителю (контракт `BotTaskNotice` вебаппа). */
+export const taskNoticeSchema = z.object({
+    publicId: z.string().uuid(),
+    telegramId: z.string().regex(/^[1-9]\d{0,15}$/u),
+    title: z.string().min(1),
+    urgent: z.boolean(),
+    due: z.string().min(1),
+    from: z.string(),
+    silent: z.boolean(),
+    openUrl: z.string().url().refine((v) => new URL(v).protocol === "https:"),
+});
+export type AwsTaskNotice = z.infer<typeof taskNoticeSchema>;
+
+/** Valid rows plus the ids of rows that failed validation and must be reported. */
+export interface AwsPendingTaskNotices {
+    items: AwsTaskNotice[];
+    invalidPublicIds: string[];
+    unidentifiableCount: number;
+}
+
 const SHOOT_DATE = /^\d{4}-\d{2}-\d{2}$/u;
 const SHOOT_TIME = /^([01]\d|2[0-3]):[0-5]\d$/u;
 
@@ -1851,6 +1871,46 @@ export class AwsBusinessClient {
         }
 
         return { items, invalidPublicIds, unidentifiableCount };
+    }
+
+    /** New-task messages for cabinet users; rows validated one by one. */
+    async pendingTaskNotices(limit: number): Promise<AwsPendingTaskNotices> {
+        const query = new URLSearchParams({ limit: String(limit) });
+        const value = await this.request(`/task-notices/pending?${query.toString()}`, { method: "GET" });
+        const envelope = pendingReplacementNotificationsEnvelopeSchema.parse(value);
+
+        const items: AwsTaskNotice[] = [];
+        const invalidPublicIds: string[] = [];
+        let unidentifiableCount = 0;
+        for (const row of envelope.items) {
+            const parsed = taskNoticeSchema.safeParse(row);
+            if (parsed.success) {
+                items.push(parsed.data);
+                continue;
+            }
+            const identity = replacementNotificationIdentitySchema.safeParse(row);
+            if (identity.success) invalidPublicIds.push(identity.data.publicId);
+            else unidentifiableCount += 1;
+        }
+        return { items, invalidPublicIds, unidentifiableCount };
+    }
+
+    async markTaskNoticeDelivered(publicId: string): Promise<void> {
+        await this.request(
+            `/task-notices/${encodeURIComponent(publicId)}/delivered`,
+            { method: "POST", body: JSON.stringify({}) },
+            undefined,
+            { expectsBody: false },
+        );
+    }
+
+    async markTaskNoticeFailed(publicId: string, reason: string): Promise<void> {
+        await this.request(
+            `/task-notices/${encodeURIComponent(publicId)}/failed`,
+            { method: "POST", body: JSON.stringify({ reason: reason.slice(0, 500) }) },
+            undefined,
+            { expectsBody: false },
+        );
     }
 
     async markShootAlertDelivered(publicId: string): Promise<void> {
