@@ -9,7 +9,8 @@ vi.mock("../../core/redis.js", () => ({ redis }));
 const { logBusinessEvent } = vi.hoisted(() => ({ logBusinessEvent: vi.fn() }));
 vi.mock("../../core/log-events.js", () => ({ logBusinessEvent }));
 
-const { createShootTaskDispatcher, redisSentStore, startPolling } = await import("../shoot-task-dispatcher.js");
+const { createShootTaskDispatcher, redisSentStore } = await import("../shoot-task-dispatcher.js");
+const { startPolling } = await import("../../utils/polling.js");
 const { AwsBusinessApiError } = await import("../aws-business-client.js");
 
 const item = {

@@ -5,6 +5,21 @@ import {
     AWS_BUSINESS_API_TOKEN,
     AWS_BUSINESS_API_URL,
 } from "../config.js";
+import {
+    adCardSchema,
+    adRemindedSchema,
+    readCards,
+    readChangedCards,
+    readMarkers,
+    readTouchResult,
+    type AdCard,
+    type AdConnection,
+    type AdDecision,
+    type AdMarkers,
+    type AdTouchPayload,
+    type AdTouchResult,
+    type ChangedCards,
+} from "../ad-sources/contract.js";
 
 const guideLinkSchema = z.object({ url: z.string().min(1), expiresAt: z.string() });
 
@@ -2163,6 +2178,71 @@ export class AwsBusinessClient {
             `/announcements/${encodeURIComponent(publicId)}`,
             { method: "PUT", body: JSON.stringify(snapshot) },
             5_000,
+            { expectsBody: false },
+        );
+    }
+
+    /** Метки площадок и вариантов, которые бот ищет в сообщениях HR. */
+    async getAdMarkers(): Promise<AdMarkers> {
+        const body = await this.request("/recruiting/ad-markers", { method: "GET" });
+        return readMarkers(body);
+    }
+
+    /** Идемпотентно по `key`. Напрямую не звать — только через очередь `ad-sources/outbox.ts`. */
+    async pushAdTouch(touch: AdTouchPayload, timeoutMs?: number): Promise<AdTouchResult> {
+        const body = await this.request(
+            "/recruiting/ad-touches",
+            { method: "POST", body: JSON.stringify(touch) },
+            timeoutMs,
+        );
+        return readTouchResult(body);
+    }
+
+    /** 409 AD_ENQUIRY_NOT_CANDIDATE — человека уже взяли, «не кандидат» невозможно. */
+    async setAdDecision(enquiryPublicId: string, decision: AdDecision, timeoutMs?: number): Promise<AdCard> {
+        const body = await this.request(
+            `/recruiting/ad-enquiries/${encodeURIComponent(enquiryPublicId)}/decision`,
+            { method: "POST", body: JSON.stringify({ decision }) },
+            timeoutMs,
+        );
+        return adCardSchema.parse(body);
+    }
+
+    /** 409 AD_ENQUIRY_SOURCE_KNOWN — источник уже известен по ссылке. */
+    async setAdPlatform(enquiryPublicId: string, platformCode: string, timeoutMs?: number): Promise<AdCard> {
+        const body = await this.request(
+            `/recruiting/ad-enquiries/${encodeURIComponent(enquiryPublicId)}/platform`,
+            { method: "POST", body: JSON.stringify({ platformCode }) },
+            timeoutMs,
+        );
+        return adCardSchema.parse(body);
+    }
+
+    /** Написавшие HR, по которым три дня нет решения и ещё не напоминали; не больше 100. */
+    async overdueAdEnquiries(): Promise<{ items: AdCard[] }> {
+        const body = await this.request("/recruiting/ad-enquiries/overdue", { method: "GET" });
+        return readCards(body);
+    }
+
+    /** Карточки, изменённые после курсора. Без курсора — только нынешний курсор. 400 AD_CURSOR_INVALID — курсор не прочитан. */
+    async changedAdCards(after: string | null, limit: number): Promise<ChangedCards> {
+        const query = new URLSearchParams({ limit: String(limit), ...(after === null ? {} : { after }) });
+        return readChangedCards(await this.request(`/recruiting/cards/changed?${query}`, { method: "GET" }));
+    }
+
+    async markAdReminded(publicIds: string[]): Promise<{ updated: number }> {
+        const body = await this.request("/recruiting/ad-enquiries/reminded", {
+            method: "POST",
+            body: JSON.stringify({ publicIds }),
+        });
+        return adRemindedSchema.parse(body);
+    }
+
+    async putAdConnection(connection: AdConnection): Promise<void> {
+        await this.request(
+            "/recruiting/ad-connection",
+            { method: "PUT", body: JSON.stringify(connection) },
+            undefined,
             { expectsBody: false },
         );
     }

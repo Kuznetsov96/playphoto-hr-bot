@@ -94,3 +94,17 @@ describe("chatLogTransformer: розділ грошей", () => {
         expect(logOutgoing.mock.calls.join("|")).not.toContain("pay.playphoto");
     });
 });
+
+describe("chatLogTransformer: картка HR", () => {
+    for (const method of ["sendMessage", "editMessageText"]) {
+        it(`${method}: імені й ніка в журналі немає ні після успіху, ні після відмови`, async () => {
+            const payload = send(method, "New enquiry: Оля, @olya\nБорщагівка · variant A · 23.12");
+            await chatLogTransformer(vi.fn().mockResolvedValue({ message_id: 1 }) as never, method as never, payload as never);
+            await expect(chatLogTransformer(vi.fn().mockRejectedValue(new Error("x")) as never, method as never, payload as never)).rejects.toThrow();
+            await vi.waitFor(() => expect(logOutgoing).toHaveBeenCalledTimes(2));
+            const text = await stored();
+            expect(text).toContain("New enquiry: •••");
+            expect(text).not.toMatch(/Оля|olya/u);
+        });
+    }
+});

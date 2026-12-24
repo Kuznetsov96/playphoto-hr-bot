@@ -60,6 +60,11 @@ const requirements = [
     ["validate checks the canonical flag", content.validate, "actual_canonical_flag"],
     ["validate invokes rollback on failure", content.validate, "deploy-production-bot.sh rollback"],
     ["workflow ships the RDS root certificate", content.workflow, "rds-ca-eu-north-1-rsa2048-g1.pem"],
+    // Without the id the bot does not ask Telegram for HR chats and people who write to HR are
+    // not counted. The bot must still deploy, so both places warn instead of refusing.
+    ["workflow carries the HR intake flag", content.workflow, "printf 'AWS_HR_INTAKE_ENABLED=%q\\n'"],
+    ["workflow warns when the HR account id is missing", content.workflow, "::warning title=HR chat intake is off::"],
+    ["deploy warns when the HR account id is missing", content.deploy, "WARNING: HR chat intake is off"],
     ["deploy verifies the RDS certificate", content.deploy, "sslaccept=strict"],
     ["deploy migrates before replacing the bot", content.deploy, "npx prisma migrate deploy"],
     ["seeker uses its own AWS role credentials", content.live, "/var/lib/playphoto-aws/seeker:/run/aws:ro"],

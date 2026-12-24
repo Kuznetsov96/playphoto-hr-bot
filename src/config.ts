@@ -56,6 +56,11 @@ const envSchema = z.object({
     // опроса не стартует вовсе, поведение байт-в-байт прежнее.
     AWS_RECRUITING_COMMANDS_ENABLED: z.enum(["true", "false"]).default("false"),
 
+    // Приём новых людей из личных чатов HR (Ad sources). Флаг — из формы деплоя, id рабочего
+    // аккаунта HR — секрет DOCKER_ENV. Строка: неверное значение выключает приём, а не роняет бота.
+    AWS_HR_INTAKE_ENABLED: z.preprocess(emptyToUndefined, z.enum(["true", "false"]).default("false")),
+    HR_BUSINESS_TELEGRAM_ID: z.string().default(""),
+
     // Talent Radar (пошук людей у міських чатах). Флаг — з форми деплою; решта —
     // секрети DOCKER_ENV. Відсутні секрети не валять завантаження config: бот не має
     // падати через читача, перевірка — у seeker-main при читанні SEEKER_CONFIG.
@@ -185,6 +190,15 @@ export const ANNOUNCEMENTS_SYNC_ENABLED = env.ANNOUNCEMENTS_SYNC_ENABLED === "tr
 export const ANNOUNCEMENTS_COMMANDS_ENABLED = env.ANNOUNCEMENTS_COMMANDS_ENABLED === "true";
 export const AWS_RECRUITING_SLOTS_ENABLED = env.AWS_RECRUITING_SLOTS_ENABLED === "true";
 export const AWS_RECRUITING_COMMANDS_ENABLED = env.AWS_RECRUITING_COMMANDS_ENABLED === "true";
+export const HR_BUSINESS_TELEGRAM_ID = /^[1-9]\d{0,15}$/u.test(env.HR_BUSINESS_TELEGRAM_ID.trim())
+    ? Number(env.HR_BUSINESS_TELEGRAM_ID)
+    : undefined;
+/** Без адреса вебаппа нет ни меток, ни куда отправлять касания. */
+export const HR_INTAKE_ENABLED =
+    env.AWS_HR_INTAKE_ENABLED === "true" && HR_BUSINESS_TELEGRAM_ID !== undefined && BUSINESS_DATA_SOURCE === "aws";
+if (env.AWS_HR_INTAKE_ENABLED === "true" && HR_BUSINESS_TELEGRAM_ID === undefined) {
+    console.warn("⚠️  AWS_HR_INTAKE_ENABLED is true but HR_BUSINESS_TELEGRAM_ID is missing or is not a Telegram id — people who write to HR are NOT counted");
+}
 export const SEEKER_ENABLED = env.AWS_SEEKER_ENABLED === "true";
 export const SEEKER_CONFIG = {
     chatId: env.SEEKER_CHAT_ID,
