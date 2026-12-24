@@ -55,7 +55,10 @@ precheck="$(aws ssm get-command-invocation --command-id "$command_id" --instance
 [[ "$precheck" == *RELEASE_READY* ]] || { echo "На проде ещё старый deploy-production-bot.sh ($precheck): сначала релиз бота." >&2; exit 1; }
 echo "   релиз на проде и main готовы."
 
-WORK="$(mktemp -d)"
+# Внутри $HOME: macOS mktemp -d кладёт папку в /var/folders, а colima её в контейнер не пробрасывает
+# (23.12 psql не видел /work/rds-ca.pem).
+mkdir -p "$HOME/.cache/playphoto-split"
+WORK="$(mktemp -d "$HOME/.cache/playphoto-split/split.XXXXXX")"
 chmod 700 "$WORK"
 LOG="$WORK/tunnel.log"
 aws ssm start-session --target "$INSTANCE" \
@@ -64,6 +67,8 @@ aws ssm start-session --target "$INSTANCE" \
   >"$LOG" 2>&1 &
 TUNNEL_PID=$!
 cleanup() {
+  # session-manager-plugin — дочерний процесс aws: без него порт остаётся занят до следующего запуска.
+  pkill -P "$TUNNEL_PID" 2>/dev/null || true
   kill "$TUNNEL_PID" 2>/dev/null || true
   rm -rf "$WORK"
   unset PGPASSWORD MIGRATOR_PASSWORD VERIFIER RUNTIME_JSON NEW_RUNTIME_JSON MIGRATION_URL
