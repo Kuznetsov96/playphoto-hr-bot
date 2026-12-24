@@ -41,7 +41,9 @@ set -euo pipefail
 args="$*"
 printf '%s|%s\\n' "$args" "\${DATABASE_URL:-}" >>"\${DEPLOY_TEST_STATE}/docker.log"
 case "$args" in
-  *"login --username AWS"*|*"logout "*) exit 0 ;;
+  # Пароль дочитать, как настоящий docker: иначе пишущий получает SIGPIPE и выкат «молча» падает через раз.
+  *"login --username AWS"*) cat >/dev/null; exit 0 ;;
+  *"logout "*) exit 0 ;;
   *"ps --quiet bot"*) echo bot-container ;;
   *"{{json .Config.Cmd}}"*) echo '["npm","run","start:live"]' ;;
   *".State.Health"*) echo healthy ;;
