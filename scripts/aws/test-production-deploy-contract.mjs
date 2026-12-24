@@ -23,7 +23,7 @@ executable(
     `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$*" == *"secretsmanager get-secret-value"* ]]; then
-  printf '%s\\n' '{"dockerEnv":"BOT_TOKEN=dummy","googleServiceAccountJson":"{}","databaseUrl":"postgresql://app:pw@db:5432/bot?schema=public&sslmode=require",'"\${MIGRATION_FIELD:-}"'"businessApiUrl":"https://api.example","businessApiToken":"12345678901234567890123456789012","redisUrl":"redis://redis:6379"}'
+  printf '%s\\n' '{"dockerEnv":"BOT_TOKEN=dummy'"\${HR_ID_LINE:-}"'","googleServiceAccountJson":"{}","databaseUrl":"postgresql://app:pw@db:5432/bot?schema=public&sslmode=require",'"\${MIGRATION_FIELD:-}"'"businessApiUrl":"https://api.example","businessApiToken":"12345678901234567890123456789012","redisUrl":"redis://redis:6379"}'
 elif [[ "$*" == *"ecr get-login-password"* ]]; then
   printf 'password'
 else
@@ -41,7 +41,9 @@ set -euo pipefail
 args="$*"
 printf '%s|%s\\n' "$args" "\${DATABASE_URL:-}" >>"\${DEPLOY_TEST_STATE}/docker.log"
 case "$args" in
-  *"login --username AWS"*|*"logout "*) exit 0 ;;
+  # Пароль дочитать, как настоящий docker: иначе пишущий получает SIGPIPE и выкат «молча» падает через раз.
+  *"login --username AWS"*) cat >/dev/null; exit 0 ;;
+  *"logout "*) exit 0 ;;
   *"ps --quiet bot"*) echo bot-container ;;
   *"{{json .Config.Cmd}}"*) echo '["npm","run","start:live"]' ;;
   *".State.Health"*) echo healthy ;;
@@ -84,7 +86,7 @@ const writeRuntime = () => {
     );
 };
 
-const run = (failDeploy, { migrationUrl = "", removeCa = false } = {}) => {
+const run = (failDeploy, { migrationUrl = "", removeCa = false, hrIntake = "false", hrIdLine = "" } = {}) => {
     writeRuntime();
     if (removeCa) rmSync(join(deployDirectory, "rds-ca.pem"));
     rmSync(join(root, "failed-once"), { force: true });
@@ -110,6 +112,8 @@ const run = (failDeploy, { migrationUrl = "", removeCa = false } = {}) => {
             SUPPORT_THREADS_ENABLED: "false",
             ANNOUNCEMENTS_SYNC_ENABLED: "false",
             ANNOUNCEMENTS_COMMANDS_ENABLED: "false",
+            AWS_HR_INTAKE_ENABLED: hrIntake,
+            HR_ID_LINE: hrIdLine,
             DEPLOY_DIRECTORY: deployDirectory,
             DEPLOY_TEST_STATE: root,
             FAIL_DEPLOY: failDeploy ? "true" : "false",
@@ -181,6 +185,24 @@ try {
     }
     if (readFileSync(join(deployDirectory, ".env"), "utf8").includes("migrator")) {
         throw new Error("The migration role must never reach the bot .env");
+    }
+
+    // HR intake: the deploy succeeds either way, but says when people will not be counted.
+    const hrWarning = "WARNING: HR chat intake is off";
+    for (const [name, options, warns] of [
+        ["flag off", { hrIntake: "false", hrIdLine: "\\nHR_BUSINESS_TELEGRAM_ID=900" }, true],
+        ["id missing", { hrIntake: "true" }, true],
+        ["id empty", { hrIntake: "true", hrIdLine: "\\nHR_BUSINESS_TELEGRAM_ID=" }, true],
+        ["id is a nick", { hrIntake: "true", hrIdLine: "\\nHR_BUSINESS_TELEGRAM_ID=@somebody" }, true],
+        ["flag and id set", { hrIntake: "true", hrIdLine: "\\nHR_BUSINESS_TELEGRAM_ID=900" }, false]
+    ]) {
+        const result = run(false, options);
+        if (result.status !== 0) throw new Error(`HR intake, ${name}: deploy failed: ${result.stderr}`);
+        if (result.stderr.includes(hrWarning) !== warns) throw new Error(`HR intake, ${name}: wrong warning: ${result.stderr}`);
+        if (/900|somebody/u.test(result.stdout + result.stderr)) throw new Error(`HR intake, ${name}: the id was printed`);
+        if (!readFileSync(join(deployDirectory, ".env"), "utf8").includes(`AWS_HR_INTAKE_ENABLED=${options.hrIntake}\n`)) {
+            throw new Error(`HR intake, ${name}: the flag did not reach the bot`);
+        }
     }
 
     const noCa = run(false, { removeCa: true });

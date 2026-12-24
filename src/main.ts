@@ -12,7 +12,7 @@ import { bot } from "./core/bot.js";
 import { redis } from "./core/redis.js";
 import prisma from "./db/core.js";
 import { startAnnouncementCommandPoller } from "./services/announcement-commands.js";
-import { startWorker, startScheduleNotificationDispatcher, startReplacementNotificationDispatcher, startShootAlertDispatcher, startShootTaskDispatcher, startAccessRevocationDispatcher, startRecruitingCommandDispatcher, startRecruitingMirrorSweep, startReplacementStatusSweep, startStaffActivationSweep, startSupportThreadJobs } from "./services/worker.js";
+import { startWorker, startScheduleNotificationDispatcher, startReplacementNotificationDispatcher, startShootAlertDispatcher, startShootTaskDispatcher, startTaskNoticeDispatcher, startAccessRevocationDispatcher, startRecruitingCommandDispatcher, startRecruitingMirrorSweep, startReplacementStatusSweep, startStaffActivationSweep, startSupportThreadJobs } from "./services/worker.js";
 import { startBirthdayLoop } from "./services/birthday-service.js";
 import { startShiftReminderLoop } from "./services/shift-reminder-service.js";
 import { startScheduleMirrorWatch } from "./services/stale-schedule-mirror.js";
@@ -29,13 +29,16 @@ import { startWorkers } from "./workers/index.js";
 import { queues } from "./core/queue.js";
 import { configureContainer } from "./core/container.js";
 import { webhookService } from "./services/webhook-service.js";
-import { run, type RunnerHandle } from "@grammyjs/runner";
-import { ADMIN_IDS, BUSINESS_DATA_SOURCE, SUPPORT_THREADS_ENABLED } from "./config.js";
+import { startReceiving } from "./core/receiving.js";
+import { ADMIN_IDS, BUSINESS_DATA_SOURCE, HR_INTAKE_ENABLED } from "./config.js";
 import { awsBusinessSyncService } from "./services/aws-business-sync.js";
 import { telegramBlocklist } from "./services/telegram-blocklist.js";
+import { startAdTouchDispatcher } from "./ad-sources/outbox.js";
+import { startHrDesk } from "./ad-sources/hr-desk.js";
+import { awsBusinessClient } from "./services/aws-business-client.js";
 import { reconcileKnownChats } from "./services/known-chat-reconciler.js";
 
-let runner: RunnerHandle | undefined;
+let receiving: ReturnType<typeof startReceiving> | undefined;
 let queueWorkers: ReturnType<typeof startWorkers> = [];
 let shuttingDown = false;
 let awsBusinessSyncTimer: NodeJS.Timeout | undefined;
@@ -44,6 +47,7 @@ let scheduleNotificationTimer: NodeJS.Timeout | undefined;
 let replacementNotificationTimer: NodeJS.Timeout | undefined;
 let shootAlertTimer: NodeJS.Timeout | undefined;
 let shootTaskPoller: ReturnType<typeof startShootTaskDispatcher> | undefined;
+let taskNoticePoller: ReturnType<typeof startTaskNoticeDispatcher> | undefined;
 let accessRevocationTimer: NodeJS.Timeout | undefined;
 let recruitingCommandTimer: NodeJS.Timeout | undefined;
 let announcementCommandTimer: NodeJS.Timeout | undefined;
@@ -53,6 +57,8 @@ let staffActivationSweepTimer: NodeJS.Timeout | undefined;
 let supportThreadJobsTimer: NodeJS.Timeout | undefined;
 let scheduleMirrorTimer: NodeJS.Timeout | undefined;
 let unresolvedCityTimer: NodeJS.Timeout | undefined;
+let hrDesk: ReturnType<typeof startHrDesk> | undefined;
+let adTouchDispatcher: ReturnType<typeof startAdTouchDispatcher> | undefined;
 
 async function bootstrap() {
     configureContainer();
@@ -168,6 +174,7 @@ async function bootstrap() {
         replacementNotificationTimer = startReplacementNotificationDispatcher(bot as any);
         shootAlertTimer = startShootAlertDispatcher(bot as any);
         shootTaskPoller = startShootTaskDispatcher(bot as any);
+        taskNoticePoller = startTaskNoticeDispatcher(bot as any);
         accessRevocationTimer = startAccessRevocationDispatcher(bot as any);
         recruitingCommandTimer = startRecruitingCommandDispatcher(bot as any);
         announcementCommandTimer = startAnnouncementCommandPoller(bot.api);
@@ -175,6 +182,9 @@ async function bootstrap() {
         replacementStatusSweepTimer = startReplacementStatusSweep(bot.api);
         staffActivationSweepTimer = startStaffActivationSweep(bot.api);
         supportThreadJobsTimer = startSupportThreadJobs(bot.api);
+        // Без адреса вебаппа отправлять некуда: строки ждут в очереди.
+        if (HR_INTAKE_ENABLED) hrDesk = startHrDesk(bot.api, awsBusinessClient);
+        if (BUSINESS_DATA_SOURCE === "aws") adTouchDispatcher = startAdTouchDispatcher(awsBusinessClient, hrDesk?.onDelivered);
         startBirthdayLoop(bot);
         shiftReminderTimer = startShiftReminderLoop(bot);
         // Nothing else notices when the schedule sync dies: the loop swallows its
@@ -233,20 +243,9 @@ async function bootstrap() {
         logger.info({ blocklistLoaded }, "telegram-blocklist: startup load");
 
         // Start the bot with runner for parallel processing
-        runner = run(bot, {
-            runner: {
-                fetch: {
-                    // Правки й реакції потрібні лише постійним темам підтримки: без
-                    // прапорця їх не просимо, щоб старий маршрут їх не бачив зовсім.
-                    allowed_updates: [
-                        "message", "callback_query", "my_chat_member", "chat_member", "chat_join_request",
-                        ...(SUPPORT_THREADS_ENABLED ? (["edited_message", "message_reaction"] as const) : []),
-                    ]
-                }
-            }
-        });
+        receiving = startReceiving(bot);
 
-        if (runner.isRunning()) {
+        if (receiving.isRunning()) {
             logBusinessEvent({
                 event: "bot.runner.started",
                 actorType: "system",
@@ -276,6 +275,7 @@ async function bootstrap() {
 }
 
 const SHOOT_TASK_STOP_TIMEOUT_MS = 10_000;
+const AD_TOUCH_STOP_TIMEOUT_MS = 10_000;
 
 async function shutdown(signal: string) {
     if (shuttingDown) return;
@@ -297,13 +297,26 @@ async function shutdown(signal: string) {
         if (scheduleMirrorTimer) clearInterval(scheduleMirrorTimer);
         if (unresolvedCityTimer) clearInterval(unresolvedCityTimer);
         if (shiftReminderTimer) clearInterval(shiftReminderTimer);
+        // Чекаємо разом зі зйомками, щоб зупинка не довшала. Не встигли — рядок піде знову після оренди.
+        const adTouchesStopped = adTouchDispatcher?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
+        // Нагадування HR дописує, що саме надіслано: інакше після перезапуску воно пішло б удруге.
+        const hrDeskStopped = hrDesk?.stop(AD_TOUCH_STOP_TIMEOUT_MS);
+        // Відмітка про надіслане повідомлення про задачу теж має дописатися.
+        const taskNoticesStopped = taskNoticePoller?.stop(SHOOT_TASK_STOP_TIMEOUT_MS);
         // Опитування зйомок у польоті дописує пару в Redis — чекаємо його до redis.quit().
         if (shootTaskPoller && !(await shootTaskPoller.stop(SHOOT_TASK_STOP_TIMEOUT_MS))) {
             logger.warn("Shoot task poll still in flight after shutdown timeout");
         }
-        if (runner?.isRunning()) {
-            await runner.stop();
+        if ((await taskNoticesStopped) === false) {
+            logger.warn("Task notice poll still in flight after shutdown timeout");
         }
+        if ((await adTouchesStopped) === false) {
+            logger.warn("Ad touch delivery still in flight after shutdown timeout");
+        }
+        if ((await hrDeskStopped) === false) {
+            logger.warn("HR reminder still in flight after shutdown timeout");
+        }
+        await receiving?.stop();
 
         await webhookService.close();
 

@@ -22,6 +22,7 @@ import { accessService } from "../services/access-service.js";
 import { formatLocation } from "../utils/location-label.js";
 import { awsBusinessClient, AwsBusinessApiError } from "../services/aws-business-client.js";
 import { STAFF_TEXTS } from "../constants/staff-texts.js";
+import { recordAdLinkStart } from "../ad-sources/start-link.js";
 
 export const commandHandlers = new Composer<MyContext>();
 
@@ -165,6 +166,8 @@ commandHandlers.command("start", async (ctx) => {
             await completeTelegramLink(ctx, userId, payload.slice("link_".length));
             return;
         }
+        // Раньше всего остального: касание не теряется, даже если меню дальше упадёт.
+        await recordAdLinkStart(ctx, payload);
         if (ctx.message?.message_id) {
             await ctx.api.deleteMessage(ctx.chat!.id, ctx.message.message_id).catch(() => { });
         }

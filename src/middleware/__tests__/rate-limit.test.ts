@@ -5,6 +5,7 @@ const limit = vi.fn((options: any) => async (ctx: any) => options.onLimitExceede
 vi.mock("@grammyjs/ratelimiter", () => ({ limit }));
 vi.mock("../../config.js", () => ({
     ADMIN_IDS: [100],
+    HR_BUSINESS_TELEGRAM_ID: 900,
     CO_FOUNDER_IDS: [],
     MENTOR_IDS: [],
     SUPPORT_IDS: [],
@@ -54,5 +55,21 @@ describe("role-aware rate-limit responses", () => {
 
         expect(reply).toHaveBeenCalledWith("Too many actions. Slow down a bit.");
         expect(answerCallbackQuery).not.toHaveBeenCalled();
+    });
+
+    it("нажатия карточек с рабочего аккаунта HR идут по пределу сотрудников, всё остальное — как раньше", async () => {
+        const { createRateLimitMiddleware } = await import("../rate-limit.js");
+        const text = async (from: number, update: object) => {
+            const answerCallbackQuery = vi.fn();
+            const reply = vi.fn();
+            const ctx = { from: { id: from }, chat: { id: from }, dbUser: null, answerCallbackQuery, reply, ...update } as any;
+            await createRateLimitMiddleware({}, () => ({}))(ctx, vi.fn());
+            return answerCallbackQuery.mock.calls[0]?.[0].text ?? reply.mock.calls[0]?.[0];
+        };
+        const candidate = "Забагато дій поспіль — зачекай хвилинку.";
+        expect(await text(900, { callbackQuery: { data: "ad:d:s:1" } })).toContain("Зачекай кілька секунд");
+        expect(await text(900, { callbackQuery: { data: "gender_f" } })).toBe(candidate);
+        expect(await text(900, { message: { text: "ad:d:s:1" } })).toBe(candidate);
+        expect(await text(200, { callbackQuery: { data: "ad:d:s:1" } })).toBe(candidate);
     });
 });

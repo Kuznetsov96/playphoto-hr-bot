@@ -836,11 +836,11 @@ Please check bot permissions (Manage Topics).`,
    */
   "staff-error-generic": `<b>Не вдалося виконати дію</b>\n\nНатисни /start і спробуй ще раз.`,
   "staff-error-stale-screen": `Цей екран уже застарів. Натисни /start, щоб відкрити актуальне меню.`,
-  /** Привʼязка Telegram до акаунта вебаппа: /start link_<код>. */
-  "telegram-link-success": `Готово, акаунт PlayPhoto підключено. Тепер можна надсилати тест собі.`,
-  "telegram-link-expired": `Посилання застаріло. Відкрий налаштування акаунта у вебзастосунку й натисни «Connect Telegram» ще раз.`,
-  "telegram-link-already-linked": `Цей Telegram уже підключено до іншого акаунта.`,
-  "telegram-link-unavailable": `Не вдалося підключити зараз. Спробуй ще раз за хвилину.`,
+  /** Привʼязка Telegram до акаунта вебаппа: /start link_<код>. Англійською, як і сам кабінет. */
+  "telegram-link-success": `Connected. Messages from your PlayPhoto account will arrive here.`,
+  "telegram-link-expired": `This link has expired. Open Account in PlayPhoto and press Connect Telegram again.`,
+  "telegram-link-already-linked": `This Telegram is already connected to another account.`,
+  "telegram-link-unavailable": `Could not connect right now. Try again in a minute.`,
 
   /**
    * «Готівка і зарплата» (Посилання на оплату, етап 3). Гроші сухо, без емодзі.

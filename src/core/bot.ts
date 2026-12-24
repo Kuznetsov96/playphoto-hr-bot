@@ -4,6 +4,7 @@ import { lazySession } from "./session.js";
 import { BOT_TOKEN } from "../config.js";
 import { createRateLimitMiddleware } from "../middleware/rate-limit.js";
 import { chatLoggerMiddleware, chatLogTransformer } from "../middleware/chat-logger.js";
+import { hrBusinessGate } from "../middleware/hr-business-gate.js";
 import { telegramBlocklistGate } from "../middleware/telegram-blocklist-gate.js";
 import { recruitingIncomingMiddleware } from "../middleware/recruiting-incoming.js";
 import { richMessageInputMiddleware } from "../middleware/rich-message.js";
@@ -39,7 +40,10 @@ installBlocklistOutgoingGuard(bot.api);
 // Список команд чату ставить і фоновий синк співробітників, без ctx.
 setCommandsApi(bot.api);
 
-// --- BLOCKLIST GATE (перед усім: заблоковані не потрапляють ні в чергу, ні в лог) ---
+// --- HR CHATS GATE (первым: личная переписка HR не доходит ни до одного middleware ниже) ---
+bot.use(hrBusinessGate);
+
+// --- BLOCKLIST GATE (перед усім іншим: заблоковані не потрапляють ні в чергу, ні в лог) ---
 bot.use(telegramBlocklistGate);
 
 // --- SESSION ---

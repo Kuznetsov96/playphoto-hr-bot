@@ -1,3 +1,4 @@
+import { ADMIN_TEXTS } from "../constants/admin-texts.js";
 import { STAFF_TEXTS } from "../constants/staff-texts.js";
 const MAX_LOG_TEXT_LENGTH = 160;
 
@@ -52,6 +53,14 @@ export function maskMoneyScreen<T extends string | null | undefined>(text: T): T
         .replace(MONEY_IBAN, (iban) => `UA•• … ${iban.replace(/\D/gu, "").slice(-4)}`)
         .replace(MONEY_CODE_LINE, "$1•••")
         .replace(MONEY_AMOUNT, "••• грн") as T;
+}
+
+const AD_HEADINGS = [ADMIN_TEXTS["ad-card-title"], ADMIN_TEXTS["ad-reminder-title"]];
+
+/** Картка й нагадування HR: імена й ніки людей у журнал не йдуть, лишається заголовок. */
+export function maskAdCard<T extends string | null | undefined>(text: T): T {
+    const heading = text ? AD_HEADINGS.find((value) => text.startsWith(value)) : undefined;
+    return heading === undefined ? text : `${heading}•••` as T;
 }
 
 export function sanitizeCallbackData(value?: string | null): string | null {

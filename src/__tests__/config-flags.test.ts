@@ -183,3 +183,45 @@ describe('seeker (Talent Radar) flag', () => {
     expect(config.SEEKER_CONFIG.tgApiId).toBe('abc');
   });
 });
+
+describe('HR chat intake', () => {
+  const ON = {
+    AWS_HR_INTAKE_ENABLED: 'true',
+    HR_BUSINESS_TELEGRAM_ID: '900',
+    BUSINESS_DATA_SOURCE: 'aws',
+    AWS_BUSINESS_API_URL: 'https://api.example',
+    AWS_BUSINESS_API_TOKEN: 't'.repeat(32),
+  };
+  const load = async (env: Record<string, string>) => {
+    const previous = { ...process.env };
+    Object.assign(process.env, env);
+    vi.resetModules();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const config = await import('../config.js');
+      const warned = warn.mock.calls.flat().join(' ');
+      return { enabled: config.HR_INTAKE_ENABLED, id: config.HR_BUSINESS_TELEGRAM_ID, warned };
+    } finally {
+      warn.mockRestore();
+      process.env = previous;
+      vi.resetModules();
+    }
+  };
+
+  it('is off by default', async () => {
+    expect(await load({})).toMatchObject({ enabled: false, id: undefined });
+  });
+
+  it('needs the flag, the id and the webapp', async () => {
+    expect(await load(ON)).toMatchObject({ enabled: true, id: 900 });
+    expect(await load({ ...ON, AWS_HR_INTAKE_ENABLED: 'false' })).toMatchObject({ enabled: false, id: 900 });
+    expect(await load({ ...ON, BUSINESS_DATA_SOURCE: 'google' })).toMatchObject({ enabled: false });
+  });
+
+  it.each(['', '@hr_nick', '-100123', '0'])('id %j: the bot starts, intake is off and the log says why', async (id) => {
+    const { enabled, warned } = await load({ ...ON, HR_BUSINESS_TELEGRAM_ID: id });
+    expect(enabled).toBe(false);
+    expect(warned).toContain('HR_BUSINESS_TELEGRAM_ID');
+    if (id.length > 1) expect(warned).not.toContain(id);
+  });
+});
