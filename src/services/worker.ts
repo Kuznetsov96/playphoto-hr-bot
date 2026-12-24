@@ -11,6 +11,7 @@ import { TEAM_CHATS, HR_NAME, ADMIN_IDS, AWS_SCHEDULE_NOTIFICATIONS_ENABLED, AWS
 import { scheduleNotificationDispatcher } from "./schedule-notification-dispatcher.js";
 import { recruitingCommandDispatcher } from "./recruiting-command-dispatcher.js";
 import { createShootAlertDispatcher } from "./shoot-alert-dispatcher.js";
+import { createTaskNoticeDispatcher } from "./task-notice-dispatcher.js";
 import { createShootTaskDispatcher, startPolling } from "./shoot-task-dispatcher.js";
 import { createReplacementNotificationDispatcher } from "./replacement-notification-dispatcher.js";
 import { runAccessRevocations } from "./access-revocation-dispatcher.js";
@@ -752,6 +753,26 @@ export function startShootAlertDispatcher(bot: Bot<MyContext>) {
                 running = false;
             });
     }, SHOOT_ALERT_POLL_MS);
+}
+
+const TASK_NOTICE_POLL_MS = 30 * 1000;
+
+/** Сообщения о новых задачах кабинета. Без флага, как съёмки: пустая очередь ничего не шлёт. */
+export function startTaskNoticeDispatcher(bot: Bot<MyContext>) {
+    logBusinessEvent({
+        event: "bot.task_notices.started",
+        actorType: "system",
+        actorRole: "system",
+        result: "success",
+        module: "worker",
+        operation: "startTaskNoticeDispatcher",
+        safeContext: { pollIntervalMs: TASK_NOTICE_POLL_MS },
+    });
+    const dispatcher = createTaskNoticeDispatcher(bot.api);
+    return startPolling(() => dispatcher.runOnce(), TASK_NOTICE_POLL_MS, (error: unknown) => {
+        // Только имя: в ошибке разбора могло бы оказаться название задачи.
+        logger.error({ errorName: error instanceof Error ? error.name : typeof error }, "Task notice dispatcher iteration failed");
+    });
 }
 
 const SHOOT_TASK_POLL_MS = 60 * 1000;
